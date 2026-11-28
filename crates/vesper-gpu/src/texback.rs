@@ -72,17 +72,41 @@ struct Ticket {
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
+/// Invalidations asked for so far, whether or not a ticket was there
+/// ([`Target::new`] with [`free`] checks whether one came while it read the
+/// texture's place).
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether texture read-backs are tracked and landed without the runtime's
+/// lock on changes of mapping (`crate::watch::title_memory_reading`):
+/// `VESPER_TEXBACK_FREE=0` disables; live toggleable via [`crate::toggled!`].
+fn free() -> bool {
+    crate::toggled!("VESPER_TEXBACK_FREE")
+}
+
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
-    TRACKING.store(true, Ordering::Relaxed);
+    TRACKING.store(true, Ordering::SeqCst);
     ticket
 }
 
+fn track_since(owner: usize, at: usize, end: usize, since: u64) -> Option<Arc<Ticket>> {
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    if ASKED.load(Ordering::SeqCst) != since {
+        return None;
+    }
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    tickets.retain(|weak| weak.strong_count() != 0);
+    tickets.push(Arc::downgrade(&ticket));
+    Some(ticket)
+}
+
 fn invalidate(matches: impl Fn(&Ticket) -> bool) {
-    if !TRACKING.load(Ordering::Relaxed) {
+    ASKED.fetch_add(1, Ordering::SeqCst);
+    if !TRACKING.load(Ordering::SeqCst) {
         return;
     }
     TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
@@ -117,6 +141,17 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
+        if free() {
+            TRACKING.store(true, Ordering::SeqCst);
+            for _ in 0..4 {
+                let since = ASKED.load(Ordering::SeqCst);
+                let (layout, at, size) = crate::resource::title_texture(resource)?;
+                let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+                if let Some(ticket) = track_since(resource as usize, at, end, since) {
+                    return Some(Self { copy, layout, ticket });
+                }
+            }
+        }
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
@@ -208,31 +243,29 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
-/// Once the list has run, tile its texels back into the same title allocation.
-pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
-    let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
-        return;
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static STALE: AtomicU64 = AtomicU64::new(0);
+
+fn stale() {
+    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped.is_power_of_two() {
+        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
     }
-    let (at, end) = back.range();
-    let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
+}
+
+fn landed(size: usize) {
+    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    if copied == 1 || copied.is_multiple_of(128) {
+        tracing::info!(copied, bytes = size, "texture readback landed");
     }
+}
+
+fn tile_into(back: &Back, tiled: &mut [u8]) -> bool {
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
         if back.buffer.resource.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
+            return false;
         }
     }
     for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
@@ -242,20 +275,126 @@ pub(crate) fn land(back: &Back) {
         let len = pitch * rows as usize * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        if let Err(e) = back.layout.tile(&mut *tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
             unsafe { back.buffer.resource.Unmap(0, None) };
-            return;
+            return false;
         }
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.resource.Unmap(0, None) };
+    true
+}
+
+/// [`land`] without `crate::watch::title_memory_reading`: reads & tiles into a
+/// thread-local scratch buffer without holding locks, then validates the ticket
+/// under [`TICKETS`] and writes via `write_title_once` (falling back to
+/// `land` if a guard page blocked the kernel write).
+fn land_free(back: &Back) -> bool {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return true;
+    }
+    let (at, end) = back.range();
+    let size = end - at;
+    SCRATCH.with_borrow_mut(|tiled| {
+        tiled.resize(size, 0);
+        // Keep title bytes the subresources do not cover.
+        if !crate::host::read_into(at as *const u8, &mut tiled[..size]) {
+            return false;
+        }
+        if !tile_into(back, &mut tiled[..size]) {
+            return true;
+        }
+        crate::watch::writing(at, size);
+        let written = {
+            let _tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+            if !back.ticket.valid.load(Ordering::Acquire) {
+                None
+            } else {
+                Some(crate::host::write_title_once(at as *mut u8, tiled.as_ptr(), size))
+            }
+        };
+        match written {
+            None => {
+                stale();
+                true
+            }
+            Some(true) => {
+                landed(size);
+                true
+            }
+            Some(false) => false,
+        }
+    })
+}
+
+/// Once the list has run, tile its texels back into the same title allocation.
+pub(crate) fn land(back: &Back) {
+    if free() && land_free(back) {
+        return;
+    }
+    let _mapping = crate::watch::title_memory_reading();
+    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return;
+    }
+    let (at, end) = back.range();
+    let size = end - at;
+    let mut tiled = vec![0u8; size];
+    // Keep title bytes the subresources do not cover.
+    if !crate::host::read_into(at as *const u8, &mut tiled) {
+        return;
+    }
+    if !tile_into(back, &mut tiled) {
+        return;
+    }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+    landed(size);
+}
+
+/// Lands a flight's texture readbacks in order, skipping earlier readbacks to
+/// the exact same `(at, end)` allocation and tiling non-overlapping textures in parallel.
+pub(crate) fn land_many(backs: &[&Back]) {
+    if backs.is_empty() {
+        return;
+    }
+    if backs.len() == 1 {
+        land(backs[0]);
+        return;
+    }
+    // Keep only the last readback for any identical `(at, end)` range since
+    // `record` copies all subresources of the texture.
+    let mut active: Vec<&Back> = Vec::with_capacity(backs.len());
+    for (i, &back) in backs.iter().enumerate() {
+        let range = back.range();
+        if backs[i + 1..].iter().any(|later| later.range() == range) {
+            continue;
+        }
+        active.push(back);
+    }
+    if active.len() <= 1 {
+        if let Some(&back) = active.first() {
+            land(back);
+        }
+        return;
+    }
+    // If any two distinct ranges overlap, fall back to sequential order.
+    let mut sorted: Vec<(usize, usize)> = active.iter().map(|b| b.range()).collect();
+    sorted.sort_unstable();
+    let overlaps = sorted.windows(2).any(|w| w[0].1 > w[1].0);
+    if overlaps {
+        for back in active {
+            land(back);
+        }
+    } else {
+        crate::land::each_view(false, active.len(), &|i| land(active[i]));
     }
 }
 

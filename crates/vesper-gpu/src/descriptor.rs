@@ -11,6 +11,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
+mod bits;
+#[cfg(windows)]
 pub(crate) mod host;
 
 const HEAP_IIDS: [Iid; 4] = [
@@ -222,6 +224,147 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// Lock-free mirror of `(rounds.0, rounds.1)` so [`sync_heaps_maintenance_step`]
+/// can yield immediately when a new round is asked for without locking `SYNC_ROUNDS`.
+#[cfg(windows)]
+static SYNC_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static SYNC_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the heaps' records round a submission waits for is asked for
+/// when the title submits it, not when our thread prepares it
+/// (`VESPER_SYNC_AT_SUBMIT=0` disables; live toggleable via [`crate::toggled!`]).
+#[cfg(windows)]
+fn sync_at_submit() -> bool {
+    crate::toggled!("VESPER_SYNC_AT_SUBMIT")
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The round asked for when the title submitted what this thread
+    /// prepares now (0: none, ask one).
+    static ROUND_FOR_THIS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Since the last line: submissions whose round was asked for when the
+/// title submitted them ([`sync_at_submit`]).
+#[cfg(windows)]
+pub(crate) static SYNC_ASKED_AT_SUBMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What this thread prepares next was submitted with heaps' records round
+/// `round` ([`ask_sync_round`]; 0: none).
+#[cfg(windows)]
+pub(crate) fn sync_round_for_this(round: u64) {
+    ROUND_FOR_THIS.set(round);
+}
+
+/// A heaps' records round asked for now, for a submission the title makes
+/// now ([`sync_at_submit`]); 0 if not.
+#[cfg(windows)]
+pub(crate) fn ask_sync_round() -> u64 {
+    if !sync_at_submit() || !sync_aside() || !sync_thread() {
+        return 0;
+    }
+    let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    rounds.0 += 1;
+    let mine = rounds.0;
+    SYNC_ASKED.store(mine, std::sync::atomic::Ordering::Release);
+    drop(rounds);
+    SYNC_ROUNDS.1.notify_all();
+    mine
+}
+
+/// Starts the background `vesper-heap-sync` thread once: whether it is alive.
+#[cfg(windows)]
+fn sync_thread() -> bool {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    STARTED.call_once(|| {
+        let made = std::thread::Builder::new().name("vesper-heap-sync".into()).spawn(|| {
+            use std::sync::atomic::Ordering::{Acquire, Release};
+            crate::cores::keep_on_fast_cores("vesper-heap-sync");
+            let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+            /// A round is over, however it ends.
+            struct Over(u64);
+            impl Drop for Over {
+                fn drop(&mut self) {
+                    let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                    r.1 = r.1.max(self.0);
+                    SYNC_DONE.store(r.1, Release);
+                    SYNC_ROUNDS.1.notify_all();
+                }
+            }
+            let mut last = std::time::Instant::now();
+            let mut last_maint_frame: u64 = 0;
+            let mut maint_pending: Vec<(usize, Vec<u32>)> = Vec::new();
+            loop {
+                if maint_pending.is_empty()
+                    && last.elapsed().as_millis() < 500
+                    && SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire)
+                {
+                    let spin_until = std::time::Instant::now() + std::time::Duration::from_micros(40);
+                    while SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire)
+                        && std::time::Instant::now() < spin_until
+                    {
+                        std::hint::spin_loop();
+                    }
+                }
+                let target = if !maint_pending.is_empty() && SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire) {
+                    let _maint = crate::timeline::span("the heaps' records, maintenance chunk");
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sync_heaps_maintenance_step(&mut maint_pending, true);
+                    }));
+                    continue;
+                } else {
+                    let mut r = rounds();
+                    let mut target = (r.0 > r.1).then_some(r.0);
+                    while target.is_none() {
+                        let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
+                            r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
+                            target = (r.0 > r.1).then_some(r.0);
+                            continue;
+                        };
+                        let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every).unwrap_or_else(|e| e.into_inner());
+                        r = back;
+                        target = (r.0 > r.1).then_some(r.0);
+                        if over.timed_out() {
+                            break;
+                        }
+                    }
+                    drop(r);
+                    target
+                };
+                let _over = target.map(|t| {
+                    last = std::time::Instant::now();
+                    Over(t)
+                });
+                let _round = crate::timeline::span(if target.is_some() {
+                    "the heaps' records, for a submission"
+                } else {
+                    "the heaps' records, early"
+                });
+                let _ = std::panic::catch_unwind(sync_heaps_marked);
+                // Signal `SYNC_DONE` before aged-slot maintenance so `vesper-submit`
+                // leaves immediately; maintenance runs in preemptible chunks.
+                drop(_over);
+                drop(_round);
+                let frame = crate::frame::current();
+                if SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire)
+                    && (frame != last_maint_frame || !maint_pending.is_empty())
+                {
+                    last_maint_frame = frame;
+                    let _maint = crate::timeline::span("the heaps' records, maintenance");
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sync_heaps_maintenance_step(&mut maint_pending, true);
+                    }));
+                }
+            }
+        });
+        THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
+    });
+    THREAD.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
@@ -229,61 +372,19 @@ pub(crate) struct SyncedHeaps(Option<u64>);
 
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
-    if !sync_aside() {
+    if !sync_aside() || !sync_thread() {
         sync_heaps();
         return SyncedHeaps(None);
     }
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    STARTED.call_once(|| {
-        let made = std::thread::Builder::new().name("vesper-heap-sync".into()).spawn(|| {
-            crate::cores::keep_on_fast_cores("vesper-heap-sync");
-            let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends.
-            struct Over;
-            impl Drop for Over {
-                fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
-                    SYNC_ROUNDS.1.notify_all();
-                }
-            }
-            // Between the rounds asked for, while submissions come.
-            let mut last = std::time::Instant::now();
-            loop {
-                let mut r = rounds();
-                let mut asked = r.0 != r.1;
-                while !asked {
-                    let Some(every) = sync_early().filter(|_| last.elapsed().as_millis() < 500) else {
-                        r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
-                        asked = r.0 != r.1;
-                        continue;
-                    };
-                    let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every).unwrap_or_else(|e| e.into_inner());
-                    r = back;
-                    asked = r.0 != r.1;
-                    if over.timed_out() {
-                        break;
-                    }
-                }
-                drop(r);
-                let _over = asked.then(|| {
-                    last = std::time::Instant::now();
-                    Over
-                });
-                let _round =
-                    crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
-                let _ = std::panic::catch_unwind(sync_heaps);
-            }
-        });
-        THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
-    });
-    if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
-        sync_heaps();
-        return SyncedHeaps(None);
+    let asked = ROUND_FOR_THIS.get();
+    if asked != 0 {
+        SYNC_ASKED_AT_SUBMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return SyncedHeaps(Some(asked));
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     rounds.0 += 1;
     let mine = rounds.0;
+    SYNC_ASKED.store(mine, std::sync::atomic::Ordering::Release);
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
     SyncedHeaps(Some(mine))
@@ -306,6 +407,7 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     }
     let asked = rounds.0 < mark;
     rounds.0 = rounds.0.max(mark);
+    SYNC_ASKED.fetch_max(rounds.0, std::sync::atomic::Ordering::Release);
     drop(rounds);
     if asked {
         SYNC_ROUNDS.1.notify_all();
@@ -333,6 +435,7 @@ pub(crate) fn round_after_now() -> u64 {
     let (round, ask) = crate::port_journal::round_after(rounds.0, rounds.1);
     if ask {
         rounds.0 = round;
+        SYNC_ASKED.fetch_max(round, std::sync::atomic::Ordering::Release);
         drop(rounds);
         SYNC_ROUNDS.1.notify_all();
         crate::port_journal::STATS[crate::port_journal::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -389,6 +492,12 @@ impl Drop for SyncedHeaps {
 /// `VESPER_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    sync_heaps_marked();
+    sync_heaps_maintenance_step(&mut Vec::new(), false);
+}
+
+#[cfg(windows)]
+fn sync_heaps_marked() {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;
@@ -417,26 +526,7 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
-        // The records of some frames ago that no draw read through a table
-        // since: a shader may pick them by index.
-        let before = host.copied_before(frame);
-        let of_tables = std::sync::atomic::AtomicU64::new(0);
         let (pages_a_job, records_a_job) = sync_jobs();
-        let phase = crate::timeline::span("the heaps' records: those that waited");
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
-                } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
-                }
-            }
-        });
-        phase.end();
-        let of_tables = of_tables.into_inner();
-        tabled += of_tables;
-        mirrored += before.len() as u64 - of_tables;
-        kinds[4] += before.len() as u64 - of_tables;
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let mut taken_in_check: Vec<(u32, u32)> = Vec::new();
@@ -658,6 +748,110 @@ pub(crate) fn sync_heaps() {
     SYNC_SHORT.fetch_add(short, Relaxed);
 }
 
+/// Chunked, optionally preemptible maintenance step for aged slots that waited
+/// for a draw. When `preemptible` is `true`, limits each slice to `MAINT_CHUNK`
+/// slots and yields immediately when `SYNC_ASKED > SYNC_DONE`.
+#[cfg(windows)]
+fn sync_heaps_maintenance_step(pending: &mut Vec<(usize, Vec<u32>)>, preemptible: bool) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if !sync_on() {
+        pending.clear();
+        return;
+    }
+    const MAINT_CHUNK: usize = 512;
+    let demanded = || preemptible && SYNC_ASKED.load(Acquire) > SYNC_DONE.load(Acquire);
+    let started = std::time::Instant::now();
+    let (mut mirrored, mut tabled) = (0u64, 0u64);
+    let (_, records_a_job) = sync_jobs();
+    let frame = crate::frame::current();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mirror_before_slice = |host: &host::HostHeap, start: u64, step: u64, slice: &[u32]| -> (u64, u64) {
+        if slice.is_empty() {
+            return (0, 0);
+        }
+        let of_tables = std::sync::atomic::AtomicU64::new(0);
+        let phase = crate::timeline::span("the heaps' records: those that waited");
+        crate::land::each_view(true, slice.len().div_ceil(records_a_job), &|n| {
+            for &index in slice.chunks(records_a_job).nth(n).unwrap_or_default() {
+                if host.copied_tabled(index, frame) {
+                    of_tables.fetch_add(1, Relaxed);
+                } else {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            }
+        });
+        phase.end();
+        let of_tables = of_tables.into_inner();
+        (of_tables, slice.len() as u64 - of_tables)
+    };
+
+    if !pending.is_empty() {
+        while let Some((at, mut slots)) = pending.pop() {
+            let Some(entry) = heaps.iter().find(|h| h.ptr == at) else {
+                continue;
+            };
+            // SAFETY: registered heap found under `SHADER_HEAPS` read lock.
+            let heap = unsafe { &*(at as *const Heap) };
+            let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+                continue;
+            };
+            let step = u64::from(step);
+            if preemptible && slots.len() > MAINT_CHUNK {
+                let take_at = slots.len() - MAINT_CHUNK;
+                let slice = slots.split_off(take_at);
+                pending.push((at, slots));
+                let (t, m) = mirror_before_slice(host, entry.start, step, &slice);
+                tabled += t;
+                mirrored += m;
+                break;
+            }
+            let (t, m) = mirror_before_slice(host, entry.start, step, &slots);
+            tabled += t;
+            mirrored += m;
+            if demanded() {
+                break;
+            }
+        }
+    } else {
+        for entry in heaps.iter() {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(entry.ptr as *const Heap) };
+            let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
+                continue;
+            };
+            let step = u64::from(step);
+            let mut before = host.copied_before(frame);
+            if !before.is_empty() {
+                if preemptible && before.len() > MAINT_CHUNK {
+                    let take_at = before.len() - MAINT_CHUNK;
+                    let slice = before.split_off(take_at);
+                    pending.push((entry.ptr, before));
+                    let (t, m) = mirror_before_slice(host, entry.start, step, &slice);
+                    tabled += t;
+                    mirrored += m;
+                    if demanded() {
+                        break;
+                    }
+                } else {
+                    let (t, m) = mirror_before_slice(host, entry.start, step, &before);
+                    tabled += t;
+                    mirrored += m;
+                }
+            }
+            if demanded() {
+                break;
+            }
+        }
+    }
+    drop(heaps);
+    if mirrored > 0 || tabled > 0 {
+        SYNCED[2].fetch_add(mirrored, Relaxed);
+        SYNCED[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        SYNCED[4].fetch_add(tabled, Relaxed);
+        SYNCED_KINDS[4].fetch_add(mirrored, Relaxed);
+    }
+}
+
 /// Pages [`sync_heaps`] read in place of which a part could not be read
 /// ([`sync_in_place`]), since the last frame line.
 #[cfg(windows)]
@@ -813,7 +1007,8 @@ pub(crate) fn sync_line(frames: f64) {
          {:.1} changed heap pages, {:.0} slots looked at, {:.1} whose record was new and was mirrored, {:.1} new ones of \
          draws' tables left to the draws, {:.1} that waited for a draw first, {:.2} ms ({:.2} ms waited for); of the mirrored \
          {:.0} no views (with those of slots that show none), {:.0} of objects, {:.0} others, {:.0} samplers, {:.0} that waited and no draw came; \
-         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making",
+         {:.1} of the pages guarded views, {:.1} MB read; {:.2} ms asking, {:.2} reading and comparing, {:.2} making; \
+         {:.1} submissions whose round was asked for when the title submitted them (VESPER_SYNC_AT_SUBMIT)",
         pages as f64 / frames,
         looked as f64 / frames,
         mirrored as f64 / frames,
@@ -830,7 +1025,8 @@ pub(crate) fn sync_line(frames: f64) {
         split[1] / (1 << 20) as f64 / frames,
         split[2] / 1e6 / frames,
         split[3] / 1e6 / frames,
-        split[4] / 1e6 / frames
+        split[4] / 1e6 / frames,
+        SYNC_ASKED_AT_SUBMIT.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames
     );
 }
 
