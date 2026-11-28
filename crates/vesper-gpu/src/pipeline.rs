@@ -67,6 +67,19 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Whether it is one of the compute programs that only make the structure
+    /// builder's input geometry ([`bvh_input`]).
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) bvh_input: bool,
+    /// A pixel program of the title's decoration bake ([`bakes`]).
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) bakes: bool,
+    /// `PS_CalculateExposure` pixel shader (exposure metering / adaptation output).
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub(crate) is_exposure: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -113,9 +126,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                #[cfg(windows)]
+                bvh_input: stage == "compute" && bvh_input(&hash),
+                #[cfg(windows)]
+                bakes: stage == "pixel" && (bakes_by_name(bytes) || BAKE_PIXEL_SHADERS.contains(&hash.as_str())),
+                #[cfg(windows)]
+                is_exposure: stage == "pixel" && is_exposure(bytes),
+                hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
@@ -301,6 +321,205 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(vesper_shader::spill::is_spilled))
 }
 
+/// The title's compute programs that skin, deform or unpack geometry for
+/// the ray-tracing structures only, by container hash (the 41 programs of
+/// that library in its shader archive): what they write is read by the
+/// structure builder's stages and by nothing else a frame runs.
+#[cfg(windows)]
+const BVH_INPUTS: [&str; 41] = [
+    "023439f44041b689",
+    "1a77e876755eff12",
+    "207bf7d2f14a87e6",
+    "2cb480030989538a",
+    "3cf39f4495b908d0",
+    "409e2cddc90b6d0d",
+    "4518151afe8c6c09",
+    "60b09004fef7f2f1",
+    "64fe9fa3cb71d57f",
+    "6b39336022e5e663",
+    "71ab19b0a4669299",
+    "75bd00da58a1615c",
+    "77edaab306206e9a",
+    "81dc252c4d183e30",
+    "822e62ded676ef45",
+    "827b309e779552d7",
+    "82a2ad6d07417d36",
+    "878933b499cfa14d",
+    "8f9eb68d0c6dd5cf",
+    "904e7a51e3fab26c",
+    "90a0692af4320129",
+    "952fd529dd779b27",
+    "96d1ef386a0ddcfb",
+    "9db486cee396e315",
+    "9ffcaff533995118",
+    "a567b9ef845fb680",
+    "aff8936db59182b7",
+    "b5a672a450b321e2",
+    "b8e420aac4197681",
+    "c7213dc64c67638b",
+    "c7aef9c89f12051f",
+    "c968414adaaeb93d",
+    "ca2c77616107b128",
+    "cb90a66c7fe122aa",
+    "cd34b8dd52ee5c0c",
+    "ced45910ad577dcb",
+    "d28b4922384831fe",
+    "d3022ba8427bc72c",
+    "dd24ff46af3ae6ee",
+    "e06a21f3cea46973",
+    "f16876929fa64f9f",
+];
+
+/// Whether `hash` is one of the 41 compute programs that only feed the
+/// ray-tracing structure builder.
+#[cfg(windows)]
+pub(crate) fn bvh_input(hash: &str) -> bool {
+    BVH_INPUTS.contains(&hash)
+}
+
+/// `VESPER_BVH_INPUT_SKIP`: a dispatch of a [`bvh_input`] program is
+/// dropped while the structure builder does not run ([`builder_runs`]):
+/// its output would only be read by the builder. On by default; `0` turns
+/// it off; also a live switch of `VESPER_AB`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn bvh_input_skipped(this: This) -> bool {
+    if this.is_null() || builder_runs() || !crate::toggled!("VESPER_BVH_INPUT_SKIP") {
+        return false;
+    }
+    pipeline(this).shaders.iter().any(|s| s.bvh_input)
+}
+
+/// What a compute pipeline does only for rays ([`for_rays`]).
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RayOnly {
+    No,
+    Skin,
+    HairVb,
+    Resolve,
+    Activate,
+    Trace,
+    ShadowMask,
+    /// Not for rays: the light in the water's volume, in tiles
+    /// (`CS_TransmissionVolumetrics_Tiled` and `_Tiled_LocalLights`), kept ON
+    /// on RDNA 4 Wave64 ([`ray_only_skipped`]).
+    WaterLight,
+}
+
+/// Classifies a compute shader container by its entry-point name for ray-only
+/// dispatch skipping while the structure builder does not run.
+#[cfg(windows)]
+fn for_rays(bytes: &[u8]) -> RayOnly {
+    let has = |name: &[u8]| bytes.windows(name.len()).any(|w| w == name);
+    if has(b"CSComputeSkinning") {
+        RayOnly::Skin
+    } else if has(b"CSGenerateHairVB") {
+        RayOnly::HairVb
+    } else if has(b"CS_RaytracingResolve") {
+        RayOnly::Resolve
+    } else if has(b"CS_ScreenProbes_ActivateRays") {
+        RayOnly::Activate
+    } else if (has(b"CS_ScreenProbes_TraceRays") && has(b"_BVH"))
+        || (has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback"))
+    {
+        RayOnly::Trace
+    } else if has(b"CS_GenerateShadowMasks_Raytraced")
+        || has(b"CS_RTShadowTrace")
+        || has(b"CS_RaytraceShadows")
+    {
+        RayOnly::ShadowMask
+    } else if has(b"CS_TransmissionVolumetrics_Tiled_") {
+        RayOnly::WaterLight
+    } else {
+        RayOnly::No
+    }
+}
+
+/// Whether a dispatch of `this` is skipped because it only serves rays
+/// while the structure builder is off ([`builder_runs`]) and
+/// `VESPER_BVH_INPUT_SKIP` is enabled.
+///
+/// Visual safety guards:
+/// - `CSGenerateHairVB` stays ON by default (`VESPER_RT_HAIR_VB=0` to skip),
+///   because `CS_GenerateShadowMasks_HairOnly` reads it for character hair sun shadows.
+/// - `CS_TransmissionVolumetrics_Tiled_*` stays ON on RDNA 4 Wave64 (and by default
+///   on Wave32 unless `VESPER_WATER_LIGHT=0`).
+/// - `*_Voxels` and `*_Fallback` variants are preserved (`RayOnly::No`).
+/// - `ShadowMask` is opt-in only (`VESPER_SKIP_RT_SHADOW=1`).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn ray_only_skipped(this: This) -> bool {
+    fn env_on(switch: &str) -> bool {
+        std::env::var_os(switch).is_some_and(|v| v == "1")
+    }
+    static SKIN: OnceLock<bool> = OnceLock::new();
+    static HAIR_VB: OnceLock<bool> = OnceLock::new();
+    static RESOLVE: OnceLock<bool> = OnceLock::new();
+    static ACTIVATE: OnceLock<bool> = OnceLock::new();
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    static SHADOW: OnceLock<bool> = OnceLock::new();
+    static WATER: OnceLock<bool> = OnceLock::new();
+    if this.is_null() {
+        return false;
+    }
+    let skip_ray_work = || !builder_runs() && crate::toggled!("VESPER_BVH_INPUT_SKIP");
+    match pipeline(this).rt_only {
+        RayOnly::No => false,
+        RayOnly::Skin => skip_ray_work() && !*SKIN.get_or_init(|| env_on("VESPER_RT_SKIN")),
+        RayOnly::HairVb => {
+            !builder_runs()
+                && *HAIR_VB.get_or_init(|| std::env::var_os("VESPER_RT_HAIR_VB").is_some_and(|v| v == "0"))
+        }
+        RayOnly::Resolve => skip_ray_work() && !*RESOLVE.get_or_init(|| env_on("VESPER_RT_RESOLVE")),
+        RayOnly::Activate => skip_ray_work() && !*ACTIVATE.get_or_init(|| env_on("VESPER_ACTIVATE_RAYS")),
+        RayOnly::Trace => skip_ray_work() && !*TRACE.get_or_init(|| env_on("VESPER_RT_TRACE")),
+        RayOnly::ShadowMask => {
+            skip_ray_work()
+                && *SHADOW.get_or_init(|| env_on("VESPER_SKIP_RT_SHADOW") && !env_on("VESPER_RT_SHADOW"))
+        }
+        RayOnly::WaterLight => *WATER.get_or_init(|| {
+            vesper_shader::emit::host_settings()[0] == 32
+                && std::env::var_os("VESPER_WATER_LIGHT").is_some_and(|v| v == "0")
+        }),
+    }
+}
+
+/// The legacy four pixel shader hashes of the title's decoration bake.
+#[cfg(windows)]
+const BAKE_PIXEL_SHADERS: [&str; 4] = [
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+];
+
+#[cfg(windows)]
+fn bakes_by_name(bytes: &[u8]) -> bool {
+    [&b"PS_DecorationBlend_"[..], b"PS_BakeDecorations_"]
+        .iter()
+        .any(|name| bytes.windows(name.len()).any(|w| w == *name))
+}
+
+/// Whether a container is a pixel program of the title's decoration bake
+/// (all 51 `PS_DecorationBlend_*` / `PS_BakeDecorations_*` shaders, plus the
+/// legacy four hashes).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn bakes(bytes: &[u8]) -> bool {
+    bakes_by_name(bytes) || {
+        let hex = blake3::hash(bytes).to_hex();
+        BAKE_PIXEL_SHADERS.contains(&&hex[..16])
+    }
+}
+
+/// Whether a container is `PS_CalculateExposure` (exposure metering / adaptation output).
+#[cfg(windows)]
+pub(crate) fn is_exposure(bytes: &[u8]) -> bool {
+    const NAME: &[u8] = b"PS_CalculateExposure";
+    bytes.windows(NAME.len()).any(|w| w == NAME)
+}
+
 /// `VESPER_BVH_QUARANTINE=1`: what the structure builder's stages store
 /// stays in the host's copies and is not copied back into title memory. A
 /// check for a first run of the whole builder: a stage that stores where
@@ -429,6 +648,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of the title's passes that only serve rays ([`for_rays`]).
+    #[cfg(windows)]
+    rt_only: RayOnly,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -596,6 +818,13 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        rt_only: shaders
+            .iter()
+            .filter(|s| s.stage == "compute")
+            .map(|s| for_rays(&s.container))
+            .find(|k| *k != RayOnly::No)
+            .unwrap_or(RayOnly::No),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -917,5 +1146,118 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bvh_inputs_hashes_and_skips() {
+        assert_eq!(BVH_INPUTS.len(), 41);
+        for h in BVH_INPUTS {
+            assert_eq!(h.len(), 16);
+            assert!(h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert!(bvh_input("023439f44041b689"));
+        assert!(bvh_input("f16876929fa64f9f"));
+        assert!(!bvh_input("0000000000000000"));
+        assert!(!bvh_input_skipped(std::ptr::null()));
+        let non_bvh_desc = ComputeHead {
+            root: std::ptr::null(),
+            stage: Bytecode { code: b"CS_Other_01".as_ptr(), size: 11 },
+        };
+        let mut p = std::ptr::null();
+        assert_eq!(create_compute(std::ptr::null(), &non_bvh_desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert!(!bvh_input_skipped(p));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ray_programs_and_safety_guards() {
+        assert_eq!(
+            for_rays(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."),
+            RayOnly::Skin
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."),
+            RayOnly::No
+        );
+        assert_eq!(for_rays(b"computeclothSkinning"), RayOnly::No);
+        assert_eq!(
+            for_rays(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."),
+            RayOnly::HairVb
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_RaytracingResolve_Opaque_12345678_Wrapped\0.."),
+            RayOnly::Resolve
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_ScreenProbes_ActivateRays_0_Wrapped\0.."),
+            RayOnly::Activate
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
+            RayOnly::Trace
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
+            RayOnly::No
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."),
+            RayOnly::No
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_RaytraceVBuffer_ShaderBinning_WithFar\0.."),
+            RayOnly::Trace
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."),
+            RayOnly::No
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_RaytraceVBuffer_Fallback\0.."),
+            RayOnly::No
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_GenerateShadowMasks_Raytraced_01\0.."),
+            RayOnly::ShadowMask
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_5dc3b259_Wrapped\0.."),
+            RayOnly::WaterLight
+        );
+        assert_eq!(
+            for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_LocalLights_6f225b64_Wrapped\0.."),
+            RayOnly::WaterLight
+        );
+
+        let make_cs = |code: &[u8]| -> This {
+            let desc = ComputeHead {
+                root: std::ptr::null(),
+                stage: Bytecode { code: code.as_ptr(), size: code.len() },
+            };
+            let mut p = std::ptr::null();
+            assert_eq!(create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            p
+        };
+        let skin = make_cs(b"CSComputeSkinningRigidVelocity_1c34db0a");
+        let hair = make_cs(b"CSGenerateHairVB_c88a8f19");
+        let voxels = make_cs(b"CS_ScreenProbes_TraceRays_Voxels");
+        let shadow = make_cs(b"CS_GenerateShadowMasks_Raytraced_01");
+        let water = make_cs(b"CS_TransmissionVolumetrics_Tiled_5dc3b259");
+        assert!(ray_only_skipped(skin));
+        assert!(!ray_only_skipped(hair), "CSGenerateHairVB must stay ON by default");
+        assert!(!ray_only_skipped(voxels), "*_Voxels must be preserved");
+        assert!(!ray_only_skipped(shadow), "ShadowMask skip is opt-in");
+        assert!(!ray_only_skipped(water), "CS_TransmissionVolumetrics_Tiled must stay ON");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bake_and_exposure_programs_are_known_by_name() {
+        assert!(bakes(b"..\0PS_DecorationBlend_0011_ff00f5de_Wrapped\0.."));
+        assert!(bakes(b"PS_BakeDecorations_0100_583f45fe_Wrapped"));
+        assert!(!bakes(b"PS_PedSkin_0001"));
+        assert!(is_exposure(b"..\0PS_CalculateExposure_396dfccc_Wrapped\0.."));
+        assert!(!is_exposure(b"PS_SetExposurePrevious"));
     }
 }
