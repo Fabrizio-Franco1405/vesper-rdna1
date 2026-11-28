@@ -1,49 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 390" width="1100" height="390" role="img" aria-label="Vesper Performance Progression Chart">
-  <rect width="1100" height="390" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 476" width="1100" height="476" role="img" aria-label="Vesper Performance Progression Chart">
+  <rect width="1100" height="476" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
   <text x="34" y="38" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="19" font-weight="700" fill="#0f172a">Frame Rate &amp; Tail Latency Progression</text>
-  <text x="34" y="60" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" fill="#475569">AMD Radeon RX 9070 XT (16 GB) · Ryzen 7 5800X3D · 32 GB RAM · Solid bar = Avg FPS, Amber cap = Peak FPS</text>
+  <text x="34" y="60" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" fill="#475569">AMD Radeon RX 9070 XT (16 GB) · Ryzen 7 5800X3D · 32 GB RAM · Solid bar = Avg FPS, Cap = Peak FPS</text>
 
   <g stroke="#e2e8f0" stroke-width="1">
-    <line x1="330" y1="84" x2="330" y2="338"/>
-    <line x1="500" y1="84" x2="500" y2="338"/>
-    <line x1="670" y1="84" x2="670" y2="338"/>
+    <line x1="320" y1="84" x2="320" y2="424"/>
+    <line x1="480" y1="84" x2="480" y2="424"/>
+    <line x1="640" y1="84" x2="640" y2="424"/>
   </g>
-  <line x1="840" y1="80" x2="840" y2="342" stroke="#d97706" stroke-width="1.5" stroke-dasharray="6,5"/>
-  <text x="840" y="76" text-anchor="middle" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#b45309">30 FPS Target (33.3 ms)</text>
+  <line x1="800" y1="80" x2="800" y2="428" stroke="#059669" stroke-width="1.5" stroke-dasharray="6,5"/>
+  <text x="800" y="76" text-anchor="middle" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#047857">30 FPS Target (33.3 ms)</text>
   <g font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11" fill="#64748b" text-anchor="middle">
-    <text x="330" y="356">0 FPS</text>
-    <text x="500" y="356">10 FPS</text>
-    <text x="670" y="356">20 FPS</text>
-    <text x="840" y="356">30 FPS</text>
+    <text x="320" y="446">0 FPS</text>
+    <text x="480" y="446">10 FPS</text>
+    <text x="640" y="446">20 FPS</text>
+    <text x="800" y="446">30 FPS</text>
   </g>
 
-  <text x="318" y="106" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Stock Baseline (4K diag)</text>
-  <rect x="330" y="90" width="195.5" height="22" rx="4" fill="#cbd5e1"/>
-  <rect x="330" y="90" width="75.5" height="22" rx="4" fill="#64748b"/>
-  <text x="860" y="106" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#475569">4.44 avg / 11.5 max · 1,456 ms p95</text>
+  <text x="308" y="106" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Stock Baseline (4K diag)</text>
+  <rect x="320" y="90" width="184.0" height="22" rx="4" fill="#cbd5e1"/>
+  <rect x="320" y="90" width="71.0" height="22" rx="4" fill="#64748b"/>
+  <text x="844" y="106" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#475569">4.44 avg / 11.5 max · 1,456 ms p95</text>
 
-  <text x="318" y="148" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Phase 4 Tuned (1440p FSR)</text>
-  <rect x="330" y="132" width="260.1" height="22" rx="4" fill="#fed7aa"/>
-  <rect x="330" y="132" width="163.5" height="22" rx="4" fill="#4f46e5"/>
-  <text x="860" y="148" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">9.62 avg / 15.3 max · 201 ms p95</text>
+  <text x="308" y="148" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Phase 4 Tuned (1440p FSR)</text>
+  <rect x="320" y="132" width="244.8" height="22" rx="4" fill="#fed7aa"/>
+  <rect x="320" y="132" width="153.9" height="22" rx="4" fill="#4f46e5"/>
+  <text x="844" y="148" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">9.62 avg / 15.3 max · 201 ms p95</text>
 
-  <text x="318" y="190" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Phase 5 Agility 1.614 (1440p)</text>
-  <rect x="330" y="174" width="317.9" height="22" rx="4" fill="#fdba74"/>
-  <rect x="330" y="174" width="199.9" height="22" rx="4" fill="#6d28d9"/>
-  <text x="860" y="190" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">11.76 avg / 18.7 max · 192 ms p95</text>
+  <text x="308" y="190" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Phase 5 Agility 1.614 (1440p)</text>
+  <rect x="320" y="174" width="299.2" height="22" rx="4" fill="#fdba74"/>
+  <rect x="320" y="174" width="188.2" height="22" rx="4" fill="#6d28d9"/>
+  <text x="844" y="190" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">11.76 avg / 18.7 max · 192 ms p95</text>
 
-  <text x="318" y="232" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#0f172a">Phase 6 MSVC + In-Place (1080p)</text>
-  <rect x="330" y="216" width="387.6" height="22" rx="4" fill="#fb923c"/>
-  <rect x="330" y="216" width="252.5" height="22" rx="4" fill="#7c3aed"/>
-  <text x="860" y="232" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">14.85 avg / 22.8 max · 175 ms p95</text>
+  <text x="308" y="232" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Phase 6 MSVC + In-Place (1080p)</text>
+  <rect x="320" y="216" width="364.8" height="22" rx="4" fill="#fb923c"/>
+  <rect x="320" y="216" width="237.6" height="22" rx="4" fill="#7c3aed"/>
+  <text x="844" y="232" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">14.85 avg / 22.8 max · 175 ms p95</text>
 
-  <text x="318" y="274" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#0f172a">Phase 6 MSVC + In-Place (Series S)</text>
-  <rect x="330" y="258" width="389.3" height="22" rx="4" fill="#f59e0b"/>
-  <rect x="330" y="258" width="318.2" height="22" rx="4" fill="#9333ea"/>
-  <text x="860" y="274" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#9a3412">18.72 avg / 22.9 max · 78.6 ms p95</text>
+  <text x="308" y="274" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">Phase 6 MSVC + In-Place (Series S)</text>
+  <rect x="320" y="258" width="366.4" height="22" rx="4" fill="#f59e0b"/>
+  <rect x="320" y="258" width="299.5" height="22" rx="4" fill="#9333ea"/>
+  <text x="844" y="274" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">18.72 avg / 22.9 max · 78.6 ms p95</text>
 
-  <text x="318" y="316" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#334155">720p Fixed-GPU Ceiling Probe</text>
-  <rect x="330" y="300" width="455.6" height="22" rx="4" fill="#fdba74"/>
-  <rect x="330" y="300" width="230.2" height="22" rx="4" fill="#4f46e5"/>
-  <text x="860" y="316" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">13.54 avg / 26.8 max · 23-24 settled</text>
+  <text x="308" y="316" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#0f172a">v0.5.0 GDKX (1080p Native)</text>
+  <rect x="320" y="300" width="512.0" height="22" rx="4" fill="#f59e0b"/>
+  <rect x="320" y="300" width="434.7" height="22" rx="4" fill="#0284c7"/>
+  <text x="844" y="316" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">27.17 avg / 30.0 med · 56.1 ms p95</text>
+
+  <text x="308" y="358" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#0f172a">v0.5.0 GDKX (1440p Native)</text>
+  <rect x="320" y="342" width="491.2" height="22" rx="4" fill="#f59e0b"/>
+  <rect x="320" y="342" width="424.3" height="22" rx="4" fill="#4f46e5"/>
+  <text x="844" y="358" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#4338ca">26.52 avg / 30.0 med · 53.8 ms p95</text>
+
+  <text x="308" y="400" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#065f46">v0.5.0 GDKX + ReBAR (1440p Native)</text>
+  <rect x="320" y="384" width="496.0" height="22" rx="4" fill="#f59e0b"/>
+  <rect x="320" y="384" width="456.8" height="22" rx="4" fill="#059669"/>
+  <text x="844" y="400" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#065f46">28.55 avg / 30.0 med · 51.0 ms p95</text>
 </svg>

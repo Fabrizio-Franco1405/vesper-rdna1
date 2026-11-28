@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Vesper - Windows x64 DX12 Runtime Launcher
+title Vesper v0.5.0 - Windows x64 DX12 Runtime Launcher
 
 rem Run as your normal Windows user (not Administrator) so GPU shader caches stay consistent.
 
@@ -39,85 +39,123 @@ if not exist "%AGILITY_DLL%" (
 
 echo.
 echo ============================================================================
-echo   Vesper Runtime Launcher (RX 9070 XT / 32 GB RAM Tuned Presets)
-echo   MSVC Native Build + Agility SDK 1.614.1 + DXGI Allow-Tearing
+echo   Vesper v0.5.0 Runtime Launcher (RX 9070 XT / 32 GB RAM Tuned Presets)
+echo   MSVC Native + Agility SDK 1.614.1 + ReBAR Staging + GDKX Fast Paths
 echo ============================================================================
-echo   [1] Native 1080p Series X - NO FSR (Borderless) : AFMF 2 Ready Default [Default]
-echo   [2] Native 1440p Series X - NO FSR (Borderless) : Maximum Native Crispness
-echo   [3] Series S Native - NO FSR (Borderless)       : Highest Base FPS / Lowest RAM
+echo   [1] Native 1440p Series X - NO FSR (Borderless) : 30.0 Med / 28.5 Avg [Default]
+echo   [2] Native 1080p Series X - NO FSR (Borderless) : 30.0 Med / Max Headroom
+echo   [3] Series S Native - NO FSR (Borderless)       : Lowest RAM Footprint
 echo   [4] 1080p Series X + FSR 4.1.2 Quality          : Optional FidelityFX Upscale
 echo   [5] 1440p Series X + RDNA 4 HW RT               : Experimental HW BVH4 DXR
 echo.
-echo   TIP: Enable AMD AFMF 2 in Adrenalin (or Lossless Scaling 2x) on [1] or [3].
+echo   TIP: Enable Windows Developer Mode on Win11 23H2 (auto on 24H2+) for ReBAR GPU Upload Heaps.
 echo   HOTKEYS: ~ Vesper Menu  ^|  F3 Cycle HUD (Basic / Advanced / Off)  ^|  F2 Toggle Mouse Look
 echo.
 choice /C 12345 /N /T 5 /D 1 /M "Select launch mode [1-5] (auto-starts [1] in 5s): "
 set "MODE=%ERRORLEVEL%"
 
 rem --- Core scheduling, command-list threading, enhanced barriers & RX 9070 XT tuning ---
-set "VESPER_TEXTURE_NO_WAIT=1"
-set "VESPER_RELAY=2"
-set "VESPER_PARALLEL_READBACK=1"
-set "VESPER_CARD_REHASH_RUNS=1"
-set "VESPER_JOIN_COPIES=1"
+set "VESPER_PRESET=rx9070xt"
+set "VESPER_MESH_LAUNCH=1"
+set "VESPER_ENHANCED_CLAMP=1"
+set "VESPER_COALESCE_BARRIERS=1"
+set "VESPER_DISPATCH_RUNS=1"
+set "VESPER_INDIRECT_MERGE=0"
+set "VESPER_INDIRECT_BATCH=2"
 set "VESPER_INDIRECT_WINDOW=1"
+set "VESPER_PARALLEL_LISTS=1"
+set "VESPER_THIN_BAKE=1"
+set "VESPER_TABLE_BATCH=1"
+set "VESPER_REAPER=1"
+set "VESPER_RELAY=2"
 set "VESPER_RELAY_COPY=1"
 set "VESPER_CARD_STEPS=2"
-set "VESPER_INDIRECT_BATCH=2"
+set "VESPER_PARALLEL_READBACK=1"
 set "VESPER_MAP_THREADS=1"
 set "VESPER_TITLE_PRIORITIES=0"
 set "VESPER_GPU_KEEP_AWAKE=1"
 set "VESPER_ASYNC_PRESENT=1"
-set "VESPER_PARALLEL_LISTS=1"
 set "VESPER_UPLOAD_AHEAD=1"
-set "VESPER_D3D12_LOW_PRIORITY=0"
-set "VESPER_SUBMIT_FRAMES=3"
-set "VESPER_UPLOAD_THREADS=6"
+set "VESPER_UPLOAD_THREADS=2"
+set "VESPER_UNDER_THREADS=2"
+set "VESPER_VIEW_THREADS=2"
 set "VESPER_UPLOAD_SKIP_CLEAN=1"
-set "VESPER_COALESCE_BARRIERS=1"
+set "VESPER_D3D12_LOW_PRIORITY=0"
+set "VESPER_SUBMIT_FRAMES=2"
+set "VESPER_LIST_POOL_MAX=128"
 set "VESPER_MERGE_LISTS=96"
 set "VESPER_COPY_QUEUE=0"
+set "VESPER_PIPELINE_WAIT_ONCE=1"
+set "VESPER_PIPELINE_WORKERS=2"
+set "VESPER_PIPELINE_LOWEST=1"
+set "VESPER_LIST_THREADS=8"
+set "VESPER_LANE_CORE=0"
+set "VESPER_WORKER_SPIN=0"
+set "VESPER_ASK_SPREAD=0"
+set "VESPER_JOIN_PARTS=16"
+set "VESPER_DSTORAGE_IO=direct"
 
-rem --- Memory, ReBAR, In-Place Hot Regions & Anti-Stutter Frame Pacing (16 GB VRAM / 32 GB RAM) ---
+rem --- Memory, ReBAR Staging, In-Place Hot Regions & Anti-Stutter Pacing (16 GB VRAM / 32 GB RAM) ---
 set "VESPER_RESIDENCY=1"
 set "VESPER_PRESSURE_PHYSICAL=1"
-set "VESPER_PRESSURE_FREE_MB=2560"
+set "VESPER_PRESSURE_FREE_MB=2048"
+set "VESPER_WATCH_RESERVATION=0"
 set "VESPER_WAIT_RESIDENT=textures"
-set "VESPER_TEXTURE_STAGE_MS=35"
-set "VESPER_TEXTURE_STAGE_MB=96"
-set "VESPER_TEXTURE_CATCHUP=0"
-set "VESPER_KEEP_FREED=0"
-set "VESPER_WINDOW_BUDGET_MB=1024"
-set "VESPER_REBAR_WINDOW_MB=1024"
-set "VESPER_REBAR_STAGING=1"
-set "VESPER_REBAR_UPLOAD=1"
-set "VESPER_WINDOW_KB=512"
-set "VESPER_WINDOW_TAILS=1"
-set "VESPER_DEFER_FREE_FRAMES=8"
+set "VESPER_TEXTURE_NO_WAIT=1"
+set "VESPER_TEXTURE_STAGE_MS=4"
+set "VESPER_TEXTURE_STAGE_MB=48"
+set "VESPER_EARLY_TEXTURES_MS=4"
+set "VESPER_BAKE_TEXTURES_MS=48"
+set "VESPER_TEXTURE_CATCHUP=1"
 set "VESPER_TEXTURE_MAX=2048"
+set "VESPER_KEEP_FREED=0"
+set "VESPER_DEFER_FREE_FRAMES=2"
+set "VESPER_WINDOW_BUDGET_MB=1024"
+set "VESPER_REBAR_WINDOW_MB=0"
+set "VESPER_REBAR_STAGING=1"
+set "VESPER_REBAR_UPLOAD=0"
+set "VESPER_WINDOW_KB=1024"
+set "VESPER_WINDOW_TAILS=1"
 set "VESPER_CARD_BUFFERS_MIN_KB=512"
+set "VESPER_INPLACE=0"
+set "VESPER_PORT_EXPAND=1"
 set "VESPER_INPLACE_HOT=1"
 set "VESPER_INPLACE_HOT_MB=512"
 
-rem --- Renderer ports + AVX2 streaming stores + 8-core threading ---
+rem --- Renderer ports, GDKX WC GPU-only copyback & GPU detiling ---
 set "VESPER_PORT_CONSTANTS=1"
 set "VESPER_PORT_DESCRIPTORS=1"
 set "VESPER_PORT_CBV=1"
 set "VESPER_PORT_JOURNAL=1"
-set "VESPER_PORT_GUARD=1"
 set "VESPER_PORT_RT=1"
+set "VESPER_PORT_GUARD=1"
+set "VESPER_GPU_ONLY_COPYBACK=2"
+set "VESPER_CARD_COMPARE_EVERY=30"
+set "VESPER_CARD_TOUCHED=1"
+set "VESPER_CARD_REHASH_RUNS=1"
+set "VESPER_JOIN_COPIES=1"
+set "VESPER_FILL_FORWARD=1"
+set "VESPER_COPY_AHEAD=1"
+set "VESPER_FIND_BY_RANGE=1"
 set "VESPER_STREAM_COPY=1"
 set "VESPER_STREAM_REFRESH=1"
-set "VESPER_JOIN_PARTS=16"
-set "VESPER_LIST_THREADS=8"
-set "VESPER_LANE_CORE=1"
-set "VESPER_WORKER_SPIN=100"
-set "VESPER_ASK_SPREAD=1"
-set "VESPER_PIPELINE_WORKERS=2"
+set "VESPER_GPU_DETILE=1"
+set "VESPER_PARTIAL_DETILE=1"
+set "VESPER_TEXBACK_FREE=1"
 
-rem --- Calibrated interior lighting & reflections ---
+rem --- RDNA 4 shader optimization & calibrated interior lighting ---
+set "VESPER_RDNA_WAVE32=2"
+set "VESPER_LEGACY_MUL_PLAIN=0"
+set "VESPER_NARROW_BARRIER=1"
+set "VESPER_LDS_INIT_HOIST=1"
+set "VESPER_FAST_RCP=1"
+set "VESPER_SHADER_OPT=3007"
+set "VESPER_BVH_INPUT_SKIP=0"
+set "VESPER_BVH_NO_HIT=1"
+set "VESPER_EXPOSURE_CLAMP=0"
+set "VESPER_HDR_SCRUB=1"
 set "VESPER_AMBIENT=0.8"
-set "VESPER_AMBIENT_AIR=0.25"
+set "VESPER_AMBIENT_AIR=0.10"
 set "VESPER_AMBIENT_SHADE=1.35,1.1"
 set "VESPER_AMBIENT_REFLECT=1.0"
 set "VESPER_AMBIENT_SETTLE=250,3,2.0"
@@ -129,11 +167,11 @@ set "VESPER_KBM_PC=1"
 
 if "%MODE%"=="1" (
     set "CONSOLE=series-x"
-    set "VESPER_OUTPUT=1920x1080"
+    set "VESPER_OUTPUT=2560x1440"
     set "VESPER_BORDERLESS=1"
 ) else if "%MODE%"=="2" (
     set "CONSOLE=series-x"
-    set "VESPER_OUTPUT=2560x1440"
+    set "VESPER_OUTPUT=1920x1080"
     set "VESPER_BORDERLESS=1"
 ) else if "%MODE%"=="3" (
     set "CONSOLE=series-s"

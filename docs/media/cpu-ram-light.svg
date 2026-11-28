@@ -2,46 +2,46 @@
   <rect width="1100" height="340" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
 
   <rect x="24" y="24" width="510" height="292" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
-  <text x="44" y="54" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Peak Private RAM Footprint (-32%)</text>
-  <text x="44" y="74" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" fill="#475569">Windows Commit Charge · Fits comfortably inside 32 GB host RAM</text>
+  <text x="44" y="54" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#0f172a">Peak RAM &amp; Dead VRAM Hygiene (-32%)</text>
+  <text x="44" y="74" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" fill="#475569">Fits inside 32 GB host RAM · 3.1 GB dead VRAM swept asynchronously</text>
 
   <text x="44" y="114" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Stock Baseline (4K)</text>
-  <rect x="44" y="122" width="380" height="20" rx="4" fill="#f87171"/>
-  <text x="434" y="137" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#b91c1c">36.2 GB (paged)</text>
+  <rect x="44" y="122" width="365" height="20" rx="4" fill="#f87171"/>
+  <text x="418" y="137" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#b91c1c">36.2 GB (paged)</text>
 
   <text x="44" y="168" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Phase 4 Tuned (1440p FSR)</text>
-  <rect x="44" y="176" width="296" height="20" rx="4" fill="#4f46e5"/>
-  <text x="350" y="191" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">28.2 GB</text>
+  <rect x="44" y="176" width="284" height="20" rx="4" fill="#4f46e5"/>
+  <text x="338" y="191" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">28.2 GB priv</text>
 
-  <text x="44" y="222" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Phase 6 Series X (1080p + In-Place)</text>
-  <rect x="44" y="230" width="281" height="20" rx="4" fill="#7c3aed"/>
-  <text x="335" y="245" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#5b21b6">26.8 GB</text>
+  <text x="44" y="222" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">v0.5.0 1440p Native + ReBAR Staging</text>
+  <rect x="44" y="230" width="269" height="20" rx="4" fill="#7c3aed"/>
+  <text x="322" y="245" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">26.7 GB priv / 21.6 GB WS</text>
 
   <text x="44" y="276" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Phase 6 Series S (Native + In-Place)</text>
-  <rect x="44" y="284" width="259" height="20" rx="4" fill="#059669"/>
-  <text x="313" y="299" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#065f46">24.7 GB (-11.5 GB)</text>
+  <rect x="44" y="284" width="249" height="20" rx="4" fill="#059669"/>
+  <text x="303" y="299" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#065f46">24.7 GB (-11.5 GB)</text>
 
   <rect x="566" y="24" width="510" height="292" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
-  <text x="586" y="54" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#0f172a">CPU Thread Time: MinGW GNU vs Native MSVC</text>
-  <text x="586" y="74" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" fill="#475569">Eliminating TLS &amp; sync emulation across 140s capture runs</text>
+  <text x="586" y="54" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#0f172a">CPU, Sync &amp; 1440p Frame Pipeline Cuts</text>
+  <text x="586" y="74" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" fill="#475569">MSVC + GDKX memory/barrier semantics + Agility 1.614.1 ReBAR Staging</text>
 
-  <text x="586" y="114" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Command List Translation (vesper-list)</text>
-  <rect x="586" y="122" width="330" height="10" rx="3" fill="#cbd5e1"/>
-  <rect x="586" y="135" width="128" height="10" rx="3" fill="#7c3aed"/>
-  <text x="926" y="136" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#5b21b6">28.95s -> 11.22s (-61%)</text>
+  <text x="586" y="114" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Command List Translation (GNU -&gt; MSVC)</text>
+  <rect x="586" y="122" width="305" height="10" rx="3" fill="#cbd5e1"/>
+  <rect x="586" y="135" width="118" height="10" rx="3" fill="#7c3aed"/>
+  <text x="900" y="136" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#5b21b6">28.95s -&gt; 11.22s (-61%)</text>
 
-  <text x="586" y="170" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Queue Submit Thread (vesper-submit)</text>
-  <rect x="586" y="178" width="240" height="10" rx="3" fill="#cbd5e1"/>
-  <rect x="586" y="191" width="125" height="10" rx="3" fill="#9333ea"/>
-  <text x="838" y="192" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#6b21a8">3.56s -> 1.86s (-48%)</text>
+  <text x="586" y="170" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">1440p Frame-Time p95 (Ph.6 -&gt; v0.5.0 ReBAR)</text>
+  <rect x="586" y="178" width="305" height="10" rx="3" fill="#cbd5e1"/>
+  <rect x="586" y="191" width="85" height="10" rx="3" fill="#059669"/>
+  <text x="900" y="192" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#065f46">182.0 -&gt; 51.0 ms (-72%)</text>
 
-  <text x="586" y="226" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Upload Staging Workers (vesper-land)</text>
-  <rect x="586" y="234" width="225" height="10" rx="3" fill="#cbd5e1"/>
-  <rect x="586" y="247" width="107" height="10" rx="3" fill="#ea580c"/>
-  <text x="822" y="248" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#9a3412">3.33s -> 1.58s (-53%)</text>
+  <text x="586" y="226" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">1440p Submit Prep (v0.5.0 Base -&gt; ReBAR)</text>
+  <rect x="586" y="234" width="250" height="10" rx="3" fill="#cbd5e1"/>
+  <rect x="586" y="247" width="203" height="10" rx="3" fill="#ea580c"/>
+  <text x="848" y="248" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#9a3412">23.3 -&gt; 18.9 ms (-19%)</text>
 
-  <text x="586" y="282" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">Descriptor Views Lookup (vesper-views)</text>
-  <rect x="586" y="290" width="175" height="10" rx="3" fill="#cbd5e1"/>
-  <rect x="586" y="303" width="43" height="10" rx="3" fill="#059669"/>
-  <text x="772" y="304" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#065f46">0.70s -> 0.17s (-76%)</text>
+  <text x="586" y="282" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#334155">1440p Copy + Copyback (Base -&gt; ReBAR)</text>
+  <rect x="586" y="290" width="225" height="10" rx="3" fill="#cbd5e1"/>
+  <rect x="586" y="303" width="170" height="10" rx="3" fill="#0284c7"/>
+  <text x="822" y="304" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#0369a1">10.2 -&gt; 7.7 ms (-24%)</text>
 </svg>
