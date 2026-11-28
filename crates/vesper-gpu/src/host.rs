@@ -6566,7 +6566,9 @@ impl Host {
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(shared_prelude));
             }
-            for (_run, (mid_prelude, main_cmd)) in per_run_lists.into_iter().enumerate() {
+            for (run, (mid_prelude, main_cmd)) in per_run_lists.into_iter().enumerate() {
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = run;
                 firsts.push(lists.len());
                 if let Some(p) = mid_prelude {
                     #[cfg(feature = "diagnostics")]
@@ -6577,8 +6579,8 @@ impl Host {
                 marks.push((
                     lists.len(),
                     match &own {
-                        Some(own) if std::ptr::eq(own.list(), runs[_run]) => crate::copystat::Timed::Steps,
-                        _ => crate::copystat::Timed::Title(_run),
+                        Some(own) if std::ptr::eq(own.list(), runs[run]) => crate::copystat::Timed::Steps,
+                        _ => crate::copystat::Timed::Title(run),
                     },
                 ));
                 lists.push(main_cmd);

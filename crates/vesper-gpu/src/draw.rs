@@ -1271,7 +1271,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let changed = host.buffer_changes();
-    let all = kept.passes == 0 || (kept.passes % HEAP_ROUND == 0 && !heap_spread());
+    let all = kept.passes == 0 || (kept.passes.is_multiple_of(HEAP_ROUND) && !heap_spread());
     let slots = if all {
         kept.clear_all();
         host.buffer_slots()
@@ -4586,7 +4586,7 @@ impl State {
                     && desc.Width == 1
                     && desc.Height == 1
                     && desc.Format.0 == 2
-                    && crate::lightprobe::clamp_exposure(list, &target)
+                    && crate::lightprobe::clamp_exposure(list, target)
                 {
                     self.batch = None;
                     self.host_pipeline = 0;

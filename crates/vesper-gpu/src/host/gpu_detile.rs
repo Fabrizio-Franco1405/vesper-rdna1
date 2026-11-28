@@ -569,10 +569,10 @@ pub(crate) fn shared_scratch(host: &Host, size: u64) -> Option<ID3D12Resource> {
     }
     let buffer = host.uav_buffer(class)?;
     crate::host::name(&buffer, || format!("gpu detile scratch {class:#x}"));
-    if class <= MAX_RETAINED {
-        if let Some((_, old)) = slot.0.replace((class, buffer.clone())) {
-            crate::host::retire(old);
-        }
+    if class <= MAX_RETAINED
+        && let Some((_, old)) = slot.0.replace((class, buffer.clone()))
+    {
+        crate::host::retire(old);
     }
     Some(buffer)
 }
@@ -594,10 +594,10 @@ pub(crate) fn record_detile_subresources(
     let Some(pass) = pass() else {
         return false;
     };
-    let Some((shifts, nbits)) = swizzle_shifts(layout) else {
+    let Some(swizzle) = swizzle_shifts(layout) else {
         return false;
     };
-    let Some(dispatches) = build_dispatches(layout, shifts, nbits, src_len, dst_uav, dst_len, jobs, 0) else {
+    let Some(dispatches) = build_dispatches(layout, swizzle, src_len, dst_uav, dst_len, jobs, 0) else {
         return false;
     };
     let needs_src = jobs.iter().any(|j| !j.zero);
@@ -626,8 +626,7 @@ pub(crate) fn record_detile_subresources(
 
 fn build_dispatches(
     layout: &Layout,
-    shifts: [u32; 3],
-    nbits: [u32; 3],
+    (shifts, nbits): ([u32; 3], [u32; 3]),
     src_len: u64,
     dst_uav: &ID3D12Resource,
     dst_len: u64,
@@ -868,8 +867,7 @@ pub(crate) fn record_batch(
             }
             let Some(dispatches) = build_dispatches(
                 item.layout,
-                shifts,
-                nbits,
+                (shifts, nbits),
                 item.raw_size,
                 &scratch,
                 item.total_linear_bytes,

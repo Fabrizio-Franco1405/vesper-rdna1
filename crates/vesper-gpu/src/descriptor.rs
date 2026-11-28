@@ -337,20 +337,20 @@ fn sync_thread() -> bool {
                     drop(r);
                     target
                 };
-                let _over = target.map(|t| {
-                    last = std::time::Instant::now();
-                    Over(t)
-                });
-                let _round = crate::timeline::span(if target.is_some() {
-                    "the heaps' records, for a submission"
-                } else {
-                    "the heaps' records, early"
-                });
-                let _ = std::panic::catch_unwind(sync_heaps_marked);
-                // Signal `SYNC_DONE` before aged-slot maintenance so `vesper-submit`
-                // leaves immediately; maintenance runs in preemptible chunks.
-                drop(_over);
-                drop(_round);
+                {
+                    let _round = crate::timeline::span(if target.is_some() {
+                        "the heaps' records, for a submission"
+                    } else {
+                        "the heaps' records, early"
+                    });
+                    let _over = target.map(|t| {
+                        last = std::time::Instant::now();
+                        Over(t)
+                    });
+                    let _ = std::panic::catch_unwind(sync_heaps_marked);
+                    // Signal `SYNC_DONE` before aged-slot maintenance so `vesper-submit`
+                    // leaves immediately; `_over` drops before `_round`.
+                }
                 let frame = crate::frame::current();
                 if SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire)
                     && (frame != last_maint_frame || !maint_pending.is_empty())

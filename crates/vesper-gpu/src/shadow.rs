@@ -6077,7 +6077,7 @@ fn made_aside(
     let built = build(len);
     let result = {
         let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-        let out = if let Some(entry) = map.get_mut(&key) {
+        if let Some(entry) = map.get_mut(&key) {
             entry.making = false;
             if entry.shadow.is_none() {
                 if let Some(shadow) = &built {
@@ -6096,8 +6096,7 @@ fn made_aside(
                 crate::host::retire(shadow);
             }
             None
-        };
-        out
+        }
     };
     let mut seq = ASIDE.0.lock().unwrap_or_else(|e| e.into_inner());
     *seq = seq.wrapping_add(1);

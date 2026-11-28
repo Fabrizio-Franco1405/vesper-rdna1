@@ -70,7 +70,7 @@ unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     if record.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION {
         if record.NumberParameters >= 2 {
-            let fault_addr = (record.ExceptionInformation[1] as usize) & !4095;
+            let fault_addr = record.ExceptionInformation[1] & !4095;
             let mut mbi = MEMORY_BASIC_INFORMATION::default();
             // SAFETY: query valid process virtual range at fault address.
             if unsafe { VirtualQuery(fault_addr as *const _, &mut mbi, size_of_val(&mbi)) } != 0
