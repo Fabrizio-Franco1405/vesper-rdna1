@@ -450,13 +450,26 @@ struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     dummy_src: ID3D12Resource,
-    scratch: Mutex<Option<Scratch>>,
+    scratch_pool: Mutex<Vec<Scratch>>,
 }
 
-// SAFETY: D3D12 objects are free-threaded; mutable scratch ring state is under `Mutex`.
+// SAFETY: D3D12 objects are free-threaded; mutable scratch pool is under `Mutex`.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
+
+fn com_refcount(res: &ID3D12Resource) -> u32 {
+    use windows::core::Interface;
+    let raw = res.as_raw();
+    // SAFETY: `res` is a live COM object implementing `IUnknown` at vtable slots 1 (`AddRef`) and 2 (`Release`).
+    unsafe {
+        let vtbl = *(raw as *const *const usize);
+        let add_ref: extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtbl.add(1));
+        let release: extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        let _ = add_ref(raw);
+        release(raw)
+    }
+}
 
 fn make_pass(host: &Host) -> windows::core::Result<Pass> {
     let code = crate::host::compile(SOURCE, s!("detile"), s!("cs_5_1"))?;
@@ -481,7 +494,7 @@ fn make_pass(host: &Host) -> windows::core::Result<Pass> {
             root,
             pso,
             dummy_src,
-            scratch: Mutex::new(None),
+            scratch_pool: Mutex::new(Vec::new()),
         })
     }
 }
@@ -497,28 +510,43 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
-/// Ensures the shared GPU scratch UAV ring is at least `needed` bytes and
-/// returns `(buffer, actual_size, needs_common_to_uav_transition)`.
-fn acquire_scratch(pass: &Pass, needed: u64) -> Option<(ID3D12Resource, u64, bool)> {
-    let mut guard = pass.scratch.lock().unwrap_or_else(|e| e.into_inner());
-    let need_alloc = guard.as_ref().is_none_or(|s| s.size < needed);
-    if need_alloc {
-        let host = host()?;
-        let size = needed.max(INITIAL_SCRATCH).next_multiple_of(SCRATCH_ALIGN);
-        let buffer = host.uav_buffer(size)?;
-        crate::host::name(&buffer, || format!("GPU detile scratch ring {size:#x}"));
-        if let Some(old) = guard.replace(Scratch {
-            buffer,
-            size,
-            in_uav: false,
-        }) {
-            crate::host::retire(old.buffer);
-        }
+/// Checks out an idle GPU scratch UAV buffer (`com_refcount == 1`, meaning zero
+/// in-flight command lists on any queue reference it) of at least `needed` bytes,
+/// allocating a fresh buffer if every pooled entry is still in flight.
+fn acquire_scratch(pass: &Pass, needed: u64) -> Option<Scratch> {
+    let mut pool = pass.scratch_pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = pool
+        .iter()
+        .position(|s| s.size >= needed && com_refcount(&s.buffer) == 1)
+    {
+        return Some(pool.swap_remove(idx));
     }
-    let s = guard.as_mut()?;
-    let promote = !s.in_uav;
-    s.in_uav = true;
-    Some((s.buffer.clone(), s.size, promote))
+    // Retire one idle undersized buffer if pool is getting large.
+    if pool.len() >= 6
+        && let Some(idx) = pool.iter().position(|s| com_refcount(&s.buffer) == 1)
+    {
+        let old = pool.swap_remove(idx);
+        crate::host::retire(old.buffer);
+    }
+    drop(pool);
+    let host = host()?;
+    let size = needed.max(INITIAL_SCRATCH).next_multiple_of(SCRATCH_ALIGN);
+    let buffer = host.uav_buffer(size)?;
+    crate::host::name(&buffer, || format!("GPU detile scratch {size:#x}"));
+    Some(Scratch {
+        buffer,
+        size,
+        in_uav: false,
+    })
+}
+
+fn release_scratch(pass: &Pass, scratch: Scratch) {
+    let mut pool = pass.scratch_pool.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 8 {
+        pool.push(scratch);
+    } else {
+        crate::host::retire(scratch.buffer);
+    }
 }
 
 /// Single reusable device-local UAV scratch buffer (>= 64 KiB, growing on demand
@@ -797,11 +825,14 @@ pub(crate) fn record_batch(
 
     let cap = batch_cap().max(max_item);
     let wanted = sum_bytes.min(cap).max(max_item);
-    let Some((scratch, scratch_size, mut from_common)) = acquire_scratch(pass, wanted) else {
+    let Some(mut scratch_entry) = acquire_scratch(pass, wanted) else {
         return (0..items.len()).collect();
     };
+    let scratch_size = scratch_entry.size;
+    let mut from_common = !scratch_entry.in_uav;
+    let scratch = scratch_entry.buffer.clone();
     let chunk_cap = scratch_size.min(cap).max(max_item);
-    host_list.keep(&scratch);
+    let mut used_scratch = false;
 
     let mut detiled_count = 0u64;
     let mut detiled_bytes = 0u64;
@@ -854,6 +885,10 @@ pub(crate) fn record_batch(
 
         if chunk_dispatches.is_empty() {
             continue;
+        }
+        if !used_scratch {
+            host_list.keep(&scratch);
+            used_scratch = true;
         }
 
         // SAFETY: open direct prelude list; disjoint scratch regions; `texture` in COPY_DEST.
@@ -923,6 +958,8 @@ pub(crate) fn record_batch(
         }
     }
 
+    scratch_entry.in_uav = !from_common;
+    release_scratch(pass, scratch_entry);
     TEXTURES_DETILED.fetch_add(detiled_count, Ordering::Relaxed);
     BYTES_DETILED.fetch_add(detiled_bytes, Ordering::Relaxed);
     failed

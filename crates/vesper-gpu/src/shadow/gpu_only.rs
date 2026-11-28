@@ -128,6 +128,13 @@ impl GpuOnlyTracker {
             return false;
         }
         let to = offset.saturating_add(len);
+        // In mode 2, one-shot CPU cold-fill initialization before the first GPU
+        // write should not permanently block promotion if CPU writes stop once
+        // the GPU owns the buffer. Subsequent CPU writes overlapping `gpu_ranges`
+        // still demote immediately.
+        if mode == 2 && self.gpu_frames == 0 && self.gpu_ranges.is_empty() {
+            self.cpu_ranges.clear();
+        }
         insert_range(&mut self.gpu_ranges, offset, to);
         if mode == 1 && !self.cpu_ranges.is_empty() {
             self.demote();
@@ -156,6 +163,11 @@ impl GpuOnlyTracker {
     /// Returns `true` if a promoted buffer had to demote due to overlap (or mode `1`).
     pub(crate) fn note_cpu_write(&mut self, offset: usize, len: usize) -> bool {
         if len == 0 {
+            return false;
+        }
+        if mode() == 2 && self.gpu_ranges.is_empty() {
+            // Cold-fill before any GPU writes; keep tracking after GPU takes over.
+            insert_range(&mut self.cpu_ranges, offset, offset.saturating_add(len));
             return false;
         }
         insert_range(&mut self.cpu_ranges, offset, offset.saturating_add(len));
@@ -328,12 +340,28 @@ mod tests {
 
         let mut t2 = GpuOnlyTracker::default();
         let big = 8 << 20;
+        // Initial cold-fill CPU write before any GPU write is cleared on first GPU write in mode 2,
+        // but any CPU write overlapping GPU writes once active rejects promotion permanently.
+        assert!(!t2.note_gpu_write(1, big, 0, 20 * PIECE));
         t2.note_cpu_write(0, 4096);
-        for f in 1..=65 {
-            // GPU write overlaps CPU write at offset 0 -> rejected.
+        for f in 2..=65 {
+            // GPU write overlaps active CPU write at offset 0 -> rejected.
             assert!(!t2.note_gpu_write(f, big, 0, 20 * PIECE));
         }
         assert!(!t2.is_promoted());
+
+        // One-shot cold-fill before any GPU writes still promotes after 60 GPU-only frames in mode 2.
+        let mut t3 = GpuOnlyTracker::default();
+        t3.note_cpu_write(0, big as usize);
+        let mut promoted = false;
+        for f in 1..=60 {
+            if t3.note_gpu_write(f, big, 0, 20 * PIECE) {
+                promoted = true;
+            }
+        }
+        assert!(promoted && t3.is_promoted());
+        assert!(t3.note_cpu_write(0, 4096));
+        assert!(!t3.is_promoted());
     }
 
     #[test]

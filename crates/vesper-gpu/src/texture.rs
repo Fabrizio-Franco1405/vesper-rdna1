@@ -1405,43 +1405,44 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            let prev_asked = last.asked;
-            if prev_asked != 0 && written.iter().all(|&(_, w)| w <= prev_asked) {
-                return 0;
-            }
-            let sub_mask = if prev_asked != 0 {
-                dirty_subs_from_pages(
-                    &self.layout,
-                    self.first,
-                    self.mips,
-                    self.footprints.len(),
-                    start,
-                    size,
-                    &written,
-                    prev_asked,
-                )
-            } else {
-                all_subs_mask(self.footprints.len())
-            };
-            last.asked = now;
-            if sub_mask == 0 {
-                return 0;
-            }
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile_masked(read, last, sub_mask);
-            });
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
-        }
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let guard_on = *GUARD.get_or_init(|| std::env::var_os("VESPER_TEXTURE_GUARD").is_none_or(|v| v != "0"));
         let mut blind = false;
         if !alone
-            && *GUARD.get_or_init(|| std::env::var_os("VESPER_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, written, used_guards)) =
+                waited(1, || crate::watch::writes_either(start, start + size, guard_on))
         {
+            if !used_guards {
+                let prev_asked = last.asked;
+                if prev_asked != 0 && written.iter().all(|&(_, w)| w <= prev_asked) {
+                    return 0;
+                }
+                let sub_mask = if prev_asked != 0 {
+                    dirty_subs_from_pages(
+                        &self.layout,
+                        self.first,
+                        self.mips,
+                        self.footprints.len(),
+                        start,
+                        size,
+                        &written,
+                        prev_asked,
+                    )
+                } else {
+                    all_subs_mask(self.footprints.len())
+                };
+                last.asked = now;
+                if sub_mask == 0 {
+                    return 0;
+                }
+                with_read(size, |read| {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                    self.detile_masked(read, last, sub_mask);
+                });
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+                return size;
+            }
             const HASH_EVERY: u64 = 8;
             let prev_asked = last.asked;
             let unwritten = prev_asked != 0 && written.iter().all(|&(_, w)| w <= prev_asked);
@@ -1519,11 +1520,11 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return false;
                 }
-                let had_prev = last.hash.is_some();
-                last.hash = Some(hash);
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
+                let had_prev = last.hash.is_some();
+                last.hash = Some(hash);
                 let sub_mask = self.changed_subs_by_hash(read, last, had_prev);
                 self.detile_masked(read, last, sub_mask);
                 true

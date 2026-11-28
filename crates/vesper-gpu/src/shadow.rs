@@ -3541,7 +3541,9 @@ pub(crate) fn let_go_idle() {
         let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
         *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
         match *band {
-            crate::host::RamBand::Calm => {}
+            crate::host::RamBand::Calm => {
+                keep = bytes;
+            }
             crate::host::RamBand::Watch => {
                 idle_ms = idle_ms.min(10_000);
                 keep = bytes;
@@ -3583,6 +3585,7 @@ pub(crate) fn let_go_idle() {
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
     if !gone.is_empty() {
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -5653,8 +5656,14 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
-/// Answers a thread remembers.
-const FOUND_MOST: usize = 4096;
+/// How often [`LOOSE`] had a window inserted or removed.
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// Answers a thread remembers: 1024 buckets x 2 ways + 8-entry MRU ring.
+const FOUND_BUCKETS: usize = 1024;
+const FOUND_MOST: usize = FOUND_BUCKETS * 2;
+const FOUND_MRU: usize = 8;
+const FOUND_COUNT_FLUSH: u64 = 256;
 
 /// 1 MiB generation slots for [`VESPER_FIND_BY_RANGE`].
 const GENERATIONS: usize = 4096;
@@ -5719,12 +5728,72 @@ pub(crate) fn found_line(frames: f64) {
     }
 }
 
-/// An ask (address, bytes), generation/kind it was answered at, and the answer.
-type Found = (u64, u64, u64, bool, std::sync::Weak<Shadow>);
+/// An interval `[start, end)` covered by `shadow` at `(generation, ranged)`.
+/// When `ranged` is true, `[start, end)` is clamped to a single 1 MiB bucket
+/// so any request contained within `[start, end)` shares the exact same
+/// `GENERATIONS_BY_RANGE` slot.
+/// A verified sub-interval `[start, end)` guaranteed to resolve to `shadow`
+/// (never containing any inner overlapping buffer in `BUFFERS`). When `ranged`
+/// is true, `[start, end)` is also clamped to a single 1 MiB bucket so any
+/// request contained within `[start, end)` shares the same `GENERATIONS_BY_RANGE`
+/// slot. When `exact` is true, only an exact `(start, end)` match is accepted.
+#[derive(Default)]
+struct FoundSlot {
+    start: u64,
+    end: u64,
+    generation: u64,
+    /// `0` for `BUFFERS` entries; non-zero `LOOSE_CHANGED` generation for `LOOSE` windows.
+    loose_gen: u64,
+    ranged: bool,
+    exact: bool,
+    /// `0` for `BUFFERS`; `1 + ((unsized as u8) << 1) | (any as u8)` for `LOOSE`.
+    loose_mode: u8,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+struct FoundCache {
+    mru: [FoundSlot; FOUND_MRU],
+    mru_next: usize,
+    buckets: Vec<[FoundSlot; 2]>,
+    counts: [u64; 4],
+}
+
+impl FoundCache {
+    fn new() -> Self {
+        Self {
+            mru: std::array::from_fn(|_| FoundSlot::default()),
+            mru_next: 0,
+            buckets: Vec::new(),
+            counts: [0; 4],
+        }
+    }
+
+    #[inline]
+    fn tally(&mut self, hit: bool, ranged: bool) {
+        if hit {
+            self.counts[0] += 1;
+            if ranged {
+                self.counts[2] += 1;
+            } else {
+                self.counts[3] += 1;
+            }
+        } else {
+            self.counts[1] += 1;
+        }
+        if (self.counts[0] + self.counts[1]) >= FOUND_COUNT_FLUSH {
+            for i in 0..4 {
+                if self.counts[i] != 0 {
+                    FOUND_COUNTS[i].fetch_add(self.counts[i], Ordering::Relaxed);
+                    self.counts[i] = 0;
+                }
+            }
+        }
+    }
+}
 
 thread_local! {
-    /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the ask.
-    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Interval-matching TLS shadow cache: 8-entry MRU + 1024x2-way 1 MiB table.
+    static FOUND: std::cell::RefCell<FoundCache> = std::cell::RefCell::new(FoundCache::new());
 }
 
 /// Whether [`FOUND`] is kept (`VESPER_QUICK_FIND=0`: not).
@@ -5732,14 +5801,24 @@ fn quick_find() -> bool {
     crate::toggled!("VESPER_QUICK_FIND")
 }
 
-fn found_at(address: u64, len: u64) -> usize {
-    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 52) as usize % FOUND_MOST
+#[inline]
+fn found_bucket(address: u64) -> usize {
+    let page = address >> 20;
+    let h = page.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 54) as usize) & (FOUND_BUCKETS - 1)
+}
+
+#[inline]
+fn loose_mode(unsized_ask: bool, any: bool) -> u8 {
+    1 + ((u8::from(unsized_ask) << 1) | u8::from(any))
 }
 
 /// What this thread remembers of an ask, if nothing in its range changed since.
-fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+fn found(address: u64, len: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let req_end = address.checked_add(len.max(1))?;
     let (generation, ranged) = generation_for(address, len);
+    let loose_gen = LOOSE_CHANGED.load(Ordering::Acquire);
+    let mode = loose_mode(unsized_ask, any);
     #[cfg(not(target_arch = "x86_64"))]
     let (generation, ranged) = {
         let _ = (generation, ranged);
@@ -5750,42 +5829,159 @@ fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
             (BUFFERS_CHANGED.load(Ordering::SeqCst), false)
         }
     };
-    let shadow = FOUND.with(|f| {
-        let f = f.borrow();
-        let (a, n, at, r, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at, *r) == (address, len, generation, ranged))
-            .then(|| shadow.upgrade())
-            .flatten()
-    });
-    let Some(shadow) = shadow else {
-        FOUND_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-        return None;
+    let matches = |slot: &FoundSlot| -> bool {
+        let in_span = if slot.exact {
+            address == slot.start && req_end == slot.end
+        } else {
+            address >= slot.start && req_end <= slot.end
+        };
+        in_span
+            && slot.generation == generation
+            && slot.ranged == ranged
+            && (slot.loose_gen == 0 || (slot.loose_gen == loose_gen && slot.loose_mode == mode))
     };
+    let hit = FOUND.with(|f| {
+        let mut cache = f.borrow_mut();
+        for slot in &cache.mru {
+            if matches(slot) && let Some(s) = slot.shadow.upgrade() {
+                return Some((s, slot.loose_gen != 0));
+            }
+        }
+        if !cache.buckets.is_empty() {
+            let b = found_bucket(address);
+            for way in 0..2 {
+                let slot = &cache.buckets[b][way];
+                if matches(slot) && let Some(s) = slot.shadow.upgrade() {
+                    let is_loose = slot.loose_gen != 0;
+                    if way == 1 {
+                        cache.buckets[b].swap(0, 1);
+                    }
+                    return Some((s, is_loose));
+                }
+            }
+        }
+        cache.tally(false, ranged);
+        None
+    });
+    let (shadow, is_loose) = hit?;
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(Ordering::SeqCst);
     // `Weak::upgrade` above executed an atomic RMW / full fence.
-    if generation_for(address, len) == (generation, ranged) {
-        FOUND_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-        if ranged {
-            FOUND_COUNTS[2].fetch_add(1, Ordering::Relaxed);
-        } else {
-            FOUND_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+    if generation_for(address, len) == (generation, ranged)
+        && (!is_loose || LOOSE_CHANGED.load(Ordering::Acquire) == loose_gen)
+    {
+        if is_loose {
+            let now = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != now {
+                shadow.used.store(now, Ordering::Relaxed);
+            }
+            if shadow.asked[0].load(Ordering::Relaxed) > address {
+                shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+            }
+            if shadow.asked[1].load(Ordering::Relaxed) < req_end {
+                shadow.asked[1].fetch_max(req_end, Ordering::Relaxed);
+            }
+            if unsized_ask {
+                shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        FOUND.with(|f| f.borrow_mut().tally(true, ranged));
         Some(shadow)
     } else {
-        FOUND_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        FOUND.with(|f| f.borrow_mut().tally(false, ranged));
         None
     }
 }
 
-/// Remembers an answer given while `(generation, ranged)` was the generation.
-fn remember(address: u64, len: u64, generation: (u64, bool), shadow: &Arc<Shadow>) {
+/// Remembers an answer over the proven inner-buffer-free sub-interval
+/// `[safe_lo, safe_hi)`. If `[safe_lo, safe_hi)` does not cover `[address, req_end)`
+/// (e.g., an inner buffer ends inside `[address, req_end)`), caches only the
+/// exact `(address, req_end)` span so shorter inner queries never alias.
+#[allow(clippy::too_many_arguments)]
+fn remember(
+    address: u64,
+    len: u64,
+    safe_lo: u64,
+    safe_hi: u64,
+    generation: (u64, bool),
+    loose_gen: u64,
+    mode: u8,
+    shadow: &Arc<Shadow>,
+) {
+    let req_end = address.saturating_add(len.max(1));
+    let shadow_end = shadow.start.saturating_add(shadow.len);
+    let mut lo = shadow.start.max(safe_lo);
+    let mut hi = shadow_end.min(safe_hi);
+    if generation.1 {
+        let bucket_lo = address & !((1u64 << 20) - 1);
+        let bucket_hi = bucket_lo.saturating_add(1u64 << 20);
+        lo = lo.max(bucket_lo);
+        hi = hi.min(bucket_hi);
+    }
+    let (start, end, exact) = if lo <= address && hi >= req_end && lo < hi {
+        (lo, hi, false)
+    } else {
+        (address, req_end, true)
+    };
+    if start >= end {
+        return;
+    }
+    let weak = Arc::downgrade(shadow);
     FOUND.with(|f| {
-        let mut f = f.borrow_mut();
-        if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, false, std::sync::Weak::new()));
+        let mut cache = f.borrow_mut();
+        if cache.buckets.is_empty() {
+            cache.buckets.resize_with(FOUND_BUCKETS, || [FoundSlot::default(), FoundSlot::default()]);
         }
-        f[found_at(address, len)] = (address, len, generation.0, generation.1, Arc::downgrade(shadow));
+        // Update MRU ring (replace matching interval or advance cursor).
+        if let Some(slot) = cache.mru.iter_mut().find(|s| {
+            s.start == start
+                && s.end == end
+                && s.ranged == generation.1
+                && s.exact == exact
+                && s.loose_mode == mode
+        }) {
+            slot.generation = generation.0;
+            slot.loose_gen = loose_gen;
+            slot.shadow = weak.clone();
+        } else {
+            let idx = cache.mru_next;
+            cache.mru_next = (idx + 1) % FOUND_MRU;
+            cache.mru[idx] = FoundSlot {
+                start,
+                end,
+                generation: generation.0,
+                loose_gen,
+                ranged: generation.1,
+                exact,
+                loose_mode: mode,
+                shadow: weak.clone(),
+            };
+        }
+        // Insert into 2-way 1 MiB bucket (evicting way 1, newest in way 0).
+        let b = found_bucket(address);
+        let pair = &mut cache.buckets[b];
+        if pair[0].start == start
+            && pair[0].end == end
+            && pair[0].ranged == generation.1
+            && pair[0].exact == exact
+            && pair[0].loose_mode == mode
+        {
+            pair[0].generation = generation.0;
+            pair[0].loose_gen = loose_gen;
+            pair[0].shadow = weak;
+        } else {
+            pair.swap(0, 1);
+            pair[0] = FoundSlot {
+                start,
+                end,
+                generation: generation.0,
+                loose_gen,
+                ranged: generation.1,
+                exact,
+                loose_mode: mode,
+                shadow: weak,
+            };
+        }
     });
 }
 
@@ -5964,6 +6160,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if !gone.is_empty() {
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
     }
     {
         // As `lookup` finds a buffer: among the entries overlapping `[at, end)`.
@@ -6095,24 +6294,71 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    let unsized_ask = len <= 1;
+    if quick && let Some(shadow) = found(address, len, unsized_ask, any) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    let buf_gen = generation_for(address, len);
     let key = {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        let mut clamp_lo = 0u64;
+        let mut scanned = 0usize;
+        let mut hit = None;
+        for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+            scanned += 1;
+            if e.end >= end {
+                hit = Some((k, e));
+                break;
+            }
+            clamp_lo = clamp_lo.max(e.end);
+        }
+        match hit {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some((k, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
-                    remember(address, len, generation_for(address, len), shadow);
+                    let next_start = map
+                        .range((address.saturating_add(1), 0)..)
+                        .next()
+                        .map_or(u64::MAX, |(nk, _)| nk.0);
+                    let safe_lo = k.0.max(clamp_lo);
+                    remember(address, len, safe_lo, next_start, generation_for(address, len), 0, 0, shadow);
                 }
                 return Some(shadow.clone());
             }
             Some((k, _)) => *k,
             None => {
+                let next_start = if quick && scanned < 64 {
+                    map.range((address.saturating_add(1), 0)..)
+                        .next()
+                        .map_or(u64::MAX, |(nk, _)| nk.0)
+                } else {
+                    0
+                };
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                let loose_gen = LOOSE_CHANGED.load(Ordering::Acquire);
+                let shadow = loose(address, end, unsized_ask, any)?;
+                if quick && generation_for(address, len) == buf_gen {
+                    let cur_loose = LOOSE_CHANGED.load(Ordering::Acquire);
+                    let lg = if cur_loose == loose_gen { loose_gen } else { cur_loose };
+                    let (w_start, w_len) = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+                    let (safe_lo, safe_hi) = if scanned < 64 {
+                        (clamp_lo.max(w_start), next_start.min(w_start.saturating_add(w_len)))
+                    } else {
+                        (u64::MAX, 0)
+                    };
+                    remember(
+                        address,
+                        len,
+                        safe_lo,
+                        safe_hi,
+                        buf_gen,
+                        lg,
+                        loose_mode(unsized_ask, any),
+                        &shadow,
+                    );
+                }
+                return Some(shadow);
             }
         }
     };
@@ -6365,10 +6611,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // The window is there already (nearly always): check under `LOOSE.read()`
+    // for all modes first so 14 recording/heap threads never serialize on `LOOSE.write()`.
+    {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let existing_key = if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end)
+        } else if any && fine() && !unsized_ask {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end)
+        } else {
+            Some(named)
+        };
+        if let Some(k) = existing_key && let Some(shadow) = map.get(&k) {
             note(shadow);
             return Some(shadow.clone());
         }
@@ -6409,6 +6665,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, p_start, p_len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -6422,6 +6679,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         return Some(shadow);
     }
     // With room for windows on the card (`window_card_most`): shaders get a
@@ -6474,6 +6732,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
     Some(shadow)
 }
 
@@ -6845,16 +7104,73 @@ mod track2_tests {
         let shadow_a = Shadow::unbacked(base_a, std::ptr::null_mut(), 0x1_0000, false);
         let gen_a = generation_for(base_a, 0x1000);
         assert!(gen_a.1);
-        remember(base_a, 0x1000, gen_a, &shadow_a);
-        assert!(found(base_a, 0x1000).is_some());
+        remember(base_a, 0x1000, base_a, base_a + 0x1_0000, gen_a, 0, 0, &shadow_a);
+        assert!(found(base_a, 0x1000, false, false).is_some());
+        // Sub-offset inside the same 1 MiB bucket hits via interval match!
+        assert!(found(base_a + 0x2400, 0x400, false, false).is_some());
 
         // Mutating an unrelated 1 MiB bucket keeps `base_a` cached.
         changed_over(base_b, base_b + 0x1_0000);
-        assert!(found(base_a, 0x1000).is_some());
+        assert!(found(base_a, 0x1000, false, false).is_some());
 
         // Mutating `base_a`'s bucket invalidates only its slot.
         changed_over(base_a, base_a + 0x1000);
-        assert!(found(base_a, 0x1000).is_none());
+        assert!(found(base_a, 0x1000, false, false).is_none());
+
+        // Loose entries invalidate on `LOOSE_CHANGED` as well as buffer changes.
+        let lg = LOOSE_CHANGED.load(Ordering::Acquire);
+        let gen_a2 = generation_for(base_a, 0x1000);
+        let mode = loose_mode(false, true);
+        remember(base_a, 0x1000, base_a, base_a + 0x1_0000, gen_a2, lg, mode, &shadow_a);
+        assert!(found(base_a + 0x100, 0x200, false, true).is_some());
+        assert!(found(base_a + 0x100, 0x200, false, false).is_none());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        assert!(found(base_a + 0x100, 0x200, false, true).is_none());
+    }
+
+    #[test]
+    fn nested_inner_buffer_never_aliases_outer_buffer_in_tls_cache() {
+        let outer_start = 0x5_2000_0000u64;
+        let outer_len = 0x10_0000u64;
+        let inner_start = 0x5_2004_0000u64;
+        let inner_len = 0x1_0000u64;
+        let outer = Shadow::unbacked(outer_start, std::ptr::null_mut(), outer_len, false);
+        let inner = Shadow::unbacked(inner_start, std::ptr::null_mut(), inner_len, false);
+        {
+            let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                (outer_start, 0x8888_0001),
+                Entry { end: outer_start + outer_len, shadow: Some(outer.clone()), making: false },
+            );
+            map.insert(
+                (inner_start, 0x8888_0002),
+                Entry { end: inner_start + inner_len, shadow: Some(inner.clone()), making: false },
+            );
+        }
+        changed_over(outer_start, outer_start + outer_len);
+
+        // Lookup before inner buffer populates clamped `[outer_start, inner_start)`.
+        let got_before = lookup(outer_start + 0x1000, 0x1000, false).unwrap();
+        assert!(Arc::ptr_eq(&got_before, &outer));
+        // Lookup inside inner buffer must NOT alias outer!
+        let got_inner1 = lookup(inner_start + 0x1000, 0x1000, false).unwrap();
+        assert!(Arc::ptr_eq(&got_inner1, &inner));
+
+        // Lookup after inner buffer populates clamped `[inner_end, outer_end)`.
+        let got_after = lookup(outer_start + 0x6_0000, 0x1000, false).unwrap();
+        assert!(Arc::ptr_eq(&got_after, &outer));
+        let got_inner2 = lookup(inner_start + 0x2000, 0x1000, false).unwrap();
+        assert!(Arc::ptr_eq(&got_inner2, &inner));
+
+        // Lookup starting inside inner but extending past inner_end resolves to outer (exact-only).
+        let got_span = lookup(inner_start, 0x2_0000, false).unwrap();
+        assert!(Arc::ptr_eq(&got_span, &outer));
+        // Shorter lookup at exact same start address must still resolve to inner!
+        let got_inner3 = lookup(inner_start, 0x1000, false).unwrap();
+        assert!(Arc::ptr_eq(&got_inner3, &inner));
+
+        unregister(0x8888_0001, outer_start);
+        unregister(0x8888_0002, inner_start);
     }
 
     #[test]

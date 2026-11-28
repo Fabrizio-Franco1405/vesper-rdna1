@@ -327,19 +327,20 @@ pub(in crate::emit) fn lds_barrier_safe(p: &Program, st: &Structured, group: u32
                 if !is_lds(inst) {
                     continue;
                 }
-                if name.starts_with("ds_append") || name.starts_with("ds_consume") {
-                    return false;
-                }
+                // Only pure `ds_read*` and `ds_write*` can be proven safe across
+                // Wave64 -> Wave32 split; reject all LDS atomics / RMW / lane ops.
                 if name.starts_with("ds_read") {
                     if (st_b & SEEN_WRITE) != 0 {
                         return false;
                     }
                     st_b |= SEEN_READ;
-                } else {
-                    if (st_b & SEEN_READ) != 0 {
+                } else if name.starts_with("ds_write") {
+                    if (st_b & (SEEN_READ | SEEN_WRITE)) != 0 {
                         return false;
                     }
                     st_b |= SEEN_WRITE;
+                } else {
+                    return false;
                 }
             }
             if inn != state_in[b] || st_b != state_out[b] {
@@ -1023,9 +1024,12 @@ impl<'a> Lower<'a> {
             }
         }
 
+        let is_smem_store = |i: &Inst| matches!(&i.fields, Fields::Smem { .. }) && i.name().contains("_store_");
         const BIT_WRITTEN: u8 = 1;
         const BIT_WAITED: u8 = 2;
         const BIT_GLOBAL: u8 = 4;
+        const BIT_SMEM_WRITTEN: u8 = 8;
+        const BIT_SMEM_WAITED: u8 = 16;
         let mut state_in = vec![0u8; n];
         let mut state_out = vec![0u8; n];
         let step = |b: usize, mut st: u8, mut record: Option<&mut HashMap<Site, u8>>| -> u8 {
@@ -1042,16 +1046,26 @@ impl<'a> Lower<'a> {
                         st |= BIT_GLOBAL;
                     }
                 }
+                // Scalar stores (`s_store_*` / `s_buffer_store_*`) complete on
+                // `lgkmcnt`, not `vmcnt`/`vscnt`.
+                if (st & BIT_SMEM_WRITTEN) != 0 && ((inst_wait(inst) & wait::LGKM) != 0 || is_cache_op(inst)) {
+                    st |= BIT_SMEM_WAITED;
+                }
                 if inst.name() == "s_barrier" {
                     if let Some(rec) = record.as_deref_mut() {
                         rec.insert((b, i), st);
                     }
-                    if full_sync_block && !(has_waitcnt && inst_wait(inst) == wait::LGKM) {
+                    let smem_only_lgkm = (st & BIT_SMEM_WRITTEN) != 0;
+                    if full_sync_block && (!(has_waitcnt && inst_wait(inst) == wait::LGKM) || smem_only_lgkm) {
                         st = 0;
                     }
                 }
                 if is_uav_write(inst) {
-                    st |= BIT_WRITTEN;
+                    if is_smem_store(inst) {
+                        st |= BIT_SMEM_WRITTEN;
+                    } else {
+                        st |= BIT_WRITTEN;
+                    }
                     if is_uav_global_write(inst) {
                         st |= BIT_GLOBAL;
                     }
@@ -1086,11 +1100,11 @@ impl<'a> Lower<'a> {
             let uav_after = uav_after_out[b]
                 || p.blocks[b].insts[i + 1..].iter().any(is_uav_op);
             let inst = &p.blocks[b].insts[i];
-            let needs_uav_fence = (st & BIT_WRITTEN) != 0
-                && uav_after
-                && (!has_waitcnt
-                    || (st & BIT_WAITED) != 0
-                    || inst_wait(inst) != wait::LGKM);
+            let vmem_needs_fence = (st & BIT_WRITTEN) != 0
+                && (!has_waitcnt || (st & BIT_WAITED) != 0 || inst_wait(inst) != wait::LGKM);
+            let smem_needs_fence = (st & BIT_SMEM_WRITTEN) != 0
+                && (!has_waitcnt || (st & BIT_SMEM_WAITED) != 0 || (inst_wait(inst) & wait::LGKM) != 0);
+            let needs_uav_fence = uav_after && (vmem_needs_fence || smem_needs_fence);
             let mode = if !needs_uav_fence {
                 1 | 8
             } else if allow_tg_only && (st & BIT_GLOBAL) == 0 {

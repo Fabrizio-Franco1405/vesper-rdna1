@@ -591,32 +591,49 @@ pub(crate) fn lock_waits(frames: f64) -> String {
     format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
 }
 
-/// The page ranges some thread is asking about: asking forgets what it
-/// answers, so until the answer is in the journal no other thread may ask
-/// about any of the same pages (it would be told they were not written).
+/// The page ranges some thread is asking the write watch about: asking forgets
+/// what it answers, so until the answer is in the journal no other thread may
+/// ask about any of the same pages (it would be told they were not written).
 /// Taken before the journal's lock, never under it.
 static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
-/// Pages `[first, last)` held in [`ASKING`] until dropped.
-struct Asking(usize, usize);
+/// Separate range lock for guarded view memory (`MEM_MAPPED`, never tracked by
+/// the kernel write watch): keeps guarded texture refreshes from colliding with
+/// `ask_once()`'s `Asking::hold_all()` on write-watched ranges.
+static ASKING_GUARD: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+/// Pages `[first, last)` held in [`ASKING`] or [`ASKING_GUARD`] until dropped.
+struct Asking {
+    first: usize,
+    last: usize,
+    guard: bool,
+}
 
 impl Asking {
-    fn hold(first: usize, last: usize) -> Asking {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+    fn hold_in(table: &'static (Mutex<Vec<(usize, usize)>>, Condvar), first: usize, last: usize, guard: bool) -> Asking {
+        let mut held = table.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| a < last && first < b) {
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| a < last && first < b) {
-                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                    held = table.1.wait(held).unwrap_or_else(|e| e.into_inner());
                 }
                 held
             });
         }
         held.push((first, last));
-        Asking(first, last)
+        Asking { first, last, guard }
     }
 
-    /// Everything: an asking for a whole submission.
+    fn hold(first: usize, last: usize) -> Asking {
+        Asking::hold_in(&ASKING, first, last, false)
+    }
+
+    fn hold_guard(first: usize, last: usize) -> Asking {
+        Asking::hold_in(&ASKING_GUARD, first, last, true)
+    }
+
+    /// Everything: an asking for a whole submission (write-watched memory).
     fn hold_all() -> Asking {
         Asking::hold(0, usize::MAX)
     }
@@ -624,12 +641,13 @@ impl Asking {
 
 impl Drop for Asking {
     fn drop(&mut self) {
-        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
+        let table = if self.guard { &ASKING_GUARD } else { &ASKING };
+        let mut held = table.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = held.iter().position(|&r| r == (self.first, self.last)) {
             held.swap_remove(i);
         }
         drop(held);
-        ASKING.1.notify_all();
+        table.1.notify_all();
     }
 }
 
@@ -907,11 +925,14 @@ fn note_shared(written: &[(usize, u16)]) -> u64 {
 /// at once; asked with others it failed their asking too, which was then
 /// asked again by halves.
 fn refused_as_view(start: usize, end: usize) -> bool {
-    if !port_guard() || !light() {
+    if !light() {
         return false;
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let refused = PROTECTED.any(first, last) || VIEWS.any(first, last);
+    // `PROTECTED` is always live and cleared immediately on unmap/fault;
+    // `VIEWS` is self-healing on `guarded=true` (`writes_either` / `writes(..., true)`)
+    // but only trusted without re-checking when `port_guard()` is enabled.
+    let refused = PROTECTED.any(first, last) || (port_guard() && VIEWS.any(first, last));
     if refused {
         port6_count(P6_NOT_ASKED, 1);
     }
@@ -1323,7 +1344,18 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
-    crate::shadow::gpu_only::note_cpu_read(start as u64, end.saturating_sub(start) as u64);
+    writes_inner(start, end, guarded).map(|(now, pages, _)| (now, pages))
+}
+
+/// Unified write-watch / guarded-view query for textures: returns
+/// `(asking_number, written_pages, used_guards)` in one pass, avoiding double
+/// `Asking::hold` acquisition and duplicate refused `GetWriteWatch` calls on
+/// `MEM_MAPPED` views.
+pub(crate) fn writes_either(start: usize, end: usize, try_guard: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
+    writes_inner(start, end, try_guard)
+}
+
+fn writes_inner(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>, bool)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -1337,8 +1369,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let held = j.notes.hold(shards_of(first, last), false);
         (next_asking(), held.range(first, last))
     };
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    if let Some((now, pages)) = ahead(&journal()) {
+        return Some((now, pages, false));
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -1347,23 +1379,85 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
-        return Some(fresh());
+        let (now, pages) = fresh();
+        return Some((now, pages, true));
     }
-    // Renderer port #6: view memory, which the kernel would refuse, and the
-    // caller does not ask the guards (textures, which then guard by a way of
-    // their own): no kernel call, ~300 a frame (run guard-2).
+    // View memory, which the kernel would refuse, and the caller does not ask
+    // the guards: no kernel call, ~300+ saved per frame.
     if !guarded && refused_as_view(start, end) {
         return None;
+    }
+    let note_pages = |pages: &[(usize, u16)], guards_asked: bool| -> (u64, Vec<(usize, u64)>, bool) {
+        if pages.is_empty() {
+            let (now, out) = fresh();
+            return (now, out, guards_asked);
+        }
+        let answer = if port_journal() {
+            let j = journal();
+            let mut held = j.notes.hold(shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0)), true);
+            let now = next_asking();
+            for &(page, parts) in pages {
+                held.note(page, parts, now);
+            }
+            port7_count(P7_SHARED_NOTES, 1);
+            (now, held.range(first, last), guards_asked)
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &(page, parts) in pages {
+                j.notes.note(page, parts, now);
+            }
+            (now, j.notes.range(first, last), guards_asked)
+        };
+        if guards_asked && light() {
+            publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+        }
+        answer
+    };
+    // Fast path for known `MEM_MAPPED` view memory: use `ASKING_GUARD` instead
+    // of `ASKING` so guarded texture refreshes never contend with `ask_once()`'s
+    // `Asking::hold_all()` on write-watched memory.
+    if guarded && light() && (PROTECTED.any(first, last) || known_views(first, last)) {
+        let _guard_range = Asking::hold_guard(first, last);
+        if published(start, end) {
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(2, 1);
+                crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+            }
+            let (now, pages) = fresh();
+            return Some((now, pages, true));
+        }
+        let viewed = !PROTECTED.any(first, last);
+        if viewed {
+            port6_count(P6_NOT_ASKED, 1);
+        }
+        #[cfg(feature = "diagnostics")]
+        let guarding = std::time::Instant::now();
+        let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+        if let Some(pages) = written {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                let us = guarding.elapsed().as_micros() as u64;
+                add(C::GuardUs, us);
+                add(C::Watches, 1);
+                add(C::WatchUs, us);
+                slow(us);
+            }
+            return Some(note_pages(&pages, true));
+        }
+        // Not a view after all (other memory mapped here now): clear `VIEWS`
+        // and fall through to the normal write-watch path below.
+        (first..last).for_each(|block| VIEWS.clear(block));
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    if let Some((now, pages)) = ahead(&journal()) {
+        return Some((now, pages, false));
     }
     let mut guards_asked = false;
-    // (View memory read-only by our hand: the kernel would refuse. With
-    // renderer port #6 also view memory known as such, [`VIEWS`].)
     let protected = guarded && light() && PROTECTED.any(first, last);
     let viewed = guarded && !protected && known_views(first, last);
     if viewed {
@@ -1403,36 +1497,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             written?
         }
     };
-    if pages.is_empty() {
-        // Nothing to note: the others may go on reading.
-        return Some(fresh());
-    }
-    let answer = if port_journal() {
-        // Renderer port #7: shared, the range's parts held for writing (the
-        // range is held too: no other asking notes any of it meanwhile).
-        let j = journal();
-        let mut held = j.notes.hold(shards_of(first, last) | shards_of_pages(pages.iter().map(|p| p.0)), true);
-        let now = next_asking();
-        for &(page, parts) in &pages {
-            held.note(page, parts, now);
-        }
-        port7_count(P7_SHARED_NOTES, 1);
-        (now, held.range(first, last))
-    } else {
-        let mut j = journal_mut();
-        let now = next_asking();
-        for &(page, parts) in &pages {
-            j.notes.note(page, parts, now);
-        }
-        (now, j.notes.range(first, last))
-    };
-    // Noted: what the guards made clean of it is known by its bits from
-    // now on. (The range is still held: no other asking of any of it came
-    // between.)
-    if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
-    }
-    Some(answer)
+    Some(note_pages(&pages, guards_asked))
 }
 
 /// Whether nothing of `[start, end)` was written that a copy with the notes
@@ -1589,14 +1654,12 @@ pub(crate) fn port_guard() -> bool {
 /// submission a frame spent up to 6 ms in it alone, the six threads beside it
 /// idle (runs lane-1, guard-3).
 pub(crate) fn port_guard_plan() -> bool {
-    if !port_guard() {
-        return false;
-    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VESPER_PORT_GUARD_PLAN") {
         return on;
     }
-    // Read here: renderer port #6's planning beside the submitting thread.
+    // Parallel refresh planning (`Shadow::nothing_new` & `list_front`) runs
+    // beside the submitting thread by default unless `VESPER_PORT_GUARD_PLAN=0`.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_PORT_GUARD_PLAN").is_none_or(|v| v != "0"))
 }
@@ -1721,7 +1784,7 @@ static VIEWS: Bits = Bits::new();
 /// Whether a block of `[first, last)` is known view memory and the kernel
 /// need not be asked ([`VIEWS`]).
 fn known_views(first: usize, last: usize) -> bool {
-    port_guard() && light() && VIEWS.any(first, last)
+    light() && VIEWS.any(first, last)
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -2823,11 +2886,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
+    // Remember confirmed view memory in `VIEWS` regardless of `VESPER_PORT_GUARD`
+    // so subsequent queries skip refused `GetWriteWatch` syscalls.
+    if light() && !VIEWS.all(first, last) {
+        (first..last).for_each(|block| VIEWS.set(block));
+    }
     if port_guard() {
-        // (Renderer port #6: known for a view from now on.)
-        if !VIEWS.all(first, last) {
-            (first..last).for_each(|block| VIEWS.set(block));
-        }
         return Some(guard_shared(first, last, &came, rest));
     }
     let mut g = guards_timed();

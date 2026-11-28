@@ -161,7 +161,27 @@ fn run_batches(
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
-                                bad(n, why);
+                                // Retry a single pipeline alone before quarantining it in
+                                // `warm-bad.txt`: transient multi-process compiler races or
+                                // batch heap exhaustion should not permanently drop a valid PSO.
+                                let solo_why = if remaining.len() > 1 {
+                                    match start(&[n])
+                                        .context("could not start warm worker")
+                                        .and_then(|process| child(process, &each))
+                                    {
+                                        Ok(None) => None,
+                                        Ok(Some((_, w))) => Some(w),
+                                        Err(error) => {
+                                            let _ = failure.set(error);
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    Some(why)
+                                };
+                                if let Some(solo_why) = solo_why {
+                                    bad(n, solo_why);
+                                }
                                 rest = after;
                             }
                             Ok(None) => break,
@@ -329,6 +349,7 @@ mod tests {
             1,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8] => fake_child("exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -341,6 +362,27 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn transient_batch_crash_recovers_on_solo_retry() {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            |rest| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [8] => fake_child("echo made 8 4.0 1", Stdio::piped()),
+                [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, there| lock(&done).push((n, ms, there)),
+            |n, why| lock(&bad).push((n, why)),
+        )
+        .unwrap();
+        assert_eq!(*lock(&done), [(7, 3.5, true), (8, 4.0, true), (9, 2.0, false)]);
+        assert!(lock(&bad).is_empty());
     }
 
     #[test]

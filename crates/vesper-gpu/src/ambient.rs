@@ -679,7 +679,8 @@ uint pack(float3 c) {
 #ifdef REFLECT_HISTORY
 // Indoor sky-miss reflection clamp after `CS_UpdateHistory` (`(1, 40)`):
 // caps reflection luminance to `most` times the local/room ambient and shifts
-// strong sky-miss spikes indoors toward the room's tint.
+// strong sky-miss spikes indoors toward the room's tint, while leaving bright
+// outdoor sky/water reflections untouched.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void hold_reflect(uint3 at : SV_DispatchThreadID) {
@@ -687,12 +688,15 @@ void hold_reflect(uint3 at : SV_DispatchThreadID) {
     int2 p = int2(at.xy);
     float3 c = unpack(light[p]);
     if (any(isnan(c)) || any(isinf(c))) { light[p] = 0; return; }
-    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) { light[p] = 0; return; }
-    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) { light[p] = 0; return; }
+    // Only filter extreme magenta garbage (R & B bright, G near zero); never kill saturated blue water/sky.
+    if (c.g < 0.25 * min(c.r, c.b) && min(c.r, c.b) > 0.05) { light[p] = 0; return; }
+    float3 room = cells[CELLS].rgb;
+    float room_luma = dot(room, LUMA);
+    float indoor = 1.0 - smoothstep(0.25, 0.70, room_luma);
+    if (indoor <= 0.01) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 local = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float3 room = cells[CELLS].rgb;
     float3 around;
     if (constant > 0.0) {
         around = float3(1.0, 0.98, 0.94) * constant;
@@ -708,7 +712,8 @@ void hold_reflect(uint3 at : SV_DispatchThreadID) {
         // Strong spikes indoors are unoccluded outdoor sky-miss rays: shift toward the room's tint.
         float excess = saturate((has / cap - 1.0) / 3.0);
         float3 room_tint = around * (cap / around_luma);
-        light[p] = pack(lerp(clamped, room_tint, 0.65 * excess));
+        float3 fixed_c = lerp(clamped, room_tint, 0.65 * excess);
+        light[p] = pack(lerp(c, fixed_c, indoor));
     }
 }
 #endif
@@ -805,12 +810,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
     if (any(isnan(was)) || any(isinf(was))) was = 0.0;
-    // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    // And the bluer kind of it (blue over 2.5x green and over red): left as
-    // a faint violet by the line above. The sky's light keeps green above
-    // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    // Filter extreme magenta garbage probes left by uninitialized memory on AMD,
+    // without zeroing saturated blue sky/water reflections.
+    if (was.g < 0.25 * min(was.r, was.b) && min(was.r, was.b) > 0.05) was = 0.0;
     float left = dot(was, LUMA);
     // Compute the upper clamp on `was` BEFORE applying `floor_level` so a
     // dark-interior floor never multiplies by `bound` (4x) to let leaked
@@ -1445,7 +1447,7 @@ mod tests {
         assert_eq!(hdr::role(b"..CS_ComputeLuminanceBilateralGrid_00112233.."), Some(Role::ScrubHdr));
         assert_eq!(hdr::role(b"..CS_TransmissionVolumetrics_Tiled_5dc3b259.."), Some(Role::ScrubHdr));
         assert_eq!(hdr::role(b"CS_TemporalResolve"), None);
-        assert!(scrub_on());
+        assert!(!scrub_on());
         assert_eq!(hdr_cap(), 16.0);
         assert!(exposure_clamp_on());
     }

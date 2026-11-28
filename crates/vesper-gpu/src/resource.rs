@@ -2523,21 +2523,24 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     // Separate bounded round-robin cursor for unmapped placed-texture
-    // reclamation: calling `committed()` (QueryWorkingSetEx / ReadProcessMemory)
-    // across all 8,192 entries of `PART` stalled let_go_idle() for 71-1005 ms
-    // while holding `TEXTURES`. Probing at most 128 idle (>=10 s) entries per
-    // sweep keeps each sweep under ~0.5 ms while still reclaiming unmapped
-    // textures steadily across the whole set.
-    const UNMAPPED_PART: usize = 128;
-    const UNMAPPED_IDLE_MS: u64 = 30_000;
+    // reclamation: run on every sweep (including VRAM-limited and RAM-pressured
+    // sweeps) while capping both entries scanned and `committed()` kernel probes
+    // so `let_go_idle()` stays under ~1 ms on the submitting thread while still
+    // steadily reclaiming unmapped placed textures (~1-2 GiB).
+    let pressured_sweep = most != u64::MAX || idle_ms < 60_000;
+    let unmapped_part: usize = if pressured_sweep { 256 } else { 128 };
+    let max_probes: usize = if pressured_sweep { 48 } else { 24 };
+    let unmapped_idle_ms: u64 = if pressured_sweep { 5_000 } else { 15_000 };
     static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut unmapped_candidates: Vec<usize> = Vec::new();
-    if part == PART && dead_sweep() {
+    if dead_sweep() {
         let ufrom = UNMAPPED_FROM.load(Relaxed);
         let mut ulooked = 0usize;
-        for &at in all.range(ufrom..).take(UNMAPPED_PART) {
+        let mut probes = 0usize;
+        let mut next_cursor = 0usize;
+        for &at in all.range(ufrom..).take(unmapped_part) {
             ulooked += 1;
-            UNMAPPED_FROM.store(if ulooked == UNMAPPED_PART { at + 1 } else { 0 }, Relaxed);
+            next_cursor = at + 1;
             // SAFETY: as below, `all` holds the walk lock.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -2545,12 +2548,18 @@ pub(crate) fn let_go_idle() {
                 && fills(&r.desc)
                 && !r.data().is_null()
                 && !crate::texture::host_wrote(at)
-                && crate::host::long_ago(used, UNMAPPED_IDLE_MS, IDLE_FRAMES)
-                && !crate::texture::committed(r.data().cast_const(), 1)
+                && crate::host::long_ago(used, unmapped_idle_ms, IDLE_FRAMES)
             {
-                unmapped_candidates.push(at);
+                probes += 1;
+                if !crate::texture::committed(r.data().cast_const(), 1) {
+                    unmapped_candidates.push(at);
+                }
+                if probes >= max_probes {
+                    break;
+                }
             }
         }
+        UNMAPPED_FROM.store(if ulooked == unmapped_part || probes >= max_probes { next_cursor } else { 0 }, Relaxed);
     }
     for (at, unmapped) in all
         .range(from..)
@@ -2577,7 +2586,7 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
             continue;
         }
-        let need_ms = if unmapped { UNMAPPED_IDLE_MS } else { idle_ms };
+        let need_ms = if unmapped { unmapped_idle_ms } else { idle_ms };
         if !crate::host::long_ago(used, need_ms, IDLE_FRAMES) {
             continue;
         }

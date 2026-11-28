@@ -323,19 +323,27 @@ pub(super) fn record_with_sources(
             if super::uav_capable(res) {
                 src_barriers[len] = super::enhanced_buffer_barrier(
                     res,
-                    D3D12_BARRIER_SYNC_ALL_SHADING,
+                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
                     D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
                 );
-                len += 1;
+            } else {
+                src_barriers[len] = super::enhanced_buffer_barrier(
+                    res,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                );
             }
+            len += 1;
         }
         // SAFETY: open host list and live resources.
         unsafe {
             let budget_barrier = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
                 AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             };

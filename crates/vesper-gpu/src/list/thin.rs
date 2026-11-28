@@ -445,11 +445,11 @@ impl Recording {
 
 fn backs_max() -> usize {
     if crate::residency::critical_commit() {
-        32
+        48
     } else if crate::residency::pressured() {
-        256
+        192
     } else if crate::residency::limited_host_ram() {
-        320
+        256
     } else {
         512
     }

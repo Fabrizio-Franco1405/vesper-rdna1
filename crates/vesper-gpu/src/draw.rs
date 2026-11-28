@@ -4853,9 +4853,10 @@ impl State {
                 && count.is_none()
                 && crate::indirect::dispatch_runs()
             {
-                if self.dispatch_run.is_none() {
-                    self.flush_indirect(list);
-                }
+                // Flush any pending merged indirects unconditionally before
+                // `gather_dispatch`, since batch rollover can open a new clamp
+                // compute pass and clobber PSO/root signature & scratch args.
+                self.flush_indirect(list);
                 args.refresh(list, arguments, len);
                 let recent = argument_copies(&args);
                 if let Some((scratch, at, opened)) = crate::indirect::gather_dispatch(
@@ -5003,21 +5004,30 @@ impl State {
             }
             self.mesh_scissor(list, true);
         }
-        // Merge consecutive single-record non-mesh indirect calls that walk a
-        // window or advance contiguously in scratch with identical state & signature.
-        if indirect_merge() && counter.is_none() && max == 1 && kind != MESH {
-            let step = u64::from(self.window.as_ref().map_or(stride, |w| w.step));
+        // Merge consecutive single-record graphics indirect calls (non-mesh,
+        // non-dispatch) whose stride matches the command signature's ByteStride.
+        // Never defer DISPATCH here because `after_dispatch` mutates the list's
+        // compute PSO/root signature immediately.
+        let merge_step = u64::from(self.window.as_ref().map_or(stride, |w| w.step));
+        if indirect_merge()
+            && counter.is_none()
+            && max == 1
+            && kind != MESH
+            && kind != DISPATCH
+            && merge_step == u64::from(stride)
+        {
             let continues = self.pending.as_ref().is_some_and(|pending| {
                 use windows::core::Interface;
                 std::ptr::eq(&*pending.scratch, &*bounded)
                     && pending.signature.as_raw() == signature.as_raw()
-                    && u64::from(pending.step) == step
-                    && at == pending.first + u64::from(pending.count) * step
+                    && u64::from(pending.step) == merge_step
+                    && at == pending.first + u64::from(pending.count) * merge_step
             });
             if continues {
                 if let Some(pending) = self.pending.as_mut() {
                     pending.count += 1;
                 }
+                self.drew(list, Some(p));
                 return true;
             }
             self.flush_indirect(list);
@@ -5025,14 +5035,10 @@ impl State {
                 scratch: bounded.clone(),
                 signature: signature.clone(),
                 first: at,
-                step: step as u32,
+                step: merge_step as u32,
                 count: 1,
             });
-            if kind == DISPATCH {
-                self.buffers_written();
-                DISPATCHED.fetch_add(1, Ordering::Relaxed);
-                self.after_dispatch(list, p);
-            }
+            self.drew(list, Some(p));
             return true;
         }
         self.flush_indirect(list);

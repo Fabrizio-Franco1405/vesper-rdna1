@@ -275,7 +275,8 @@ pub fn narrow_barrier_on() -> bool {
 }
 
 /// Whether `v_mul_legacy_f32` and `v_mac/mad_legacy_f32` lower directly to plain
-/// IEEE `Bin::Mul`/`FMad` on AMD RDNA (`VESPER_LEGACY_MUL_PLAIN=0` disables; default on).
+/// IEEE `Bin::Mul`/`FMad` on AMD RDNA (`VESPER_LEGACY_MUL_PLAIN=1` enables;
+/// default off so console `0 * Inf = 0` / `0 * NaN = 0` NaN guards stay intact).
 pub fn legacy_mul_plain_on() -> bool {
     #[cfg(test)]
     if let Some(on) = lower::test_legacy_mul_plain() {
@@ -285,7 +286,7 @@ pub fn legacy_mul_plain_on() -> bool {
         return false;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_LEGACY_MUL_PLAIN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_LEGACY_MUL_PLAIN").is_some_and(|v| v == "1"))
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first

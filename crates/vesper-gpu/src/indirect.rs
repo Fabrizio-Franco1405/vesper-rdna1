@@ -779,24 +779,42 @@ fn record_clamp_enhanced(
         if uav_capable(src) {
             pre_bufs[pre_len] = enhanced_buffer_barrier(
                 src,
-                D3D12_BARRIER_SYNC_ALL_SHADING,
+                D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            );
+            pre_len += 1;
+        } else {
+            pre_bufs[pre_len] = enhanced_buffer_barrier(
+                src,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_COPY_DEST,
                 D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
             );
             pre_len += 1;
         }
         if let Some((count_res, _)) = count
             && count_res.as_raw() != src.as_raw()
-            && uav_capable(count_res)
         {
-            pre_bufs[pre_len] = enhanced_buffer_barrier(
-                count_res,
-                D3D12_BARRIER_SYNC_ALL_SHADING,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-            );
+            if uav_capable(count_res) {
+                pre_bufs[pre_len] = enhanced_buffer_barrier(
+                    count_res,
+                    D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                );
+            } else {
+                pre_bufs[pre_len] = enhanced_buffer_barrier(
+                    count_res,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                );
+            }
             pre_len += 1;
         }
     }
@@ -821,8 +839,8 @@ fn record_clamp_enhanced(
     unsafe {
         if waits {
             let budget_barrier = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
                 AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             };

@@ -297,11 +297,11 @@ fn idle_max() -> usize {
         return n.min(IDLE_MOST.0);
     }
     if crate::residency::critical_commit() {
-        32
+        48
     } else if crate::residency::pressured() {
-        256
+        192
     } else if crate::residency::limited_host_ram() {
-        384
+        256
     } else {
         IDLE_MOST.0
     }
@@ -2500,6 +2500,7 @@ const _: () = {
 /// argument clamper (`COMPUTE_SHADING` + `SHADER_RESOURCE`) is also ordered.
 #[allow(dead_code)]
 pub(crate) fn widen_for_indirect_clamp(mut b: GlobalBarrierDesc) -> GlobalBarrierDesc {
+    const SYNC_VERTEX_SHADING: u32 = 0x8;
     const SYNC_COMPUTE: u32 = 0x80;
     const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
     const ACCESS_COMMON: u32 = 0x0;
@@ -2509,7 +2510,9 @@ pub(crate) fn widen_for_indirect_clamp(mut b: GlobalBarrierDesc) -> GlobalBarrie
     if (b.sync_after & SYNC_EXECUTE_INDIRECT) != 0
         || (b.access_after != ACCESS_NO_ACCESS && (b.access_after & ACCESS_INDIRECT_ARGUMENT) != 0)
     {
-        b.sync_after |= SYNC_COMPUTE;
+        // Cover both the compute indirect clamper AND `VESPER_MESH_LAUNCH=1`'s
+        // Amplification Shader (`SYNC_VERTEX_SHADING`) reading args via SRV.
+        b.sync_after |= SYNC_COMPUTE | SYNC_VERTEX_SHADING;
         if b.access_after != ACCESS_COMMON && b.access_after != ACCESS_NO_ACCESS {
             b.access_after |= ACCESS_SHADER_RESOURCE;
         }
@@ -2531,19 +2534,26 @@ fn decode_sync_shape(flags: u32, control: u32) -> SyncPlan {
     const SYNC_COPY: u32 = 0x200;
     const SYNC_VERTEX_SHADING: u32 = 0x8;
     const SYNC_PIXEL_SHADING: u32 = 0x10;
+    const SYNC_RENDER_TARGET: u32 = 0x40;
     const SYNC_COMPUTE_SHADING: u32 = 0x80;
     const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
     const SYNC_INDEX_INPUT: u32 = 0x4;
     const SYNC_ALL_SHADING: u32 = 0x1000;
     const ACCESS_COMMON: u32 = 0x0;
     const ACCESS_VERTEX_BUFFER: u32 = 0x1;
+    const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+    const ACCESS_INDEX_BUFFER: u32 = 0x4;
+    const ACCESS_RENDER_TARGET: u32 = 0x8;
     const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
     const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+    const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
     const ACCESS_COPY_DEST: u32 = 0x400;
+    const ACCESS_COPY_SOURCE: u32 = 0x800;
 
+    // Scarlett `D3D12XBOX_SYNC_FLAGS`: CS=0x100000, VS=0x200000, PS=0x400000.
     const BOP_CS: u32 = 0x0010_0000;
-    const BOP_PS: u32 = 0x0020_0000;
-    const BOP_VS: u32 = 0x0040_0000;
+    const BOP_VS: u32 = 0x0020_0000;
+    const BOP_PS: u32 = 0x0040_0000;
     const BOP_ALL_SHADERS: u32 = BOP_CS | BOP_PS | BOP_VS;
 
     const GCR_GLV: u32 = 0x0000_c280;
@@ -2559,20 +2569,22 @@ fn decode_sync_shape(flags: u32, control: u32) -> SyncPlan {
         if flags == BOP_ALL_SHADERS {
             return SyncPlan::Barrier {
                 desc: GlobalBarrierDesc {
-                    sync_before: SYNC_ALL_SHADING,
-                    sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT,
-                    access_before: ACCESS_UNORDERED_ACCESS,
+                    sync_before: SYNC_ALL_SHADING | SYNC_RENDER_TARGET,
+                    sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT,
+                    access_before: ACCESS_UNORDERED_ACCESS | ACCESS_RENDER_TARGET,
                     access_after: ACCESS_COMMON,
                 },
                 covers_all_uavs: true,
             };
         }
         let mut sync_before = 0u32;
+        let mut access_before = ACCESS_UNORDERED_ACCESS;
         if (flags & BOP_CS) != 0 {
             sync_before |= SYNC_COMPUTE_SHADING;
         }
         if (flags & BOP_PS) != 0 {
-            sync_before |= SYNC_PIXEL_SHADING;
+            sync_before |= SYNC_PIXEL_SHADING | SYNC_RENDER_TARGET;
+            access_before |= ACCESS_RENDER_TARGET;
         }
         if (flags & BOP_VS) != 0 {
             sync_before |= SYNC_VERTEX_SHADING;
@@ -2580,8 +2592,8 @@ fn decode_sync_shape(flags: u32, control: u32) -> SyncPlan {
         return SyncPlan::Barrier {
             desc: GlobalBarrierDesc {
                 sync_before,
-                sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT,
-                access_before: ACCESS_UNORDERED_ACCESS,
+                sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT,
+                access_before,
                 access_after: ACCESS_COMMON,
             },
             covers_all_uavs: false,
@@ -2590,10 +2602,16 @@ fn decode_sync_shape(flags: u32, control: u32) -> SyncPlan {
     match (flags, control) {
         (GCR_GLV, CTRL_GCR) | (GCR_GL1_GLV, CTRL_GCR) => SyncPlan::Barrier {
             desc: GlobalBarrierDesc {
-                sync_before: SYNC_ALL_SHADING,
-                sync_after: SYNC_ALL_SHADING,
-                access_before: ACCESS_UNORDERED_ACCESS,
-                access_after: ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_VERTEX_BUFFER,
+                sync_before: SYNC_ALL_SHADING | SYNC_COPY,
+                sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT | SYNC_COPY,
+                access_before: ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                access_after: ACCESS_UNORDERED_ACCESS
+                    | ACCESS_SHADER_RESOURCE
+                    | ACCESS_CONSTANT_BUFFER
+                    | ACCESS_VERTEX_BUFFER
+                    | ACCESS_INDEX_BUFFER
+                    | ACCESS_INDIRECT_ARGUMENT
+                    | ACCESS_COPY_SOURCE,
             },
             covers_all_uavs: false,
         },
@@ -2705,9 +2723,15 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
 
     const BUFFER_WRITE: u32 = ACCESS_UAV | ACCESS_COPY_DEST | ACCESS_SO | ACCESS_RT_AS_WRITE;
     const GLOBAL_WRITE: u32 = BUFFER_WRITE | ACCESS_RT | ACCESS_DS_WRITE | ACCESS_RESOLVE_DEST;
-    const WAR_WRITE: u32 = ACCESS_UAV | ACCESS_COPY_DEST | ACCESS_RESOLVE_DEST | ACCESS_RT_AS_WRITE;
-    const ACQUIRE_TARGET: u32 =
-        ACCESS_UAV | ACCESS_SRV | ACCESS_COPY_DEST | ACCESS_RESOLVE_DEST | ACCESS_INDIRECT;
+    const WAR_WRITE: u32 =
+        ACCESS_UAV | ACCESS_RT | ACCESS_DS_WRITE | ACCESS_COPY_DEST | ACCESS_RESOLVE_DEST | ACCESS_RT_AS_WRITE;
+    const ACQUIRE_TARGET: u32 = ACCESS_UAV
+        | ACCESS_RT
+        | ACCESS_DS_WRITE
+        | ACCESS_SRV
+        | ACCESS_COPY_DEST
+        | ACCESS_RESOLVE_DEST
+        | ACCESS_INDIRECT;
 
     let mut out = BarrierSummary::default();
     if count == 0 {
@@ -2719,10 +2743,12 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
     }
 
     let accumulate = |out: &mut BarrierSummary, mut sb: u32, mut sa: u32, ab: u32, aa: u32| {
-        // Vesper's indirect argument clamp runs as a compute SRV pass before
-        // ExecuteIndirect; widen indirect targets so compute waits for the writer.
+        const SYNC_VERTEX_SHADING: u32 = 0x8;
+        // Vesper's indirect argument clamp runs as a compute SRV pass AND
+        // `VESPER_MESH_LAUNCH=1` launches via Amplification Shader (`SYNC_VERTEX_SHADING`)
+        // reading args via root SRV; widen indirect targets for both.
         if (sa & SYNC_INDIRECT != 0) || (aa & ACCESS_INDIRECT != 0) {
-            sa |= SYNC_COMPUTE;
+            sa |= SYNC_COMPUTE | SYNC_VERTEX_SHADING;
             if aa != ACCESS_COMMON && aa != ACCESS_NO_ACCESS {
                 // Keep COMMON/NO_ACCESS unmasked; otherwise include SRV for raw reads.
                 out.access_after |= ACCESS_SRV;
@@ -2810,13 +2836,14 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
                             || (ab & GLOBAL_WRITE != 0)
                             || (aa & WAR_WRITE != 0)
                     }
-                    // Texture layout transitions (RTV/DSV/read-to-read) are emitted by
-                    // `HostList::transition`; keep UAV, COPY_DEST, RESOLVE_DEST, WAR
-                    // writes, and COMMON transitions ordered for all consumers.
+                    // Bindless SRV reads (`ResourceDescriptorHeap[idx]`) never call
+                    // `HostList::transition`, so RTV/DSV <-> SRV texture barriers MUST
+                    // remain ordered (e.g., `PS_BakeDecorations` character faces, G-buffer,
+                    // shadows, lighting/reflection targets).
                     1 => {
                         ab == ACCESS_COMMON
                             || aa == ACCESS_COMMON
-                            || (ab & (ACCESS_UAV | ACCESS_COPY_DEST | ACCESS_RESOLVE_DEST) != 0)
+                            || (ab & (ACCESS_RT | ACCESS_DS_WRITE | ACCESS_UAV | ACCESS_COPY_DEST | ACCESS_RESOLVE_DEST) != 0)
                             || (aa & WAR_WRITE != 0)
                     }
                     2 => {
@@ -3222,7 +3249,15 @@ mod tests {
             barriers: tex_barriers.as_ptr().cast(),
         }];
         let s = summarize_barrier_groups(tex_groups.len() as u32, tex_groups.as_ptr().cast());
-        assert!(!s.needs_sync(), "non-UAV/non-COPY_DEST texture layout barriers must be skipped");
+        assert!(s.needs_sync(), "RTV/DSV -> SRV texture barriers must stay ordered for bindless reads");
+
+        let tex_ro = [Tex([SYNC_PS, SYNC_CS, ACCESS_SRV, ACCESS_SRV, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])];
+        let g_tex_ro = [TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            barriers: tex_ro.as_ptr().cast(),
+        }];
+        assert!(!summarize_barrier_groups(1, g_tex_ro.as_ptr().cast()).needs_sync(), "read-to-read texture barrier skipped");
 
         let tex_uav_srv = [Tex([SYNC_CS, SYNC_PS, ACCESS_UAV, ACCESS_SRV, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])];
         let g_tex_uav_srv = [TitleBarrierGroup {
@@ -3270,7 +3305,7 @@ mod tests {
         }];
         let s = summarize_barrier_groups(1, g_buf_ind.as_ptr().cast());
         assert!(s.needs_sync());
-        assert_eq!(s.sync_after, SYNC_INDIRECT | SYNC_CS);
+        assert_eq!(s.sync_after, SYNC_INDIRECT | SYNC_CS | SYNC_VS);
         assert_eq!(s.access_after, ACCESS_INDIRECT | ACCESS_SRV);
 
         let buf_vb = [Buf([SYNC_CS, SYNC_VS, ACCESS_UAV, ACCESS_VB, 0, 0, 0, 0, 0, 0])];
@@ -3459,7 +3494,7 @@ mod tests {
             num: 1,
             barriers: acq_rt.as_ptr().cast(),
         }];
-        assert!(!summarize_barrier_groups(1, g_acq_rt.as_ptr().cast()).needs_sync());
+        assert!(summarize_barrier_groups(1, g_acq_rt.as_ptr().cast()).needs_sync());
 
         let rel_uav = [Buf([SYNC_CS, 0, ACCESS_UAV, ACCESS_NO_ACCESS, 0, 0, 0, 0, 0, 0])];
         let g_rel_uav = [TitleBarrierGroup {
@@ -3549,9 +3584,22 @@ mod tests {
             access_before: 0x10,
             access_after: 0x200,
         });
-        assert_eq!(widened.sync_after, 0x800 | 0x80);
+        assert_eq!(widened.sync_after, 0x800 | 0x80 | 0x8);
         assert_eq!(widened.access_after, 0x200 | 0x80);
         assert!(matches!(decode_sync_shape(0, 0), SyncPlan::Skip));
         assert!(matches!(decode_sync_shape(0x70_0000, 0), SyncPlan::Barrier { covers_all_uavs: true, .. }));
+        // Verify Scarlett `D3D12XBOX_SYNC_FLAGS`: VS=0x200000 -> SYNC_VERTEX_SHADING (0x8),
+        // PS=0x400000 -> SYNC_PIXEL_SHADING (0x10) | SYNC_RENDER_TARGET (0x40).
+        match decode_sync_shape(0x20_0000, 0) {
+            SyncPlan::Barrier { desc, .. } => assert_eq!(desc.sync_before, 0x8),
+            other => panic!("expected VS barrier, got {other:?}"),
+        }
+        match decode_sync_shape(0x40_0000, 0) {
+            SyncPlan::Barrier { desc, .. } => {
+                assert_eq!(desc.sync_before, 0x10 | 0x40);
+                assert_eq!(desc.access_before, 0x10 | 0x8);
+            }
+            other => panic!("expected PS+RT barrier, got {other:?}"),
+        }
     }
 }

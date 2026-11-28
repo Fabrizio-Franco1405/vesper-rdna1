@@ -107,17 +107,17 @@ impl GpuArchConfig {
         let (vram_keep_percent, bury_lag, multi_flight, card_compare_every) = match preset {
             Preset::Rx9070Xt => {
                 // 16 GiB dedicated VRAM / 32 GiB system RAM: keep 82% of VRAM budget
-                // (~13.1 GiB), 32-submission bury lag (balanced for 32 GiB host RAM),
-                // up to 4 concurrent flights, and lean compare every 30 submissions.
-                let lag = if hw.ram_mb <= 36 * 1024 { 32 } else { 64 };
+                // (~13.1 GiB), tight bury lag so retired command allocators and staging
+                // buffers release promptly instead of pinning gigabytes of private RAM.
+                let lag = if hw.ram_mb <= 36 * 1024 { 8 } else { 16 };
                 (82, lag, 4, Some(30))
             }
             Preset::Vram16Ram32 => {
-                let lag = if hw.ram_mb <= 36 * 1024 { 24 } else { 64 };
+                let lag = if hw.ram_mb <= 36 * 1024 { 8 } else { 16 };
                 (80, lag, 3, Some(30))
             }
             Preset::Baseline => {
-                let lag = if hw.ram_mb <= 16 * 1024 { 16 } else { 32 };
+                let lag = if hw.ram_mb <= 16 * 1024 { 8 } else { 12 };
                 (75, lag, 2, Some(30))
             }
         };
@@ -128,7 +128,7 @@ impl GpuArchConfig {
             ram_mb: hw.ram_mb,
             is_amd,
             vram_keep_percent,
-            defer_free_frames: if preset == Preset::Rx9070Xt { 8 } else { 2 },
+            defer_free_frames: 2,
             bury_lag,
             card_compare_every,
             multi_flight,
@@ -371,7 +371,8 @@ mod tests {
         let cfg = GpuArchConfig::from_probe(Some("auto"), hw);
         assert_eq!(cfg.preset, Preset::Rx9070Xt);
         assert_eq!(cfg.vram_keep_percent, 82);
-        assert_eq!(cfg.bury_lag, 32);
+        assert_eq!(cfg.bury_lag, 8);
+        assert_eq!(cfg.defer_free_frames, 2);
         assert_eq!(cfg.multi_flight, 4);
         assert_eq!(cfg.frames_ahead, 2);
         assert_eq!(cfg.card_compare_every, Some(30));

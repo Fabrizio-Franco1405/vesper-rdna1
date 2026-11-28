@@ -4844,6 +4844,11 @@ impl Host {
         clock.sent.notify_one();
     }
 
+    fn card_differs() -> &'static OnceLock<(usize, usize)> {
+        static DIFFERS: OnceLock<(usize, usize)> = OnceLock::new();
+        &DIFFERS
+    }
+
     /// Whether the host has what copies in the card's memory need (three
     /// lists and the compare); made at the first ask. A copy goes to the
     /// card's memory only if it has.
@@ -4851,6 +4856,7 @@ impl Host {
         static READY: OnceLock<bool> = OnceLock::new();
         *READY.get_or_init(|| match self.make_card_work() {
             Ok(work) => {
+                let _ = Self::card_differs().set((work.differs.1, (work.differs.2 / 4) as usize));
                 *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
                 true
             }
@@ -4967,10 +4973,9 @@ impl Host {
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
-        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
-        // A copy whose shader writes are declared for the first time gets
-        // its bytes from before, whole.
+        // Perform UAV hash-buffer allocations, `LEAN` queries, and `send::take`
+        // staging copies BEFORE locking `CARD_WORK` so the relay thread never
+        // contends with heavy preparation work.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
@@ -5032,6 +5037,8 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let work = work.as_mut()?;
         let mut sync_cmd: Option<ID3D12CommandList> = None;
         let mut at = work.taken;
         let mut ahead_ranges: Vec<CardRange> = Vec::with_capacity(ahead_specs.len());
@@ -5417,10 +5424,12 @@ impl Host {
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
-        let differs = {
+        // `work.differs` is immutable once initialized in `card_ready()`, so
+        // read its mapped slice lock-free without stalling on `CARD_WORK.lock()`.
+        let differs = Self::card_differs().get().copied().or_else(|| {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
-        };
+        });
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         if let (Some(fetch), Some(first)) = (fetch.as_mut(), plans.iter().map(|p| p.1).min()) {
@@ -5435,29 +5444,28 @@ impl Host {
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
             let lean = lean_on();
+            let mut lean_found: Vec<(u64, u32, u64)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .filter(|r| !r.picked)
-                    .flat_map(|r| {
-                        let chosen = r.chosen.as_deref();
-                        let number = plan.number;
-                        (0..r.span.pieces).map(move |p| {
-                            if let Some(mask) = chosen && !mask[p as usize] {
-                                return (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, false);
-                            }
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
-                            if lean && flagged {
-                                let mut lg = LEAN.lock().unwrap_or_else(|e| e.into_inner());
-                                lg.get_or_insert_with(Default::default).found(r.shadow.id(), r.span.first + p, number);
-                            }
-                            let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
-                        })
-                    })
-                    .collect();
+                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+                for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    let chosen = r.chosen.as_deref();
+                    let number = plan.number;
+                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                    let sid = r.shadow.id();
+                    for p in 0..r.span.pieces {
+                        if let Some(mask) = chosen && !mask[p as usize] {
+                            flags.push((copy, r.span.first + p, false));
+                            continue;
+                        }
+                        let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                        if lean && flagged {
+                            lean_found.push((sid, r.span.first + p, number));
+                        }
+                        let wanted = suspects.map_or(flagged, |s| s.wanted((sid, r.span.first + p), flagged));
+                        flags.push((copy, r.span.first + p, wanted));
+                    }
+                }
                 let fetched = flagged_pieces(&flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
@@ -5500,8 +5508,7 @@ impl Host {
                         }
                         heat::LEAN_STATS[heat::lean_stat::AHEAD_FOUND].fetch_add(1, Ordering::Relaxed);
                         if lean {
-                            let mut lg = LEAN.lock().unwrap_or_else(|e| e.into_inner());
-                            lg.get_or_insert_with(Default::default).found(r.shadow.id(), r.span.first + p, plan.number);
+                            lean_found.push((r.shadow.id(), r.span.first + p, plan.number));
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && seen.insert((copy, lo, hi)) {
@@ -5509,6 +5516,13 @@ impl Host {
                             total += (hi - lo) as u64;
                         }
                     }
+                }
+            }
+            if !lean_found.is_empty() {
+                let mut lg = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+                let lg = lg.get_or_insert_with(Default::default);
+                for (sid, piece, number) in lean_found {
+                    lg.found(sid, piece, number);
                 }
             }
         }
@@ -6511,12 +6525,18 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        let collapse_preludes = runs.len() > 1 && {
-            #[cfg(feature = "diagnostics")]
-            { !timing() }
-            #[cfg(not(feature = "diagnostics"))]
-            { true }
-        };
+        // Hoisting `runs[k]`'s texture uploads/aliasing/transitions into `runs[0]`'s
+        // shared prelude is unsafe for bindless `ResourceDescriptorHeap[idx]` reads
+        // (which are not recorded in `runs[0].states`), so keep it opt-in OFF by default.
+        static COLLAPSE_PRELUDES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let collapse_preludes = runs.len() > 1
+            && *COLLAPSE_PRELUDES.get_or_init(|| std::env::var_os("VESPER_COLLAPSE_PRELUDES").is_some_and(|v| v == "1"))
+            && {
+                #[cfg(feature = "diagnostics")]
+                { !timing() }
+                #[cfg(not(feature = "diagnostics"))]
+                { true }
+            };
         if collapse_preludes {
             let mut merged = PreludeWork::default();
             let mut merged_keys = std::collections::HashSet::new();
