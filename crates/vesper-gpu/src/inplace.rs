@@ -48,6 +48,8 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 use windows_sys::Win32::System::Memory as mem;
 
+pub(crate) mod sections;
+
 /// The unit heaps and placed buffers are cut on, and the console's page.
 const K64: usize = 64 << 10;
 /// The host's write watching (not in windows-sys' memory module).
@@ -86,16 +88,30 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VESPER_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| std::env::var("VESPER_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
-/// The most title memory in place at once, in bytes
-/// (`VESPER_INPLACE_MB`, 4096): opening locks the pages into the PC's
-/// memory, also those the title never touched.
-fn most() -> u64 {
+/// Aggressive full in-place placement (`VESPER_INPLACE_ALL=1`).
+pub(crate) fn all_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VESPER_INPLACE_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The most pinned working-set bytes of private memory in place at once
+/// (`VESPER_INPLACE_MB`, 4096): `OpenExistingHeapFromFileMapping` section heaps
+/// lock 0 MB of working set and do not count against this limit.
+pub(crate) fn most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| std::env::var("VESPER_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
 }
+
+/// Total pinned working-set bytes held by private in-place heaps.
+#[allow(dead_code)]
+pub(crate) fn pinned_bytes() -> u64 {
+    PINNED.load(Ordering::Relaxed)
+}
+
+static PINNED: AtomicU64 = AtomicU64::new(0);
 
 /// In place now: windows and their bytes, title buffers and their bytes;
 /// then, since the start: asks turned down because the memory is a view
@@ -114,23 +130,26 @@ pub(crate) struct Placed {
     /// Backing view kept alive until after `buffer` and `heap` drop.
     #[allow(dead_code)]
     pub(crate) backing: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    /// Working-set bytes pinned by this placement (0 for section heaps).
+    pub(crate) pinned: u64,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
 /// as a heap of their own and places one buffer over all of them. `Err`
-/// with nothing if the memory is not private memory committed whole
-/// (nothing was asked of the host), with the host's error if it refused.
+/// with nothing if the memory is not private committed read-write memory of
+/// one `VirtualAlloc` reservation (nothing was asked of the host), with the
+/// host's error if it refused.
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
-    if !private_whole(at as usize, bytes as usize) {
+    if !sections::private_committed_subrange(at as usize, bytes as usize) {
         return Err(None);
     }
     let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, backing: None })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, backing: None, pinned: bytes })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -140,28 +159,46 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
+    let host = crate::host::host()?;
+    // Fast path for committed physical-page sections: 0 MB OS working-set lock
+    // via `OpenExistingHeapFromFileMapping` when covered by a `Cover::Run`.
+    if let Ok(placed) = sections::place_section_for(&host.device, start, len) {
+        let at = if window { 0 } else { 2 };
+        STATS[at].fetch_add(1, Ordering::Relaxed);
+        STATS[at + 1].fetch_add(len, Ordering::Relaxed);
+        return Some(placed);
+    }
+    // Private partial-commit fallback: view memory cannot be opened as Part.
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+    let reserve = (start + len.max(1)).next_multiple_of(K64 as u64) - (start & !(K64 as u64 - 1));
+    if !sections::try_reserve_budget(&PINNED, reserve, most()) {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    let host = crate::host::host()?;
     match place_part(&host.device, start, len) {
         Ok(placed) => {
+            if placed.pinned != reserve {
+                if placed.pinned > reserve {
+                    PINNED.fetch_add(placed.pinned - reserve, Ordering::Relaxed);
+                } else {
+                    sections::release_budget(&PINNED, reserve - placed.pinned);
+                }
+            }
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
             STATS[at + 1].fetch_add(len, Ordering::Relaxed);
             Some(placed)
         }
         Err(None) => {
+            sections::release_budget(&PINNED, reserve);
             STATS[4].fetch_add(1, Ordering::Relaxed);
             None
         }
         Err(Some(e)) => {
+            sections::release_budget(&PINNED, reserve);
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
             }
@@ -178,6 +215,20 @@ pub(crate) fn counted(window: bool, bytes: u64) {
     STATS[at + 1].fetch_add(bytes, Ordering::Relaxed);
 }
 
+/// Counts `bytes` of pinned working set held by an in-place region/buffer.
+pub(crate) fn pinned_add(bytes: u64) {
+    if bytes > 0 {
+        PINNED.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Releases `bytes` of pinned working set when an in-place buffer is retired.
+pub(crate) fn pinned_sub(bytes: u64) {
+    if bytes > 0 {
+        sections::release_budget(&PINNED, bytes);
+    }
+}
+
 /// What [`place_for`] gave is gone.
 pub(crate) fn gone(window: bool, bytes: u64) {
     let at = if window { 0 } else { 2 };
@@ -192,6 +243,7 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 /// the runtime to call before the title's own `VirtualFree` once it takes
 /// that call over.
 pub fn title_memory_freeing(at: usize, len: usize) {
+    sections::bump_generation();
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
@@ -314,6 +366,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
+    sections::section_evict(section);
     let mut v = views_mut();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
@@ -325,8 +378,10 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    sections::section_evict(section);
     let whole = {
         let mut v = views_mut();
+        v.sections.retain(|s| s.0 != section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -351,6 +406,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
     }
+    sections::bump_generation();
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -361,6 +417,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    let mut removed = false;
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -372,6 +429,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
+        removed = true;
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
@@ -385,6 +443,10 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
+    }
+    drop(v);
+    if removed {
+        sections::bump_generation();
     }
 }
 
@@ -536,6 +598,17 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+/// If `[at, at + len)` is one contiguous run of a `SEC_COMMIT` section, returns
+/// `(section_handle, section_offset, section_bytes)`.
+pub(crate) fn committed_run(at: usize, len: usize) -> Option<(usize, u64, u64)> {
+    let v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
+        return None;
+    };
+    let &(_, sec_bytes, committed) = v.sections.iter().find(|s| s.0 == section)?;
+    committed.then_some((section, offset, sec_bytes))
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one
