@@ -771,6 +771,33 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Converts a raw D3D12 buffer byte size (`n`) into structured element count
+    /// when `props` indicates a structured-as-raw view (`props.0 & 0xFF == 11`).
+    pub(super) fn scale_slot_count(
+        &mut self,
+        src: &Source,
+        props: (u32, u32),
+        used: Option<crate::native::UsedResource>,
+        counted: bool,
+        n: V,
+    ) -> Result<V, Why> {
+        let stride = used.map_or(0, |u| u.stride);
+        if props.0 & 0xFF == 11 && stride > 1 {
+            let k = self.s.m.i32(stride);
+            Ok(self.s.m.bin(self.cur, Bin::UDiv, n, k))
+        } else if props.0 & 0xFF == 11
+            && counted
+            && let Some(stride) = self.slot_stride(src)?
+        {
+            let c = self.cur;
+            let (i32t, one) = (self.s.t.i32, self.s.m.i32(1));
+            let k = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[stride, one]);
+            Ok(self.s.m.bin(c, Bin::UDiv, n, k))
+        } else {
+            Ok(n)
+        }
+    }
+
     /// Element/byte count of the heap or table buffer view `src` names, from
     /// `VIEW_COUNTS` inside `SLOT_STRIDES` / `SLOT_TABLE_STRIDES`.
     pub(super) fn slot_count(&mut self, src: &Source) -> Result<Option<V>, Why> {

@@ -134,12 +134,51 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             assert_eq!(u.root, RootType::Table, "{u:?}");
             ud[u.index as usize] = 0;
         }
+        let mut roots = vec![(0, Root::Constants(ud))];
+        if shader.root_srvs.contains(&super::SLOT_STRIDES)
+            || shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES)
+        {
+            let mut root_views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            root_views.sort_unstable();
+            root_views.dedup();
+            let mut table = vec![0u32; (super::SLOT_STRIDES_ALL_BYTES / 4) as usize];
+            let counts_base = (super::VIEW_COUNTS / 4) as usize;
+            for (i, v) in views.iter().enumerate() {
+                if i >= super::SLOT_STRIDES_COUNT as usize {
+                    break;
+                }
+                let (stride_word, count_word) = match *v {
+                    View::Buffer { data, stride } => match stride {
+                        Stride::Raw => (1, (data.len() * 4) as u32),
+                        Stride::Typed => (16, (data.len() / 4) as u32),
+                        Stride::Structured(s) => (s, (data.len() * 4 / s as usize) as u32),
+                        Stride::Format(_, b) => (b, (data.len() * 4 / b as usize) as u32),
+                    },
+                    View::RawUav(n) => (1, n * 4),
+                    View::HalfUav(e) | View::HalfUintUav(e) => (8, e),
+                    _ => (0, 0),
+                };
+                table[i] = stride_word;
+                table[counts_base + i] = count_word;
+            }
+            for special in [super::SLOT_STRIDES, super::SLOT_TABLE_STRIDES] {
+                if let Some(pos) = root_views.iter().position(|&rv| rv == (special, 1)) {
+                    roots.push((1 + pos as u32, Root::View { srv: true, data: table.clone() }));
+                }
+            }
+        }
         let words = host
             .dispatch(
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    roots,
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],

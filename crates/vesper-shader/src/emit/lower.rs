@@ -7329,10 +7329,11 @@ impl<'a> Lower<'a> {
                 Vec::new()
             }
         } else if image.is_none()
-            && let Some(n) = self.slot_count(&src)?
+            && let Some(raw_n) = self.slot_count(&src)?
         {
             // A heap/table buffer's element count comes from the host's table by slot,
             // avoiding `getDimensions` of a buffer on RDNA 4 (`amdxc64.dll` crash guard).
+            let n = self.scale_slot_count(&src, props, used.copied(), counted, raw_n)?;
             let mut words = vec![(2, n)];
             let computed = (0..2u8).any(|k| {
                 inst.write(Reg::S(code + first + k))

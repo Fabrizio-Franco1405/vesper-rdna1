@@ -235,6 +235,7 @@ static SYNC_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// when the title submits it, not when our thread prepares it
 /// (`VESPER_SYNC_AT_SUBMIT=0` disables; live toggleable via [`crate::toggled!`]).
 #[cfg(windows)]
+#[allow(dead_code)]
 fn sync_at_submit() -> bool {
     crate::toggled!("VESPER_SYNC_AT_SUBMIT")
 }
@@ -254,6 +255,7 @@ pub(crate) static SYNC_ASKED_AT_SUBMIT: std::sync::atomic::AtomicU64 = std::sync
 /// What this thread prepares next was submitted with heaps' records round
 /// `round` ([`ask_sync_round`]; 0: none).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn sync_round_for_this(round: u64) {
     ROUND_FOR_THIS.set(round);
 }
@@ -261,6 +263,7 @@ pub(crate) fn sync_round_for_this(round: u64) {
 /// A heaps' records round asked for now, for a submission the title makes
 /// now ([`sync_at_submit`]); 0 if not.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn ask_sync_round() -> u64 {
     if !sync_at_submit() || !sync_aside() || !sync_thread() {
         return 0;

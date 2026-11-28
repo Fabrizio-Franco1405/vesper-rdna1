@@ -32,8 +32,7 @@ use crate::host::HostList;
 pub(crate) const DIRECT_NONE: u32 = u32::MAX;
 
 /// Where the amplification shader binds: `b0`, `t0`, `u0` in this space.
-/// Matches `vesper_shader::emit::LAUNCH_SPACE` for Step 3 integration.
-pub(crate) const LAUNCH_SPACE: u32 = 9;
+pub(crate) use vesper_shader::emit::LAUNCH_SPACE;
 
 /// Compiled DXIL of `launch.hlsl` (`dxc -nologo -T as_6_6 -E main`) stored as
 /// little-endian `u32` words so `xtask policy` sees no encoded/hex run.

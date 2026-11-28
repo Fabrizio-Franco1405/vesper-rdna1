@@ -222,32 +222,18 @@ const BAKE_AHEAD: [u64; 2] = [12, 2];
 /// until something is new, the next bakes of the frame need no pass.
 static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
-
-/// Whether a shader hash matches a program of the title's decoration bake.
-fn bake_shader_hash(hash: &str) -> bool {
-    BAKE_PIXEL_SHADERS.contains(&hash)
-}
-
 /// Whether a draw with the title pipeline `pipeline` bound gets a bake pass
 /// ahead of it (`State::early_textures`); written-down lists (`crate::list::thin`)
 /// translate such draws synchronously at the title's call (`VESPER_THIN_BAKE=2`).
-/// Note for Step 3: wire `crate::pipeline::shaders_any(pipeline, bake_shader)`
-/// once Track 5 adds `Shader.bakes` / `shaders_any` to `pipeline.rs`.
 pub(crate) fn bake_pipeline(pipeline: This) -> bool {
     early_budgets().1 > 0
         && !pipeline.is_null()
         && crate::pipeline::host_pipeline(pipeline)
-            .is_some_and(|p| p.stages.iter().any(|s| bake_shader_hash(s.shader.hash.as_str())))
+            .is_some_and(|p| p.stages.iter().any(|s| s.shader.bakes))
 }
 
 /// Whether any shader stage in `pipeline` can store to buffers (hook for
-/// Track 5 / `list.rs` Step 3 wiring).
+/// `list.rs` barrier skip).
 #[allow(dead_code)]
 pub(crate) fn pipeline_stores_buffers(pipeline: This) -> bool {
     !pipeline.is_null()
@@ -2061,7 +2047,11 @@ impl State {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
-            if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
+            if stage.shader.ambient.is_some()
+                || stage.shader.probe.is_some()
+                || stage.shader.hdr_scrub.is_some()
+                || stage.shader.reflect_history
+            {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
@@ -2073,7 +2063,9 @@ impl State {
             let memory = if t.host.root_srvs.contains(&vesper_shader::emit::SLOT_MEMORY) {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
-                let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                let use_ = if crate::pipeline::is_builder(self.pipeline as This)
+                    || (writes && t.stores_by_address && t.host.writes_guest_memory())
+                {
                     crate::memory::Use::Builds { back: writes }
                 } else {
                     crate::memory::Use::Reads
@@ -2181,6 +2173,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == vesper_shader::emit::SLOT_TABLE_STRIDES {
+                        // Ours: the shader inspects typed/structured counts
+                        // from its own tables without scanning all heap buffers.
+                        match self.heap_strides(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader queries descriptor sizes from a view heap that is not set"),
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -2266,7 +2275,8 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, compute, writes) {
+                let uav_writes = writes && (!write_skip() || t.host.written_root_uavs().contains(&slot));
+                if !self.root_uav(list, address, param, compute, uav_writes) {
                     return false;
                 }
             }
@@ -2489,6 +2499,26 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
+    /// The GPU address of the bound view heap's stride/count table without
+    /// running the bindless heap buffer/texture sweep (for shaders that only
+    /// query counts of already-tabled views via `SLOT_TABLE_STRIDES`).
+    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        if list.first_use(gpu as usize | 2)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
@@ -2566,8 +2596,7 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let bake = bake_ms > 0
-            && p.stages.iter().any(|s| bake_shader_hash(s.shader.hash.as_str()));
+        let bake = bake_ms > 0 && p.stages.iter().any(|s| s.shader.bakes);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -3269,6 +3298,13 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // Skip dead BVH skinning / ray-only dispatches before pipeline bind or clamping.
+        if crate::pipeline::bvh_input_skipped(self.pipeline as This)
+            || crate::pipeline::ray_only_skipped(self.pipeline as This)
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3340,14 +3376,63 @@ impl State {
     }
 
     /// What follows a dispatch of `p`, direct or indirect: the stand-in for
-    /// the indirect light and the light probe.
+    /// the indirect light, HDR/reflection sanitization, and the light probe.
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
-            && self.ambient(list, p, role)
-        {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+        if let Some(stage) = p.stages.first() {
+            if let Some(role) = stage.shader.ambient
+                && crate::ambient::on()
+                && self.ambient(list, p, role)
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+            if stage.shader.reflect_history
+                && crate::ambient::on()
+                && let Some((d, image)) = self.table_view(
+                    stage.translated(),
+                    true,
+                    ResourceType::Uav,
+                    crate::ambient::REFLECT_HISTORY,
+                )
+                && d.Format.0 == 42
+                && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && crate::ambient::after_reflect_history(list, image, [d.Width as u32, d.Height])
+            {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+            if stage.shader.hdr_scrub.is_some() && crate::ambient::scrub_on() {
+                let t = stage.translated();
+                let mut seen: Vec<(u8, u32)> = Vec::new();
+                let mut scrubbed = false;
+                for u in t.used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+                    let key = (u.slot, u.table_offset_dwords);
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key);
+                    let Some((d, image)) = self.table_view(t, true, ResourceType::Uav, key) else {
+                        continue;
+                    };
+                    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        || d.DepthOrArraySize != 1
+                        || d.SampleDesc.Count != 1
+                    {
+                        continue;
+                    }
+                    let kind = match d.Format.0 {
+                        26 => crate::ambient::ScrubKind::Float3,
+                        10 | 2 => crate::ambient::ScrubKind::Float4,
+                        41 | 54 => crate::ambient::ScrubKind::Float1,
+                        _ => continue,
+                    };
+                    scrubbed |= crate::ambient::scrub_2d(list, kind, image, [d.Width as u32, d.Height]);
+                }
+                if scrubbed {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+            }
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -4485,11 +4570,33 @@ impl State {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
-        if let Some(p) = p
-            && p.stages.iter().any(|s| s.shader.probe.is_some())
-        {
-            self.batch = None;
-            self.light_probe(list, p, false);
+        if let Some(p) = p {
+            if p.stages.iter().any(|s| s.shader.is_exposure)
+                && crate::lightprobe::exposure_clamp_on()
+                && let Some(target) = self
+                    .targets
+                    .first()
+                    .copied()
+                    .filter(|&t| t != 0)
+                    .and_then(|t| crate::resource::host_resource(t as This))
+            {
+                // SAFETY: a live host render target.
+                let desc = unsafe { target.GetDesc() };
+                if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && desc.Width == 1
+                    && desc.Height == 1
+                    && desc.Format.0 == 2
+                    && crate::lightprobe::clamp_exposure(list, &target)
+                {
+                    self.batch = None;
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+            }
+            if p.stages.iter().any(|s| s.shader.probe.is_some()) {
+                self.batch = None;
+                self.light_probe(list, p, false);
+            }
         }
     }
 
@@ -4578,6 +4685,12 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            return false;
+        }
+        // Skip dead BVH skinning / ray-only dispatches before indirect argument clamping mutates buffers.
+        if crate::pipeline::bvh_input_skipped(self.pipeline as This)
+            || crate::pipeline::ray_only_skipped(self.pipeline as This)
+        {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {

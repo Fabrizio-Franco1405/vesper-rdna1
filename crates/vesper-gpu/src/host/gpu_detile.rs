@@ -523,6 +523,7 @@ fn acquire_scratch(pass: &Pass, needed: u64) -> Option<(ID3D12Resource, u64, boo
 
 /// Single reusable device-local UAV scratch buffer (>= 64 KiB, growing on demand
 /// and retiring superseded allocations; capped at 32 MiB retention).
+#[allow(dead_code)]
 pub(crate) fn shared_scratch(host: &Host, size: u64) -> Option<ID3D12Resource> {
     struct Single(Option<(u64, ID3D12Resource)>);
     // SAFETY: D3D12 resources are free-threaded.
@@ -549,6 +550,7 @@ pub(crate) fn shared_scratch(host: &Host, size: u64) -> Option<ID3D12Resource> {
 }
 
 /// Records compute detile dispatches for `jobs` into `dst_uav`.
+#[allow(dead_code)]
 pub(crate) fn record_detile_subresources(
     list: &ID3D12GraphicsCommandList,
     layout: &Layout,

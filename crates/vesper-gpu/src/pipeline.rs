@@ -70,16 +70,19 @@ pub(crate) struct Shader {
     /// Whether it is one of the compute programs that only make the structure
     /// builder's input geometry ([`bvh_input`]).
     #[cfg(windows)]
-    #[allow(dead_code)]
     pub(crate) bvh_input: bool,
     /// A pixel program of the title's decoration bake ([`bakes`]).
     #[cfg(windows)]
-    #[allow(dead_code)]
     pub(crate) bakes: bool,
     /// `PS_CalculateExposure` pixel shader (exposure metering / adaptation output).
     #[cfg(windows)]
-    #[allow(dead_code)]
     pub(crate) is_exposure: bool,
+    /// `CS_UpdateHistory` final reflection history compute shader.
+    #[cfg(windows)]
+    pub(crate) reflect_history: bool,
+    /// HDR/TAA/Bloom/Volumetric compute pass needing NaN/Inf/firefly scrub.
+    #[cfg(windows)]
+    pub(crate) hdr_scrub: Option<crate::ambient::HdrRole>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -135,6 +138,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 bakes: stage == "pixel" && (bakes_by_name(bytes) || BAKE_PIXEL_SHADERS.contains(&hash.as_str())),
                 #[cfg(windows)]
                 is_exposure: stage == "pixel" && is_exposure(bytes),
+                #[cfg(windows)]
+                reflect_history: stage == "compute" && crate::ambient::is_reflect_history(bytes),
+                #[cfg(windows)]
+                hdr_scrub: (stage == "compute").then(|| crate::ambient::hdr_role(bytes)).flatten(),
                 hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
@@ -382,7 +389,6 @@ pub(crate) fn bvh_input(hash: &str) -> bool {
 /// its output would only be read by the builder. On by default; `0` turns
 /// it off; also a live switch of `VESPER_AB`.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) fn bvh_input_skipped(this: This) -> bool {
     if this.is_null() || builder_runs() || !crate::toggled!("VESPER_BVH_INPUT_SKIP") {
         return false;
@@ -448,7 +454,6 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
 /// - `*_Voxels` and `*_Fallback` variants are preserved (`RayOnly::No`).
 /// - `ShadowMask` is opt-in only (`VESPER_SKIP_RT_SHADOW=1`).
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) fn ray_only_skipped(this: This) -> bool {
     fn env_on(switch: &str) -> bool {
         std::env::var_os(switch).is_some_and(|v| v == "1")

@@ -654,6 +654,7 @@ impl HostPipeline {
                             || slot == vesper_shader::emit::SLOT_AMD_EXT
                     } else {
                         slot == vesper_shader::emit::SLOT_STRIDES
+                            || slot == vesper_shader::emit::SLOT_TABLE_STRIDES
                             || slot == vesper_shader::emit::SLOT_MEMORY
                             || slot == vesper_shader::emit::SLOT_MEMORY_VAS
                     };

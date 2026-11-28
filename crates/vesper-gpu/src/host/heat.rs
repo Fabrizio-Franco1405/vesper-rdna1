@@ -237,6 +237,7 @@ pub(super) mod stat {
     pub(crate) const DROPPED: usize = 11;
 }
 
+#[allow(dead_code)]
 pub(super) fn hold_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_CARD_COMPARE_HOT_HOLD").is_none_or(|v| v != "0"))
@@ -270,6 +271,7 @@ pub(super) fn line(frames: f64) {
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 pub(super) struct Book<C, L> {
     copies: HashMap<u64, C>,
     hot: HashMap<(u64, u32), u64>,
@@ -278,6 +280,7 @@ pub(super) struct Book<C, L> {
     covers: BTreeMap<u64, Vec<L>>,
 }
 
+#[allow(dead_code)]
 impl<C: Clone, L> Book<C, L> {
     pub(super) fn register(&mut self, copy: u64, meta: C) {
         self.copies.insert(copy, meta);

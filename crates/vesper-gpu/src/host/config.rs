@@ -236,6 +236,7 @@ pub(crate) fn current() -> &'static GpuArchConfig {
 }
 
 /// Concurrent async submissions allowed (`VESPER_MULTI_FLIGHT`, 1..=8).
+#[allow(dead_code)]
 pub(crate) fn multi_flight() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -248,12 +249,14 @@ pub(crate) fn multi_flight() -> usize {
 }
 
 /// Whether `timeline` / queue wait offloading (`VESPER_ASYNC_WAIT`) is on.
+#[allow(dead_code)]
 pub(crate) fn async_wait() -> bool {
     crate::toggled!("VESPER_ASYNC_WAIT")
 }
 
 /// Number of async frames permitted ahead of presentation (`VESPER_FRAMES_AHEAD`,
 /// default from [`current`], clamped 1..=4). Exposed for `queue`/`timeline` integration.
+#[allow(dead_code)]
 pub(crate) fn frames_ahead() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -267,11 +270,13 @@ pub(crate) fn frames_ahead() -> usize {
 
 /// Token guard representing an in-flight queued frame slot in [`FrameLimit`].
 /// Dropping it releases the pacing slot (used by `Flight` / async present).
+#[allow(dead_code)]
 pub(crate) struct FrameSlot<'a> {
     limit: &'a FrameLimit,
     released: AtomicBool,
 }
 
+#[allow(dead_code)]
 impl FrameSlot<'_> {
     pub(crate) fn release(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
@@ -290,12 +295,14 @@ impl Drop for FrameSlot<'_> {
 
 /// Bounds async present-ahead depth (2 frames ahead by default on RX 9070 XT)
 /// without stalling `Host::present` when the queue has capacity.
+#[allow(dead_code)]
 pub(crate) struct FrameLimit {
     max: AtomicUsize,
     active: Mutex<usize>,
     cv: Condvar,
 }
 
+#[allow(dead_code)]
 impl FrameLimit {
     pub(crate) const fn new(max: usize) -> Self {
         Self {
@@ -341,8 +348,10 @@ impl FrameLimit {
 }
 
 /// Process-wide async-present frame limit (`VESPER_FRAMES_AHEAD` / preset).
+#[allow(dead_code)]
 pub(crate) static FRAME_LIMIT: OnceLock<FrameLimit> = OnceLock::new();
 
+#[allow(dead_code)]
 pub(crate) fn frame_limit() -> &'static FrameLimit {
     FRAME_LIMIT.get_or_init(|| FrameLimit::new(frames_ahead()))
 }

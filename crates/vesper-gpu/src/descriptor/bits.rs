@@ -20,6 +20,11 @@ impl DynamicBits {
         self.len
     }
 
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) fn get(&self, index: usize) -> Option<bool> {
+        (index < self.len).then(|| (self.words[index / 64] & (1u64 << (index % 64))) != 0)
+    }
+
     /// Index of the first set bit in `[start, end)`, or `None` if all are 0.
     pub(crate) fn first_taken(&self, start: usize, end: usize) -> Option<usize> {
         let end = end.min(self.len);

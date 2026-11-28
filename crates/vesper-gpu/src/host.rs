@@ -673,6 +673,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 }
 
 /// [`retire_resource`] for several resources under a single bucket lock.
+#[allow(dead_code)]
 pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
@@ -689,16 +690,19 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
 }
 
 /// Concurrent async submissions limit (`VESPER_MULTI_FLIGHT`).
+#[allow(dead_code)]
 pub(crate) fn multi_flight() -> usize {
     config::multi_flight()
 }
 
 /// Async queue/timeline wait offloading flag (`VESPER_ASYNC_WAIT`).
+#[allow(dead_code)]
 pub(crate) fn async_wait() -> bool {
     config::async_wait()
 }
 
 /// Async present-ahead depth (`VESPER_FRAMES_AHEAD`).
+#[allow(dead_code)]
 pub(crate) fn frames_ahead() -> usize {
     config::frames_ahead()
 }
@@ -6499,6 +6503,7 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        place::forward_fills(runs, &air);
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -10454,6 +10459,8 @@ impl Meter {
                         per_frame(6) / 1e3
                     );
                 }
+                crate::shadow::gpu_only::log(frames);
+                crate::shadow::found_line(frames);
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \

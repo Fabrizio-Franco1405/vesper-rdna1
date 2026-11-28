@@ -1518,6 +1518,7 @@ fn hosted_walk() -> bool {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn textures_alive() -> usize {
     textures().len()
 }

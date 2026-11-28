@@ -1518,7 +1518,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -1791,9 +1791,9 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                // The strides, then the views' title addresses
-                // (`vesper_shader::emit::VIEW_ADDRESSES`).
-                let bytes = u64::from(vesper_shader::emit::SLOT_STRIDES_BYTES);
+                // The strides, then view title addresses (`VIEW_ADDRESSES`),
+                // then view element/byte counts (`VIEW_COUNTS`).
+                let bytes = u64::from(vesper_shader::emit::SLOT_STRIDES_ALL_BYTES);
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -2835,6 +2835,7 @@ impl HostHeap {
             // dword, either value is one the slot had).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
             write_view_address(*data, index, view);
+            write_view_count(*data, index, view);
         }
         let was = if stride.is_some() {
             self.buffers.put(index);
@@ -3998,6 +3999,51 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
 /// after the strides in the mapping at `data`
 /// (`vesper_shader::emit::VIEW_ADDRESSES`): shaders that pick a view at a
 /// computed index and read its address as a pointer read it there.
+/// Enters the buffer element/byte count of `view` (D3D12 `getDimensions`
+/// equivalent: bytes when raw/structured-as-raw, elements when typed; `0`
+/// otherwise) at title slot `index` (`vesper_shader::emit::VIEW_COUNTS`).
+fn view_count(view: &View) -> u32 {
+    const BUFFER: u32 = 1;
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
+            let Ok(w) = d[..10].try_into() else { return 0 };
+            (w, *unordered)
+        }
+        _ => return 0,
+    };
+    // SAFETY: buffer views' union members.
+    let (num_elements, stride, raw) = unsafe {
+        if unordered {
+            let d = uav_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
+        } else {
+            let d = srv_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
+        }
+    };
+    if raw || stride > 0 {
+        let elem = if stride > 0 { u64::from(stride) } else { 4 };
+        u64::from(num_elements).saturating_mul(elem).min(u64::from(u32::MAX)) as u32
+    } else {
+        num_elements
+    }
+}
+
+fn write_view_count(data: usize, index: u32, view: Option<&View>) {
+    use vesper_shader::emit::{SLOT_STRIDES_COUNT, VIEW_COUNTS};
+    if index >= SLOT_STRIDES_COUNT {
+        return;
+    }
+    let count = view.map_or(0, view_count);
+    let at = (data + VIEW_COUNTS as usize) as *mut u32;
+    // SAFETY: inside `SLOT_STRIDES_ALL_BYTES` (`VIEW_COUNTS`); shaders read it while we write.
+    unsafe { at.add(index as usize).write_volatile(count) };
+}
+
 fn write_view_address(data: usize, index: u32, view: Option<&View>) {
     use vesper_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
     if index >= SLOT_STRIDES_COUNT {
@@ -7056,12 +7102,14 @@ fn retire_batched(old: ID3D12Resource) {
 
 /// Starts batching per-table descriptor copies and resource retirements on this
 /// thread until [`copies_flush`] is called.
+#[allow(dead_code)]
 pub(crate) fn copies_begin() {
     if table_batch() {
         TABLE_BATCH.with(|b| b.borrow_mut().on = true);
     }
 }
 
+#[allow(dead_code)]
 fn coalesce_copy_ranges(
     at: impl Iterator<Item = usize>,
     step: usize,
@@ -7082,6 +7130,7 @@ fn coalesce_copy_ranges(
 
 /// Flushes batched table copies via one `CopyDescriptors` call and retires
 /// displaced slot resources together via [`crate::host::retire_resources`].
+#[allow(dead_code)]
 pub(crate) fn copies_flush() {
     let (mut copies, retired) = TABLE_BATCH.with(|b| {
         let mut b = b.borrow_mut();
