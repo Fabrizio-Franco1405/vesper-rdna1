@@ -1,5 +1,5 @@
 //! A host list's D3D12 list, with barrier calls joined
-//! (`VESPER_COALESCE_BARRIERS=1`; off by default; A/B-able with
+//! (`VESPER_COALESCE_BARRIERS`, on by default, `0` off; A/B-able with
 //! `VESPER_AB=<s>,VESPER_COALESCE_BARRIERS`).
 //!
 //! The state changes the host asks for (`crate::list::ensure_state`, the
@@ -18,15 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Whether barriers are held now (`VESPER_COALESCE_BARRIERS=1`, or its phase
-/// of `VESPER_AB`).
+/// Whether barriers are held now (`VESPER_COALESCE_BARRIERS`, on by default,
+/// `0` off, or its phase of `VESPER_AB`).
 pub(crate) fn on() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VESPER_COALESCE_BARRIERS") {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_COALESCE_BARRIERS").is_some_and(|v| v == "1"))
+    crate::toggled!("VESPER_COALESCE_BARRIERS")
 }
 
 /// Barriers held. Their resources are borrowed: the list's states hold the
@@ -35,6 +30,7 @@ pub(crate) fn on() -> bool {
 struct Held {
     legacy: Vec<D3D12_RESOURCE_BARRIER>,
     global: Option<D3D12_GLOBAL_BARRIER>,
+    buffers: Vec<D3D12_BUFFER_BARRIER>,
 }
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
@@ -67,8 +63,17 @@ impl Rec {
             list,
             list7,
             any: AtomicBool::new(false),
-            held: Mutex::new(Held { legacy: Vec::new(), global: None }),
+            held: Mutex::new(Held {
+                legacy: Vec::new(),
+                global: None,
+                buffers: Vec::new(),
+            }),
         }
+    }
+
+    /// The enhanced-barrier interface for this list, if supported.
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.list7.as_ref()
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -90,11 +95,11 @@ impl Rec {
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(g) = held.global.take()
+        if (held.global.is_some() || !held.buffers.is_empty())
             && let Some(list7) = &self.list7
         {
             // SAFETY: open ID3D12GraphicsCommandList7; preserves order before new legacy barriers.
-            unsafe { emit_global(list7, g) };
+            unsafe { emit_enhanced(list7, &mut held) };
         }
         // A resource whose state changes again: what is held goes first, so
         // that no call holds two changes of one resource.
@@ -155,6 +160,59 @@ impl Rec {
         true
     }
 
+    /// Emits or coalesces enhanced `D3D12_BUFFER_BARRIER`s (`BARRIER_BATCH`).
+    /// Returns `false` if the host list does not support `ID3D12GraphicsCommandList7`.
+    ///
+    /// # Safety
+    /// Open list; live resources matching `barriers`.
+    pub(crate) unsafe fn enhanced_buffers(&self, barriers: &[D3D12_BUFFER_BARRIER]) -> bool {
+        let Some(list7) = &self.list7 else {
+            return false;
+        };
+        if barriers.is_empty() {
+            return true;
+        }
+        if !on() {
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: barriers.as_ptr(),
+                },
+            }];
+            // SAFETY: open `ID3D12GraphicsCommandList7` with valid live buffer barriers.
+            unsafe { list7.Barrier(&group) };
+            return true;
+        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.legacy.is_empty() {
+            // SAFETY: open list with live legacy barriers held prior to this enhanced barrier.
+            unsafe { self.list.ResourceBarrier(&held.legacy) };
+            held.legacy.clear();
+            STATS[1].fetch_add(1, Relaxed);
+        }
+        let overlaps = barriers.iter().filter_map(buf_named).any(|r| {
+            held.buffers.iter().filter_map(buf_named).any(|h| h == r)
+        });
+        if overlaps {
+            // SAFETY: open list; flush conflicting prior buffer/global barriers before staging new ones.
+            unsafe { emit_enhanced(list7, &mut held) };
+        }
+        if !held.buffers.is_empty() {
+            GROUP_STATS[3].fetch_add(1, Relaxed);
+        }
+        // SAFETY: plain copy of borrowed `D3D12_BUFFER_BARRIER` descriptors (`ManuallyDrop`).
+        for b in barriers {
+            held.buffers.push(unsafe { std::ptr::read(b) });
+        }
+        STATS[0].fetch_add(1, Relaxed);
+        self.any.store(true, Relaxed);
+        true
+    }
+
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,13 +224,47 @@ impl Rec {
             held.legacy.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
-        if let Some(g) = held.global.take()
+        if (held.global.is_some() || !held.buffers.is_empty())
             && let Some(list7) = &self.list7
         {
             // SAFETY: open `ID3D12GraphicsCommandList7`.
-            unsafe { emit_global(list7, g) };
+            unsafe { emit_enhanced(list7, &mut held) };
         }
     }
+}
+
+unsafe fn emit_enhanced(list7: &ID3D12GraphicsCommandList7, held: &mut Held) {
+    let mut groups: [D3D12_BARRIER_GROUP; 2] = std::array::from_fn(|_| D3D12_BARRIER_GROUP::default());
+    let mut len = 0usize;
+    let g_storage = held.global.take();
+    if let Some(g) = g_storage.as_ref() {
+        groups[len] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
+        };
+        len += 1;
+    }
+    if !held.buffers.is_empty() {
+        groups[len] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: held.buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: held.buffers.as_ptr(),
+            },
+        };
+        len += 1;
+    }
+    if len > 0 {
+        // SAFETY: caller guarantees an open list and live resources.
+        unsafe { list7.Barrier(&groups[..len]) };
+        held.buffers.clear();
+        STATS[1].fetch_add(1, Relaxed);
+    }
+}
+
+fn buf_named(b: &D3D12_BUFFER_BARRIER) -> Option<usize> {
+    b.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize)
 }
 
 unsafe fn emit_global(list7: &ID3D12GraphicsCommandList7, barrier: D3D12_GLOBAL_BARRIER) {
@@ -492,5 +584,47 @@ mod tests {
             D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0)
         );
         assert_eq!(valid_compound.AccessAfter, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    }
+
+    #[test]
+    fn coalesces_enhanced_global_and_buffer_barriers_without_debug_errors() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !host.enhanced_barriers() {
+            return;
+        }
+        let list = host.new_list().unwrap();
+        let Some(_l7) = list.list.list7() else {
+            return;
+        };
+        let a = host.uav_buffer(256).unwrap();
+        let b = host.uav_buffer(256).unwrap();
+        let g = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        };
+        let mk_buf = |res: &ID3D12Resource| D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            // SAFETY: borrowed pointer alive for list duration.
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        // SAFETY: open list and live UAV buffers.
+        unsafe {
+            assert!(list.list.enhanced_global(g));
+            assert!(list.list.enhanced_buffers(&[mk_buf(&a)]));
+            assert!(list.list.enhanced_buffers(&[mk_buf(&b)]));
+            // Overlapping resource should flush prior batch cleanly before staging again.
+            assert!(list.list.enhanced_buffers(&[mk_buf(&a)]));
+        }
+        list.close();
+        host.execute(&[&list]);
     }
 }

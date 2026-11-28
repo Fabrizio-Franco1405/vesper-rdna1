@@ -272,8 +272,7 @@ pub(super) fn record(
     record_with(c, super::CmdList::Raw(l), dst, budget, sources, jobs);
 }
 
-/// Records the batched clamp pass onto `cmd` (`Rec` or `Raw`), coalescing
-/// pre-clamp global barriers when `cmd` uses [`crate::host::rec::Rec`].
+/// Records the batched clamp pass onto `cmd` (`Rec` or `Raw`).
 pub(super) fn record_with(
     c: &Clamp,
     cmd: super::CmdList<'_>,
@@ -300,4 +299,65 @@ pub(super) fn record_with(
         // (the budget, by the next pass): only the records have to be there.
         cmd.post_clamp_barrier(dst);
     }
+}
+
+/// Records the batched clamp pass onto a `HostList`, using scoped Enhanced
+/// `D3D12_BUFFER_BARRIER`s on `source_resources` + compute-only UAV global
+/// barrier when `VESPER_ENHANCED_CLAMP` and device Enhanced Barriers are active.
+/// Note: `batch_args` (`dst`) transitions via `pre_clamp_barriers` / `post_clamp_barrier`
+/// to stay consistent with `HostList::batches_common` until Step 3 wires `host.rs`.
+pub(super) fn record_with_sources(
+    c: &Clamp,
+    list: &crate::host::HostList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    source_resources: &[&ID3D12Resource],
+    jobs: u64,
+) {
+    if super::enhanced_clamp_list(list).is_some() {
+        let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES] =
+            std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
+        let mut len = 0usize;
+        for &res in source_resources {
+            if super::uav_capable(res) {
+                src_barriers[len] = super::enhanced_buffer_barrier(
+                    res,
+                    D3D12_BARRIER_SYNC_ALL_SHADING,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                );
+                len += 1;
+            }
+        }
+        // SAFETY: open host list and live resources.
+        unsafe {
+            let budget_barrier = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            };
+            list.list.enhanced_global(budget_barrier);
+            if len > 0 {
+                list.list.enhanced_buffers(&src_barriers[..len]);
+            }
+            let cmd = super::CmdList::Rec(&list.list);
+            cmd.pre_clamp_barriers(dst, before, false);
+            let l = cmd.raw();
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            for (i, source) in sources.into_iter().enumerate() {
+                l.SetComputeRootShaderResourceView(i as u32, source);
+            }
+            l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+            l.Dispatch(JOBS.div_ceil(64), 1, 1);
+            cmd.post_clamp_barrier(dst);
+        }
+        return;
+    }
+    record_with(c, super::CmdList::Rec(&list.list), (dst, before), budget, sources, jobs);
 }
