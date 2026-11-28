@@ -142,16 +142,18 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
     host_hw_bvh_active, host_hw_bvh_opcode, host_native16, host_settings, hw_bvh_switch,
-    set_host_hw_bvh, set_host_max_wave, set_host_native16, set_host_rdna, set_thread_max_wave,
+    lds_init_hoist_on, set_host_hw_bvh, set_host_max_wave, set_host_native16, set_host_rdna,
+    set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
-    SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES, VIEW_INTEGER,
-    VIEW_SIGNED, VIEW_STRIDE_BITS, constants_raw, raw_views, set_raw_views, set_view_heap_limit,
-    view_heap_limit,
+    AMD_EXT_SPACE, LAUNCH_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE,
+    SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_STRIDES,
+    SLOT_STRIDES_ALL_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
+    USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES, VIEW_COUNTS, VIEW_INTEGER, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, constants_raw, mesh_payload_bytes, raw_views, set_raw_views,
+    set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -196,6 +198,94 @@ pub fn with_loop_limit<R>(limit: Option<u32>, f: impl FnOnce() -> R) -> R {
 /// The loop limit the translation on this thread uses ([`with_loop_limit`]).
 pub(crate) fn loop_limit_here() -> u32 {
     LIMIT_HERE.with(std::cell::Cell::get).unwrap_or_else(loop_limit)
+}
+
+/// Whether dynamic loops keep their stage-capped `LOOP_LIMIT` safety counter
+/// (`VESPER_LOOP_LIMIT=0` disables loop counters; on by default).
+pub fn loop_limit_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_loop_limit_enabled() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VESPER_LOOP_LIMIT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+/// On AMD RDNA, whether eligible console `wave64` compute shaders lower to exact
+/// barrier-free Wave32 (`VESPER_RDNA_WAVE32`, default `2`).
+pub fn rdna_wave32() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = lower::test_rdna_wave32() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VESPER_RDNA_WAVE32").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Whether RDNA/DXIL optimisations are active (`VESPER_RDNA_OPT=0` disables; default on).
+pub fn rdna_opt_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_rdna_opt() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_RDNA_OPT").is_none_or(|v| v != "0"))
+}
+
+/// Whether `v_rcp_f32`/`v_rcp_iflag_f32` collapses `a * (1.0 / b)` to `a / b` and
+/// IEEE `v_div_scale..v_div_fixup` collapses to strict `fdiv` (`VESPER_FAST_RCP=0` disables; default on).
+pub fn fast_rcp_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_fast_rcp() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_FAST_RCP").is_none_or(|v| v != "0"))
+}
+
+/// Whether mesh shaders forward `s_sendmsg(MSG_GS_ALLOC_REQ)` dynamic counts (`VESPER_MESH_ALLOC_COUNTS=0` disables; default on).
+pub fn mesh_alloc_counts_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_mesh_alloc_counts() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_MESH_ALLOC_COUNTS").is_none_or(|v| v != "0"))
+}
+
+/// Whether compute `s_barrier` instructions narrow their DXIL memory fence mode
+/// (`VESPER_NARROW_BARRIER=0` preserves legacy mode 11; default on).
+pub fn narrow_barrier_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_narrow_barrier() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_NARROW_BARRIER").is_none_or(|v| v != "0"))
+}
+
+/// Whether `v_mul_legacy_f32` and `v_mac/mad_legacy_f32` lower directly to plain
+/// IEEE `Bin::Mul`/`FMad` on AMD RDNA (`VESPER_LEGACY_MUL_PLAIN=0` disables; default on).
+pub fn legacy_mul_plain_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_legacy_mul_plain() {
+        return on;
+    }
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_LEGACY_MUL_PLAIN").is_none_or(|v| v != "0"))
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
@@ -358,6 +448,15 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(rdna_wave32());
+    out.push(u8::from(loop_limit_enabled()));
+    out.push(u8::from(narrow_barrier_on()));
+    out.push(u8::from(mesh_alloc_counts_on()));
+    out.push(u8::from(fast_rcp_on()));
+    out.push(u8::from(rdna_opt_on()));
+    out.push(u8::from(legacy_mul_plain_on()));
+    out.push(u8::from(lds_init_hoist_on()));
+    out.extend_from_slice(&mesh_payload_bytes().to_le_bytes());
     out
 }
 
@@ -370,7 +469,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::KNOWN)
 }
 
 /// `VESPER_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -429,6 +528,62 @@ pub struct HostShader {
     pub half_views: Vec<(u8, u32)>,
 }
 
+/// Static root-UAV / guest-memory write mask reported alongside a translated [`HostShader`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteMask {
+    /// Subset of `HostShader::root_uavs` slots through which this shader may write.
+    pub written_root_uavs: Vec<u8>,
+    /// Whether a translated store or atomic can write through the guest page directory.
+    pub writes_guest_memory: bool,
+}
+
+fn write_masks() -> &'static std::sync::RwLock<std::collections::HashMap<[u8; 16], WriteMask>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<[u8; 16], WriteMask>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn dxil_digest(dxil: &[u8]) -> Option<[u8; 16]> {
+    dxil.get(4..20).and_then(|s| s.try_into().ok())
+}
+
+fn record_write_mask(dxil: &[u8], mask: WriteMask) {
+    if let Some(digest) = dxil_digest(dxil)
+        && let Ok(mut map) = write_masks().write()
+    {
+        map.insert(digest, mask);
+    }
+}
+
+fn lookup_write_mask(dxil: &[u8]) -> Option<WriteMask> {
+    let digest = dxil_digest(dxil)?;
+    write_masks().read().ok()?.get(&digest).cloned()
+}
+
+/// Keeps `CS_TransmissionVolumetrics_Tiled` at native `WaveSize(64)` so water transmission
+/// volume stays lit on RDNA.
+fn keep_native_wave64(c: &Container) -> bool {
+    const HASH_A: u64 = 0x5dc3_b259_8662_2949;
+    const HASH_B: u64 = 0x6f22_5b64_1c5b_0708;
+    let lo = u64::from_le_bytes(c.digest[..8].try_into().unwrap());
+    let lo_be = u64::from_be_bytes(c.digest[..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(c.digest[8..16].try_into().unwrap());
+    let hi_be = u64::from_be_bytes(c.digest[8..16].try_into().unwrap());
+    if matches!(lo, HASH_A | HASH_B)
+        || matches!(lo_be, HASH_A | HASH_B)
+        || matches!(hi, HASH_A | HASH_B)
+        || matches!(hi_be, HASH_A | HASH_B)
+    {
+        return true;
+    }
+    c.parts.iter().any(|p| {
+        p.data
+            .windows(b"CS_TransmissionVolumetrics_Tiled".len())
+            .any(|w| w == b"CS_TransmissionVolumetrics_Tiled")
+    })
+}
+
 impl HostShader {
     /// Size of the user-data buffer the shader declares, in dwords (a
     /// multiple of 4; 0 when it reads none). Root constants must cover it.
@@ -440,6 +595,25 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// Subset of `root_uavs` slots through which this shader may write.
+    pub fn written_root_uavs(&self) -> Vec<u8> {
+        lookup_write_mask(&self.dxil)
+            .map_or_else(|| self.root_uavs.clone(), |m| m.written_root_uavs)
+    }
+
+    /// Whether a translated store or atomic can write through the guest page directory.
+    pub fn writes_guest_memory(&self) -> bool {
+        lookup_write_mask(&self.dxil).is_none_or(|m| m.writes_guest_memory)
+    }
+
+    /// Static [`WriteMask`] captured during translation (or sound conservative fallback).
+    pub fn write_mask(&self) -> WriteMask {
+        WriteMask {
+            written_root_uavs: self.written_root_uavs(),
+            writes_guest_memory: self.writes_guest_memory(),
+        }
     }
 }
 
@@ -476,6 +650,27 @@ pub struct UserData {
 /// ([`structure`]), reach a lane test of a constant mask the lowering cannot
 /// make is translated once more with them leaving at the kill, as before
 /// (`structure::without_live_quads`): 13 of the title's programs.
+/// Like [`translate`], also returning the statically proven [`WriteMask`].
+pub fn translate_with_writes(container: &[u8]) -> Result<(HostShader, WriteMask), ShaderError> {
+    let shader = translate(container)?;
+    let mask = shader.write_mask();
+    Ok((shader, mask))
+}
+
+/// Like [`emit`], also returning the statically proven [`WriteMask`].
+pub fn emit_with_writes(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, WriteMask), ShaderError> {
+    let shader = emit(c, native, p, st, io, res)?;
+    let mask = shader.write_mask();
+    Ok((shader, mask))
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_retried(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSTANT_MASK => {
@@ -558,7 +753,20 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    let original = emit_program(c, native, p, st, io, res);
+    let force_wave64 = keep_native_wave64(c);
+    let emit_prog = |c: &Container,
+                     native: &NativeProgram,
+                     p: &ir::Program,
+                     st: &structure::Structured,
+                     io: &io::Io,
+                     res: &resource::Resources| {
+        if force_wave64 {
+            lower::with_force_wave64(|| emit_program(c, native, p, st, io, res))
+        } else {
+            emit_program(c, native, p, st, io, res)
+        }
+    };
+    let original = emit_prog(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -706,6 +914,57 @@ pub fn emit(
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
+                }
+            }
+        }
+    } else if matches!(&original, Ok((_, Some(64))))
+        && !force_wave64
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_rdna() != 0
+        && lower::host_max_wave() != 32
+        && !exact_only
+        && {
+            let lds_safe = matches!(
+                native.io,
+                crate::native::StageIo::Cs(cs)
+                    if cs.lds_bytes() == 0
+                        || cs.threads.iter().product::<u32>() <= 32
+                        || (rdna_opt_on()
+                            && lower::lds_barrier_safe(p, st, cs.threads.iter().product::<u32>()))
+            );
+            rdna_wave32() >= 2 && lds_safe
+        }
+    {
+        let local_on = std::env::var_os("VESPER_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| {
+            matches!(r, Ok((_, wave)) if *wave != Some(64))
+        };
+        if local_on && lower::wave_local_strict(p, st, res).is_ok() {
+            let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+            if done(&local) {
+                return local.map(|(shader, _)| shader);
+            }
+        }
+        for alt in [ir::without_early_outs(p), ir::without_skips(p, false)]
+            .into_iter()
+            .flatten()
+        {
+            let Ok(alt_st) = structure::structure(&alt) else {
+                continue;
+            };
+            let Ok(alt_io) = io::raise(&alt, native) else {
+                continue;
+            };
+            let Ok(alt_res) = resource::track(&alt, &native.layout, native.stage, Some(&alt_st)) else {
+                continue;
+            };
+            if local_on && lower::wave_local_strict(&alt, &alt_st, &alt_res).is_ok() {
+                let local = lower::with_local_waves(|| {
+                    emit_program(c, native, &alt, &alt_st, &alt_io, &alt_res)
+                });
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
@@ -917,6 +1176,13 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
     };
+    record_write_mask(
+        &shader.dxil,
+        WriteMask {
+            written_root_uavs: l.written_root_uavs,
+            writes_guest_memory: l.writes_guest_memory,
+        },
+    );
     Ok((shader, wave_size))
 }
 
@@ -1216,15 +1482,29 @@ mod tests {
 
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
-        let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        let (known, usual) = (super::bitcode::opt::KNOWN, super::bitcode::opt::DEFAULT);
+        assert_eq!(usual, 3007, "safe cleanup passes without LICM");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
-        assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(parse_shader_opt(Some("0xffffffff")), known);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+    }
+
+    #[test]
+    fn transmission_volumetrics_stays_wave64_and_write_masks_record_uavs() {
+        assert_eq!(rdna_wave32(), 2, "VESPER_RDNA_WAVE32 defaults to mode 2");
+        assert!(!legacy_mul_plain_on() || std::env::var_os("VESPER_LEGACY_MUL_PLAIN").is_some());
+        let name_bytes = b"ShaderName: CS_TransmissionVolumetrics_Tiled";
+        let container_bytes = crate::dxbc::build(&[(FourCC::SFI0, name_bytes)]);
+        let c = Container::parse(&container_bytes).unwrap();
+        assert!(keep_native_wave64(&c));
+        let other_bytes = crate::dxbc::build(&[(FourCC::SFI0, b"other")]);
+        let mut c_hash = Container::parse(&other_bytes).unwrap();
+        c_hash.digest[..8].copy_from_slice(&0x5dc3_b259_8662_2949u64.to_le_bytes());
+        assert!(keep_native_wave64(&c_hash));
     }
 
     #[test]

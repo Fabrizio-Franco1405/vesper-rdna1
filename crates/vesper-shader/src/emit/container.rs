@@ -228,7 +228,10 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     info[31] = in_vectors as u8;
     info[32] = out_vectors as u8;
     if let Some((mesh, shared)) = p.mesh {
+        // MSInfo: group-shared bytes, view-dependent bytes, payload bytes,
+        // the vertex and primitive maximums.
         info[0..4].copy_from_slice(&shared.to_le_bytes());
+        info[8..12].copy_from_slice(&super::shader::mesh_payload_bytes().to_le_bytes());
         info[12..14].copy_from_slice(&(mesh.max_vertices as u16).to_le_bytes());
         info[14..16].copy_from_slice(&(mesh.max_primitives as u16).to_le_bytes());
         info[26] = vectors(p.prims) as u8;
@@ -552,5 +555,34 @@ mod tests {
         let mut outputs = vec![el("TEXCOORD", 0, 9, 2, 0, 0, 1), el("TEXCOORD", 0, 5, 1, 0, 1, 1)];
         same_mode_per_row(&mut outputs, false);
         assert_eq!(outputs.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1]);
+    }
+
+    #[test]
+    fn psv0_mesh_info_writes_payload_size() {
+        let p = Psv {
+            stage: 13,
+            flag: false,
+            inputs: &[],
+            outputs: &[],
+            prims: &[],
+            bindings: &[],
+            threads: [32, 1, 1],
+            wave_size: None,
+            geometry: None,
+            mesh: Some((
+                super::super::shader::Mesh {
+                    max_vertices: 64,
+                    max_primitives: 64,
+                    topology: 2,
+                },
+                1024,
+            )),
+        };
+        let bytes = psv(&p);
+        let info_off = 4;
+        assert_eq!(u32::from_le_bytes(bytes[info_off..info_off + 4].try_into().unwrap()), 1024);
+        let payload = u32::from_le_bytes(bytes[info_off + 8..info_off + 12].try_into().unwrap());
+        assert_eq!(payload, super::super::shader::mesh_payload_bytes());
+        assert_eq!(payload, 4);
     }
 }

@@ -37,6 +37,54 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
+    /// Override for [`rt_miss`] in unit tests.
+    pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Override for [`fast_bvh_on`] in unit tests.
+    pub(in crate::emit) static TEST_FAST_BVH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a node test answers "no hit" and reads nothing
+/// (`VESPER_BVH_NO_HIT=0` / `VESPER_RT_MISS=0` turns it off; never when
+/// `VESPER_BVH_BUILDER=1`).
+///
+/// With the ray-tracing structure builder disabled, a box node enters no child
+/// and any other node misses, so every traversal ends at its root with zero
+/// title-memory directory reads.
+pub fn rt_miss() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NO_HIT.get() {
+        return on;
+    }
+    if cfg!(test) {
+        return false;
+    }
+    if std::env::var_os("VESPER_RT_MISS").is_some_and(|v| v == "1") {
+        return true;
+    }
+    if std::env::var_os("VESPER_RT_MISS").is_some_and(|v| v == "0") {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VESPER_BVH_NO_HIT").is_none_or(|v| v != "0")
+            && std::env::var_os("VESPER_BVH_BUILDER").is_none_or(|v| v != "1")
+    })
+}
+
+/// Whether BVH traversal uses the 64 KiB page-straddle fast path for `BOX32`
+/// second halves and `FMad` arithmetic (`VESPER_FAST_BVH=0` disables; on by default).
+pub fn fast_bvh_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_BVH.get() {
+        return on;
+    }
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_FAST_BVH").is_none_or(|v| v != "0"))
 }
 
 /// Where the instruction's node is.
@@ -135,6 +183,21 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if rt_miss() {
+            // No structures: a box enters no child, anything else misses with
+            // zero memory or directory reads.
+            let _ = &ray;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -559,11 +622,79 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (wide_block, wide_last_mapped) = if fast_bvh_on()
+            && let NodeAt::Memory {
+                handle,
+                byte,
+                low,
+                high,
+                mapped,
+            } = at
+        {
+            // A 64-byte aligned BOX32 node straddles a 64 KiB page boundary only
+            // when `(low & 0xFFFF) >= 0xFF90` (`within > 0xFF80`). For the
+            // ~99.9% of nodes inside one page, reuse `(handle, byte + 64)`
+            // directly without a second `SLOT_MEMORY` / `SLOT_FAULTS` lookup.
+            let k_mask = self.s.m.i32(0xFFFF);
+            let k_lim = self.s.m.i32(0xFF90);
+            let within = self.s.m.bin(wide_block, Bin::And, low, k_mask);
+            let same_page = self.s.m.cmp(wide_block, pred::IULT, within, k_lim);
+            let same_blk = self.s.m.new_block();
+            let straddle_blk = self.s.m.new_block();
+            let wide_done = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(wide_block, Term::CondBr(same_page, same_blk, straddle_blk));
+
+            self.cur = same_blk;
+            let k64 = self.s.m.i32(64);
+            let byte_same = self.s.m.bin(same_blk, Bin::Add, byte, k64);
+            let second_same = NodeAt::Memory {
+                handle,
+                byte: byte_same,
+                low,
+                high,
+                mapped,
+            };
+            let words_same = self.bvh_node_words(second_same, None, 0, 12);
+            self.s.m.terminate(same_blk, Term::Br(wide_done));
+
+            self.cur = straddle_blk;
+            let second_strad = self.bvh_second_half(at);
+            let words_strad = self.bvh_node_words(second_strad, None, 0, 12);
+            let mapped_strad = match second_strad {
+                NodeAt::Memory { mapped, .. } => mapped,
+                NodeAt::Buffer { .. } => mapped,
+            };
+            let strad_end = self.cur;
+            self.s.m.terminate(strad_end, Term::Br(wide_done));
+
+            let i32t = self.s.t.i32;
+            for n in 0..12 {
+                let phi = self.s.m.phi(wide_done, i32t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(words_same[n], same_blk), (words_strad[n], strad_end)]);
+                words.push(phi);
+            }
+            let i1t = self.s.m.type_of(mapped);
+            let last_phi = self.s.m.phi(wide_done, i1t);
+            self.s
+                .m
+                .set_phi(last_phi, vec![(mapped, same_blk), (mapped_strad, strad_end)]);
+            (wide_done, Some(last_phi))
+        } else {
+            let second = self.bvh_second_half(at);
+            words.extend(self.bvh_node_words(second, None, 0, 12));
+            let last_mapped = match second {
+                NodeAt::Memory { mapped, .. } => Some(mapped),
+                NodeAt::Buffer { .. } => None,
+            };
+            (self.cur, last_mapped)
+        };
+        self.cur = wide_block;
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
-        let wide_block = self.cur;
         self.s.m.terminate(wide_block, Term::Br(join));
         // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
         // of a dword first.
@@ -591,8 +722,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, wide_last_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
@@ -628,14 +759,29 @@ impl<'a> Lower<'a> {
         );
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
+        let fast = fast_bvh_on();
+        let neg_orig_inv: Option<[V; 3]> = fast.then(|| {
+            std::array::from_fn(|a| {
+                let prod = self.s.m.bin(c, Bin::Mul, ray.origin[a], inverse[a]);
+                self.s.m.bin(c, Bin::Sub, fzero, prod)
+            })
+        });
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
             for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                let (low, high) = if let Some(neg_oi) = neg_orig_inv {
+                    (
+                        self.fmad(bx[a], inverse[a], neg_oi[a]),
+                        self.fmad(bx[3 + a], inverse[a], neg_oi[a]),
+                    )
+                } else {
+                    let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
+                    let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
+                    let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
+                    let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                    (low, high)
+                };
                 near[a] = self.binary(36, low, high);
                 far[a] = self.binary(35, low, high);
             }
@@ -751,13 +897,26 @@ impl<'a> Lower<'a> {
         let sz = pick(self, ray.inverse, 0);
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
+        let fast = fast_bvh_on();
+        let (neg_sx, neg_sy) = (
+            self.s.m.bin(c, Bin::Sub, fzero, sx),
+            self.s.m.bin(c, Bin::Sub, fzero, sy),
+        );
         let mut sheared = Vec::with_capacity(3);
         for r in p {
             let r = axes(self, r);
-            let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
-            let x = self.s.m.bin(c, Bin::Sub, r[0], x);
-            let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
-            let y = self.s.m.bin(c, Bin::Sub, r[1], y);
+            let x = if fast {
+                self.fmad(neg_sx, r[2], r[0])
+            } else {
+                let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
+                self.s.m.bin(c, Bin::Sub, r[0], x)
+            };
+            let y = if fast {
+                self.fmad(neg_sy, r[2], r[1])
+            } else {
+                let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
+                self.s.m.bin(c, Bin::Sub, r[1], y)
+            };
             let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
             sheared.push((x, y, z));
         }
@@ -786,11 +945,17 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.bin(c, Bin::Xor, outside, on);
         let det = self.s.m.bin(c, Bin::Add, v, w);
         let det = self.s.m.bin(c, Bin::Add, u, det);
-        let t = self.s.m.bin(c, Bin::Mul, u, az);
-        let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
-        let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
+        let t = if fast {
+            let t0 = self.s.m.bin(c, Bin::Mul, u, az);
+            let t1 = self.fmad(v, bz, t0);
+            self.fmad(w, cz, t1)
+        } else {
+            let t = self.s.m.bin(c, Bin::Mul, u, az);
+            let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
+            let t = self.s.m.bin(c, Bin::Add, t, t2);
+            let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
+            self.s.m.bin(c, Bin::Add, t, t2)
+        };
         // The distance is not negative: the numerator has the
         // denominator's sign (or is 0). Ordered compares: a denominator
         // of 0 or a NaN is a miss.
@@ -808,5 +973,119 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::emit::lower::{Lowered, Parts};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+
+    fn lower_test_cs(native: &NativeProgram) -> Lowered {
+        let p = crate::spill::build(native).expect("ir");
+        let st = crate::structure::structure(&p).expect("st");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let io = crate::io::raise(&p, native).expect("io");
+        crate::emit::lower::lower(&Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            native16: crate::emit::lower::host_native16(),
+        })
+        .expect("lower")
+    }
+
+    fn memory_bvh_native() -> NativeProgram {
+        use crate::native::{ResourceType, UsedResource};
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (UAV table entry)
+            0xBE98_03FF, 0x0000_0100, // s_mov_b32 s24, 0x100
+            0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+            0xBE9A_03C1, // s_mov_b32 s26, -1
+            0xBE9B_03FF, 0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+            0xF19C_9F07, 0x0006_0D01, 0x0504_0302, 0x0908_0706, 0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], v[1..12], s[24:27]
+            0xE070_1000,
+            0x8002_0D00, // buffer_store_dword v13, v0, s[8:11], 0 offen
+            0xBF81_0000, // s_endpgm
+        ];
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 22,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn no_hit_stub_emits_zero_memory_or_fault_views() {
+        let prev = TEST_NO_HIT.replace(Some(true));
+        let native = memory_bvh_native();
+        let shader = lower_test_cs(&native);
+        TEST_NO_HIT.set(prev);
+        assert!(
+            !shader.root_srvs.contains(&crate::emit::SLOT_MEMORY),
+            "rt_miss must not bind SLOT_MEMORY"
+        );
+        assert!(
+            !shader.root_uavs.contains(&crate::emit::SLOT_FAULTS),
+            "rt_miss must not bind SLOT_FAULTS"
+        );
+    }
+
+    #[test]
+    fn fast_bvh_box32_straddle_guard_distinguishes_on_and_off() {
+        let prev_miss = TEST_NO_HIT.replace(Some(false));
+        let prev_fast = TEST_FAST_BVH.replace(Some(true));
+        let mut fast_shader = lower_test_cs(&memory_bvh_native());
+        if let Ok(mut v) = crate::emit::validator::Validator::load(None) {
+            v.validate(&mut fast_shader.dxil)
+                .expect("fast_bvh DXIL must validate");
+        }
+        TEST_FAST_BVH.set(Some(false));
+        let slow_shader = lower_test_cs(&memory_bvh_native());
+        TEST_FAST_BVH.set(prev_fast);
+        TEST_NO_HIT.set(prev_miss);
+        assert_ne!(fast_shader.dxil, slow_shader.dxil);
     }
 }
