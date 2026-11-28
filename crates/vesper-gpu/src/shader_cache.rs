@@ -123,6 +123,12 @@ fn build() -> [u8; 32] {
             "VESPER_MESH_OUTPUT_STRICT",
             "VESPER_BVH_FENCES",
             "VESPER_BVH_BOUNDS",
+            "VESPER_MESH_LAUNCH",
+            "VESPER_RDNA_WAVE32",
+            "VESPER_LEGACY_MUL_PLAIN",
+            "VESPER_NARROW_BARRIER",
+            "VESPER_LDS_INIT_HOIST",
+            "VESPER_FAST_RCP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

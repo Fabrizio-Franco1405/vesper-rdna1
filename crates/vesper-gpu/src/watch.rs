@@ -766,10 +766,11 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// Whether [`ask_ahead_held`] bounds merged watch runs to a single
-/// `VirtualAlloc` reservation (`VESPER_WATCH_RESERVATION`, default on) so
-/// `GetWriteWatch` never crosses a reservation edge and fails.
+/// `VirtualAlloc` reservation (`VESPER_WATCH_RESERVATION=1` enables; default off
+/// so `GetWriteWatch` scans do not walk 24 GiB reservations under `Asking::hold_all`).
 fn watch_reservation() -> bool {
-    crate::toggled!("VESPER_WATCH_RESERVATION")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_WATCH_RESERVATION").is_some_and(|v| v == "1"))
 }
 
 /// Page bounds `(first_page, last_page)` of the `VirtualAlloc` reservation
@@ -6052,7 +6053,6 @@ mod reservation_tests {
 
     #[test]
     fn adjacent_reservations_keep_distinct_bounds_and_multi_commit_stays_one() {
-        assert!(watch_reservation());
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         // SAFETY: test-owned VirtualAlloc reservations released before returning.
         unsafe {

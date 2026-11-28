@@ -3799,11 +3799,9 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // Port 1's 32-bit constants heap (`< 4 GiB`): CPU constants live in
-        // the same heap as skinning writes, so no flight wait on its account.
-        // Above 4 GiB, in-place buffers still declare `Step::GpuWrite` so
-        // `line.written` tracks flight hazards (no snapshot or copy-back).
-        if self.place.is_some() && self.start < (1 << 32) {
+        // In place the shaders write title memory itself: no snapshot, no
+        // compare, nothing to copy back, and no wait on its account.
+        if self.place.is_some() {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -6038,7 +6036,10 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // below 4 GiB always goes in place; above 4 GiB, keep `<= 32 MiB` Pool A /
     // upload/constant rings zero-copy in place while keeping `> 32 MiB` / GPU-hot
     // `big` UAVs in 800 GB/s local GDDR6 VRAM!
-    let port_ok = !big || start.saturating_add(len) <= (1u64 << 32) || !crate::port::port_buffers();
+    let port_ok = !big
+        || start.saturating_add(len) <= (1u64 << 32)
+        || crate::port::expand_mode() == 1
+        || !crate::port::port_buffers();
     if port_ok && let Some(placed) = crate::port::place_for(start, len, false) {
         return Some(Arc::new(Shadow::placed(placed, start, len, false)));
     }
@@ -6052,11 +6053,19 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
-            tracing::info!(
-                start = format_args!("{start:#x}"),
-                len,
-                "a buffer's host copy is in the card's memory"
-            );
+            if len >= 1 << 20 {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+            } else {
+                tracing::debug!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+            }
             let card = Card {
                 staging: Some(buffer),
                 plain: None,

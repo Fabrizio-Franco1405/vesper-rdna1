@@ -88,7 +88,7 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VESPER_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *LEVEL.get_or_init(|| std::env::var("VESPER_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// Aggressive full in-place placement (`VESPER_INPLACE_ALL=1`).

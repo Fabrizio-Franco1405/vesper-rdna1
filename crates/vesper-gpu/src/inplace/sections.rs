@@ -179,7 +179,8 @@ pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Resu
 
 /// High-level entry point for [`crate::inplace::place_for`] and [`crate::port::place_for`]:
 /// holds the non-blocking title-memory reading lock across section heap lookup
-/// and placement so section handles cannot be closed concurrently.
+/// and placement so section handles cannot be closed concurrently, without
+/// blocking under `BUFFERS`/`LOOSE` locks when `title_memory_remapping` is active.
 pub(crate) fn place_section_for(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, SectionPlaceError> {
     let Some(_reading) = crate::watch::title_memory_reading_now() else {
         STATS[4].fetch_add(1, Ordering::Relaxed);

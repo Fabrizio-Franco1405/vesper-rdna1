@@ -76,25 +76,25 @@ const POOL_A_LIMIT: u64 = 32 << 20;
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
-/// `VESPER_PORT_EXPAND`: expanded zero-copy section placement (`2`, default).
+/// `VESPER_PORT_EXPAND`: expanded zero-copy section placement (`1`, default).
 /// - `0`: legacy (< 4 GiB only if `VESPER_PORT_CONSTANTS=1`)
-/// - `1` / `safe`: `< 4 GiB` only
+/// - `1` / `safe`: `< 4 GiB` (+ `> 4 GiB` only when `VESPER_INPLACE_HOT=1`)
 /// - `2` / `sections`: `SEC_COMMIT` section heaps (`<= 32 MiB` Pool A / `< 1 MiB` loose)
 /// - `3` / `all`: unrestricted section heaps
 pub(crate) fn expand_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VESPER_PORT_EXPAND").ok().as_deref().map(str::trim) {
         Some("0") => 0,
-        Some("1") | Some("safe") => 1,
+        Some("2") | Some("sections") => 2,
         Some("3") | Some("all") => 3,
-        Some("2") | Some("sections") | None => {
+        Some("1") | Some("safe") | None => {
             if crate::inplace::all_on() {
                 3
             } else {
-                2
+                1
             }
         }
-        Some(_) => 2,
+        Some(_) => 1,
     })
 }
 
@@ -252,6 +252,10 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 }
 
 fn wanted_for(at: u64, len: u64, window: bool) -> bool {
+    wanted_for_mode(at, len, window, expand_mode())
+}
+
+fn wanted_for_mode(at: u64, len: u64, window: bool, mode: u8) -> bool {
     let Some(end) = at.checked_add(len) else { return false };
     if len == 0 {
         return false;
@@ -262,7 +266,6 @@ fn wanted_for(at: u64, len: u64, window: bool) -> bool {
     if at < LOW || is_aliased(at, len) {
         return false;
     }
-    let mode = expand_mode();
     if window {
         return (mode >= 2 && len < LOOSE_LIMIT) || mode >= 3;
     }
@@ -290,6 +293,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // 0 MB OS working-set lock).
     match sections::place_section_for(&host.device, start, len) {
         Ok(placed) => {
+            if start >= LOW {
+                HOT_BYTES.fetch_add(len, Ordering::Relaxed);
+            }
             crate::inplace::counted(window, len);
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
@@ -304,7 +310,6 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         Err(SectionPlaceError::Remapped) => {
             STATS[3].fetch_add(1, Ordering::Relaxed);
-            return None;
         }
         Err(SectionPlaceError::NotCommittedRun | SectionPlaceError::Host(_)) => {}
     }
@@ -566,17 +571,18 @@ mod tests {
 
     #[test]
     fn hybrid_gddr6_policy_places_small_above_4_gib_and_excludes_aliases() {
-        assert_eq!(expand_mode(), 2);
+        assert_eq!(expand_mode(), 1);
         assert!(port_buffers());
-        assert!(wanted_for(LOW + 0x10_0000, 512 << 10, true));
-        assert!(!wanted_for(LOW + 0x10_0000, 2 << 20, true));
-        assert!(wanted_for(LOW + 0x10_0000, 16 << 20, false));
-        assert!(!wanted_for(LOW + 0x10_0000, 64 << 20, false));
+        assert!(!wanted_for_mode(LOW + 0x10_0000, 512 << 10, true, 1));
+        assert!(wanted_for_mode(LOW + 0x10_0000, 512 << 10, true, 2));
+        assert!(!wanted_for_mode(LOW + 0x10_0000, 2 << 20, true, 2));
+        assert!(wanted_for_mode(LOW + 0x10_0000, 16 << 20, false, 2));
+        assert!(!wanted_for_mode(LOW + 0x10_0000, 64 << 20, false, 2));
         // Alias exclusion rejects overlapping ranges and cleans up cleanly.
         let alias_at = (LOW + 0x4000_0000) as usize;
         exclude_alias(alias_at, 0x2_0000);
-        assert!(!wanted_for(alias_at as u64, 0x1_0000, false));
-        assert!(wanted_for(alias_at as u64 + 0x4_0000, 0x1_0000, false));
+        assert!(!wanted_for_mode(alias_at as u64, 0x1_0000, false, 2));
+        assert!(wanted_for_mode(alias_at as u64 + 0x4_0000, 0x1_0000, false, 2));
     }
 
     /// A stretch of a reserved section, mapped as `xmem` maps physical

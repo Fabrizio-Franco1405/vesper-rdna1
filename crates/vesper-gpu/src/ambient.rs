@@ -159,10 +159,11 @@ pub(crate) enum ScrubKind {
 }
 
 /// Whether the HDR/TAA/Bloom UAV NaN/Inf scrubber is active
-/// (`VESPER_HDR_SCRUB=0` disables; default `1`).
+/// (`VESPER_HDR_SCRUB=1` enables; default `0`).
 #[allow(dead_code)]
 pub(crate) fn scrub_on() -> bool {
-    crate::toggled!("VESPER_HDR_SCRUB")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_HDR_SCRUB").is_some_and(|v| v == "1"))
 }
 
 /// Maximum HDR channel value kept by [`scrub_2d`] (`VESPER_HDR_SCRUB_MAX`;

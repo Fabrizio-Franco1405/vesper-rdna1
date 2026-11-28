@@ -128,7 +128,7 @@ impl GpuArchConfig {
             ram_mb: hw.ram_mb,
             is_amd,
             vram_keep_percent,
-            defer_free_frames: 2,
+            defer_free_frames: if preset == Preset::Rx9070Xt { 8 } else { 2 },
             bury_lag,
             card_compare_every,
             multi_flight,
