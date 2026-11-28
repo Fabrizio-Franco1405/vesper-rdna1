@@ -18,6 +18,7 @@ static TEX_STAGE_MS: OnceLock<AtomicU64> = OnceLock::new();
 static TEX_STAGE_MB: OnceLock<AtomicU64> = OnceLock::new();
 static TEX_CATCHUP: OnceLock<AtomicBool> = OnceLock::new();
 static PRESSURE_FREE_MB: OnceLock<AtomicU64> = OnceLock::new();
+static TIME_SCALE: OnceLock<AtomicU32> = OnceLock::new();
 
 /// Whether the interactive Vesper control menu (`~`) is currently open.
 pub fn menu_open() -> bool {
@@ -177,6 +178,33 @@ pub fn set_pressure_free_mb(mb: u64) {
     pressure_free_mb_cell().store(mb.clamp(512, 8192), Relaxed);
 }
 
+fn default_time_scale() -> f32 {
+    std::env::var("VESPER_TIME_SCALE")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0)
+        .clamp(0.25, 5.0)
+}
+
+fn time_scale_cell() -> &'static AtomicU32 {
+    TIME_SCALE.get_or_init(|| AtomicU32::new(default_time_scale().to_bits()))
+}
+
+/// Live game simulation & frame-pacing speed multiplier (`VESPER_TIME_SCALE`, `0.25..=5.0`).
+pub fn time_scale() -> f32 {
+    f32::from_bits(time_scale_cell().load(Relaxed)).clamp(0.25, 5.0)
+}
+
+pub fn set_time_scale(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.25, 5.0)
+    } else {
+        1.0
+    };
+    time_scale_cell().store(clamped.to_bits(), Relaxed);
+}
+
 /// Resets frame-pacing and RAM-pressure live controls back to startup defaults.
 pub fn reset_pacing_defaults() {
     set_tex_stage_ms(default_tex_stage_ms());
@@ -192,6 +220,7 @@ pub fn reset_defaults() {
     set_kbm_enabled(std::env::var("VESPER_KBM_PC").is_ok_and(|v| parse_flag(&v)));
     set_mouse_sens(default_sens());
     set_mouse_invert_y(std::env::var("VESPER_MOUSE_INVERT_Y").is_ok_and(|v| parse_flag(&v)));
+    set_time_scale(default_time_scale());
     reset_pacing_defaults();
 }
 
@@ -262,7 +291,19 @@ mod tests {
         set_tearing_enabled(false);
         assert!(!tearing_enabled());
 
+        set_time_scale(0.05);
+        assert_eq!(time_scale(), 0.25);
+        set_time_scale(99.0);
+        assert_eq!(time_scale(), 5.0);
+        set_time_scale(f32::NAN);
+        assert_eq!(time_scale(), 1.0);
+        set_time_scale(f32::INFINITY);
+        assert_eq!(time_scale(), 1.0);
+        set_time_scale(3.0);
+        assert_eq!(time_scale(), 3.0);
+
         reset_defaults();
+        assert_eq!(time_scale(), default_time_scale());
         assert_eq!(mouse_sens(), default_sens());
         assert_eq!(
             mouse_invert_y(),

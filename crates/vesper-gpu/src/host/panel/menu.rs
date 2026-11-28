@@ -102,7 +102,7 @@ impl MenuState {
             MenuTab::Overlay => 6,
             MenuTab::Lighting => 7,
             MenuTab::Pacing => 6,
-            MenuTab::Lab => 6,
+            MenuTab::Lab => 7,
         }
     }
 
@@ -321,6 +321,11 @@ impl MenuState {
             (MenuTab::Lab, 3) => crate::live_controls::set_mouse_invert_y(!crate::live_controls::mouse_invert_y()),
             (MenuTab::Lab, 4) => crate::draw::set_live_indirect_clamp(!crate::draw::live_indirect_clamp()),
             (MenuTab::Lab, 5) => {
+                let idx = speed_preset_idx() as i32;
+                let next = ((idx + dir).rem_euclid(SPEED_PRESETS.len() as i32)) as usize;
+                crate::live_controls::set_time_scale(SPEED_PRESETS[next]);
+            }
+            (MenuTab::Lab, 6) => {
                 *hud = HudSettings::default();
                 crate::ambient::reset_live();
                 crate::live_controls::reset_defaults();
@@ -506,17 +511,33 @@ impl MenuState {
                     self.focus_row = 4;
                     return true;
                 }
-                if reset_btn_rect(row_y(5)).contains(lx, ly) {
+                if let Some(idx) = hit_seg(lx, ly, row_y(5), SPEED_PRESETS.len()) {
+                    crate::live_controls::set_time_scale(SPEED_PRESETS[idx]);
+                    self.focus_row = 5;
+                    return true;
+                }
+                if reset_btn_rect(row_y(6)).contains(lx, ly) {
                     *hud = HudSettings::default();
                     crate::ambient::reset_live();
                     crate::live_controls::reset_defaults();
-                    self.focus_row = 5;
+                    self.focus_row = 6;
                     return true;
                 }
             }
         }
         false
     }
+}
+
+const SPEED_PRESETS: [f32; 5] = [1.0, 1.5, 2.0, 3.0, 4.0];
+
+fn speed_preset_idx() -> usize {
+    let cur = crate::live_controls::time_scale();
+    SPEED_PRESETS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - cur).abs().total_cmp(&(*b - cur).abs()))
+        .map_or(0, |(i, _)| i)
 }
 
 fn pacing_preset_idx() -> usize {
@@ -707,7 +728,12 @@ pub(super) fn paint_menu(menu: &MenuState, hud: &HudSettings, snap: Option<&Snap
     c.text(56, 32, 1, MUTED, "Live Runtime & Visual Tuning");
 
     if let Some(s) = snap {
-        let badge = format!("{:.1} FPS | {:.1}ms", s.fps, s.frame_ms);
+        let ts = crate::live_controls::time_scale();
+        let badge = if (ts - 1.0).abs() > 0.01 {
+            format!("{:.1} FPS | {:.1}ms | {:.1}x", s.fps, s.frame_ms, ts)
+        } else {
+            format!("{:.1} FPS | {:.1}ms", s.fps, s.frame_ms)
+        };
         let bw = text_width(&badge, 1) + 18;
         let bx = 468u32.saturating_sub(bw);
         c.rounded_rect_fill(bx, 15, bw, 22, 6.0, WELL_BG, 1.0);
@@ -887,8 +913,11 @@ pub(super) fn paint_menu(menu: &MenuState, hud: &HudSettings, snap: Option<&Snap
             draw_row_bg(&mut c, 4, menu.focus_row == 4, "Indirect Arg Clamp", "Unsafe off can corrupt skin");
             draw_safety_toggle(&mut c, row_y(4), clamp, menu.hover_pt);
 
-            draw_row_bg(&mut c, 5, menu.focus_row == 5, "All Live Settings", "Restore all tabs to startup state");
-            draw_action_button(&mut c, row_y(5), "Reset All Defaults", menu.hover_pt);
+            draw_row_bg(&mut c, 5, menu.focus_row == 5, "Game Speed", "Skip intro/cutscenes faster");
+            draw_segmented(&mut c, row_y(5), &["1x", "1.5x", "2x", "3x", "4x"], speed_preset_idx(), menu.hover_pt);
+
+            draw_row_bg(&mut c, 6, menu.focus_row == 6, "All Live Settings", "Restore all tabs to startup state");
+            draw_action_button(&mut c, row_y(6), "Reset All Defaults", menu.hover_pt);
         }
     }
 

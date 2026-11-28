@@ -434,6 +434,87 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+#[derive(Default)]
+struct ScaledClock {
+    initialized: bool,
+    base_raw: u64,
+    base_virt: u64,
+    frac_rem: f64,
+    scale: f64,
+}
+
+impl ScaledClock {
+    fn sample(&mut self, raw: u64, target_scale: f64) -> u64 {
+        let scale = if target_scale.is_finite() {
+            target_scale.clamp(0.25, 5.0)
+        } else {
+            1.0
+        };
+        if !self.initialized {
+            self.initialized = true;
+            self.base_raw = raw;
+            self.base_virt = raw;
+            self.frac_rem = 0.0;
+            self.scale = scale;
+            return raw;
+        }
+        let delta_raw = raw.saturating_sub(self.base_raw);
+        let scaled = (delta_raw as f64) * self.scale + self.frac_rem;
+        let whole = scaled.max(0.0).floor() as u64;
+        let virt = self.base_virt.saturating_add(whole);
+        if (scale - self.scale).abs() > 1e-6 || delta_raw >= 10_000_000 {
+            self.base_raw = raw;
+            self.base_virt = virt;
+            self.frac_rem = (scaled - whole as f64).clamp(0.0, 1.0);
+            self.scale = scale;
+        }
+        virt
+    }
+}
+
+static QPC_CLOCK: std::sync::Mutex<ScaledClock> = std::sync::Mutex::new(ScaledClock {
+    initialized: false,
+    base_raw: 0,
+    base_virt: 0,
+    frac_rem: 0.0,
+    scale: 1.0,
+});
+static TICK_CLOCK: std::sync::Mutex<ScaledClock> = std::sync::Mutex::new(ScaledClock {
+    initialized: false,
+    base_raw: 0,
+    base_virt: 0,
+    frac_rem: 0.0,
+    scale: 1.0,
+});
+
+/// Live-scalable monotonic `QueryPerformanceCounter` controlled by Vesper's
+/// `Game Speed` slider (`VESPER_TIME_SCALE`).
+pub extern "system" fn QueryPerformanceCounter(out: *mut i64) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let mut clock = QPC_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut raw = 0i64;
+    if host::query_performance_counter(&mut raw) == 0 {
+        return 0;
+    }
+    let scaled = clock.sample(
+        raw.max(0) as u64,
+        f64::from(vesper_gpu::live_controls::time_scale()),
+    );
+    // SAFETY: checked non-null; caller provides storage for one i64.
+    unsafe { out.write(scaled.min(i64::MAX as u64) as i64) };
+    1
+}
+
+/// Live-scalable monotonic `GetTickCount64` controlled by Vesper's
+/// `Game Speed` slider (`VESPER_TIME_SCALE`).
+pub extern "system" fn GetTickCount64() -> u64 {
+    let mut clock = TICK_CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = host::get_tick_count64();
+    clock.sample(raw, f64::from(vesper_gpu::live_controls::time_scale()))
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +523,8 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-profile-*",
+            "api-ms-win-core-sysinfo-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +552,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(QueryPerformanceCounter),
+            hle_export!(GetTickCount64),
         ],
     }
 }
@@ -489,6 +574,8 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
+    use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
     unsafe extern "C" {
@@ -594,6 +681,16 @@ mod host {
         vesper_loader::note_title_output(line);
     }
 
+    pub(super) fn query_performance_counter(out: *mut i64) -> i32 {
+        // SAFETY: forwarded to Win32 QueryPerformanceCounter with caller's valid pointer.
+        unsafe { QueryPerformanceCounter(out) }
+    }
+
+    pub(super) fn get_tick_count64() -> u64 {
+        // SAFETY: plain monotonic query.
+        unsafe { GetTickCount64() }
+    }
+
     /// Our caller's callers, as `module+rva`.
     pub(super) fn callers() -> String {
         let mut frames = [std::ptr::null_mut(); 12];
@@ -676,6 +773,18 @@ mod host {
 
     pub(super) fn callers() -> String {
         String::new()
+    }
+
+    pub(super) fn query_performance_counter(out: *mut i64) -> i32 {
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(0) };
+        }
+        1
+    }
+
+    pub(super) fn get_tick_count64() -> u64 {
+        0
     }
 }
 
@@ -827,5 +936,50 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn scaled_clock_is_monotonic_across_speed_changes() {
+        let mut c = ScaledClock::default();
+        assert_eq!(c.sample(1_000, 1.0), 1_000);
+        assert_eq!(c.sample(1_500, 1.0), 1_500);
+
+        // Switch to 4x speed: 500 raw ticks advance by 2,000 virtual ticks.
+        let at_switch = c.sample(2_000, 4.0);
+        assert_eq!(at_switch, 2_000);
+        let fast = c.sample(2_500, 4.0);
+        assert_eq!(fast, 4_000);
+
+        // Switching back to 1x and 0.5x never jumps backward.
+        let back_1x = c.sample(2_600, 1.0);
+        assert!(back_1x >= fast, "expected monotonic transition, got {back_1x} < {fast}");
+        let slow = c.sample(3_000, 0.5);
+        assert_eq!(slow, back_1x + 400);
+        let at_half = c.sample(4_000, 0.5);
+        assert_eq!(at_half, slow + 500);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn time_hooks_override_profile_and_sysinfo_api_sets() {
+        assert_eq!(
+            crate::registry::lookup("api-ms-win-core-profile-l1-1-0.dll", "QueryPerformanceCounter"),
+            Some(QueryPerformanceCounter as *const () as usize)
+        );
+        assert_eq!(
+            crate::registry::lookup("api-ms-win-core-sysinfo-l1-1-0.dll", "GetTickCount64"),
+            Some(GetTickCount64 as *const () as usize)
+        );
+        assert!(crate::registry::lookup("kernel32.dll", "GetTickCount").is_none());
+
+        let (mut t1, mut t2) = (0i64, 0i64);
+        assert_eq!(QueryPerformanceCounter(&mut t1), 1);
+        assert_eq!(QueryPerformanceCounter(&mut t2), 1);
+        assert!(t2 >= t1 && t1 > 0);
+        assert_eq!(QueryPerformanceCounter(std::ptr::null_mut()), 0);
+
+        let g1 = GetTickCount64();
+        let g2 = GetTickCount64();
+        assert!(g2 >= g1 && g1 > 0);
     }
 }

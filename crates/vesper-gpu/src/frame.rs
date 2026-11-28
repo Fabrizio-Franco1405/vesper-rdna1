@@ -58,6 +58,7 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    scale: f32,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -93,6 +94,7 @@ pub(crate) extern "system" fn set_interval(
         start: Instant::now(),
         interval,
         first,
+        scale: crate::live_controls::time_scale(),
     });
     S_OK
 }
@@ -132,18 +134,32 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
+    let scale = crate::live_controls::time_scale();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: asked().unwrap_or(SIXTIETH),
         first: 0,
+        scale,
     });
     if c.interval.is_zero() {
         // No wait: every wait ends at once, on a tick of its own.
         let tick = last(kind).load(Ordering::Relaxed) + 1;
         return (tick, Duration::ZERO);
     }
+    let old_eff_ns = ((c.interval.as_nanos() as f64) / f64::from(c.scale)).round().max(1.0) as u128;
+    if (scale - c.scale).abs() > 1e-4 {
+        let elapsed = c.start.elapsed().as_nanos();
+        let consumed = LAST
+            .iter()
+            .map(|t| t.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0);
+        c.first = c.first.saturating_add((elapsed / old_eff_ns) as u64).max(consumed);
+        c.start = Instant::now();
+        c.scale = scale;
+    }
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = ((c.interval.as_nanos() as f64) / f64::from(c.scale)).round().max(1.0) as u128;
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
@@ -317,6 +333,8 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_switch_reads_milliseconds() {
         assert_eq!(parse_ms("16.667"), Some(Duration::from_micros(16_667)));
@@ -330,6 +348,8 @@ mod tests {
 
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::live_controls::set_time_scale(1.0);
         let null = std::ptr::null();
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;
@@ -384,5 +404,25 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn time_scale_accelerates_and_stays_monotonic() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null();
+        crate::live_controls::set_time_scale(1.0);
+        assert_eq!(set_interval(null, null, 40_000, 1, 0), S_OK);
+        let (t1, w1) = next_tick(0);
+        assert!(w1 <= Duration::from_millis(45));
+        LAST[0].store(t1, Ordering::Relaxed);
+        crate::live_controls::set_time_scale(4.0);
+        let (t2, w4) = next_tick(0);
+        assert!(w4 <= Duration::from_millis(12), "expected <=12ms wait at 4x, got {w4:?}");
+        assert!(t2 > t1);
+        LAST[0].store(t2, Ordering::Relaxed);
+        crate::live_controls::set_time_scale(1.0);
+        let (t3, _) = next_tick(0);
+        assert!(t3 > t2);
+        LAST[0].store(t3, Ordering::Relaxed);
     }
 }
