@@ -173,6 +173,55 @@ fn lane_core() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
+/// Selected processor sets for the process and for threads that asked.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    /// Process default CPU sets (`SetProcessDefaultCpuSets`); empty clears it.
+    process_default: Vec<u32>,
+    /// Selected CPU sets for `vesper-submit`; empty clears it.
+    lane: Vec<u32>,
+    /// Selected CPU sets for other Vesper worker threads; empty clears it.
+    helpers: Vec<u32>,
+    /// Isolated physical core's CPU set ids, when [`lane_core`] is active.
+    isolated: Option<Vec<u32>>,
+}
+
+/// Computes process-default, `vesper-submit`, and helper CPU sets from the
+/// system's processor sets `sets`, the fast subset `fast` (empty on homogeneous
+/// single-CCD CPUs like the Ryzen 7 5800X3D), and whether `VESPER_LANE_CORE` is
+/// active.
+fn plan(sets: &[(u32, u8, u8)], fast: &[u32], lane_core_on: bool) -> Plan {
+    let one = one_core(sets).filter(|_| lane_core_on);
+    match one {
+        Some((own, others)) => {
+            let helpers = if fast.is_empty() {
+                others.clone()
+            } else {
+                fast.iter().copied().filter(|id| !own.contains(id)).collect()
+            };
+            Plan {
+                process_default: others,
+                lane: own.clone(),
+                helpers,
+                isolated: Some(own),
+            }
+        }
+        None => Plan {
+            process_default: Vec::new(),
+            lane: fast.to_vec(),
+            helpers: fast.to_vec(),
+            isolated: None,
+        },
+    }
+}
+
+/// Whether threads should register in [`ASKED`] so [`settle`] can assign them
+/// CPU sets: either the CPU has distinct fast cores, or [`one_core`] can isolate
+/// a dedicated physical core for `vesper-submit` on a homogeneous CPU.
+fn should_ask(fast: &[u32], has_one_core: bool, lane_core_on: bool) -> bool {
+    !fast.is_empty() || (has_one_core && lane_core_on)
+}
+
 /// Threads that asked: a handle of each, and whether it is the submitting one.
 static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
@@ -185,27 +234,24 @@ pub(crate) fn settle() {
     }
     let sets = cpu_sets();
     let fast = fast_of(&sets);
-    let one = one_core(&sets).filter(|_| lane_core());
-    let others: &[u32] = one.as_ref().map_or(&[], |o| &o.1);
+    let plan = plan(&sets, &fast, lane_core());
     let null = std::ptr::null::<u32>();
     // SAFETY: our own process and the system's own set ids (none: all).
     unsafe {
-        let at = if others.is_empty() { null } else { others.as_ptr() };
-        SetProcessDefaultCpuSets(GetCurrentProcess(), at, others.len() as u32);
+        let at = if plan.process_default.is_empty() { null } else { plan.process_default.as_ptr() };
+        SetProcessDefaultCpuSets(GetCurrentProcess(), at, plan.process_default.len() as u32);
     }
-    let helpers: Vec<u32> = match &one {
-        Some((own, _)) => fast.iter().copied().filter(|id| !own.contains(id)).collect(),
-        None => fast.clone(),
-    };
-    for &(thread, lane) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        let sets = match &one {
-            Some((own, _)) if lane => own,
-            _ => &helpers,
-        };
-        // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+    for &(thread, is_lane) in ASKED.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let selected: &[u32] = if is_lane { &plan.lane } else { &plan.helpers };
+        let at = if selected.is_empty() { null } else { selected.as_ptr() };
+        // SAFETY: a handle kept open, and the system's own set ids (none: cleared).
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, selected.len() as u32) };
     }
-    tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VESPER_LANE_CORE)");
+    tracing::info!(
+        on = plan.isolated.is_some(),
+        core = ?plan.isolated,
+        "the submitting thread has a core of its own (VESPER_LANE_CORE)"
+    );
     tracing::info!(
         fast = fast.len(),
         of = sets.len(),
@@ -253,15 +299,17 @@ fn ask(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
+    static TOPOLOGY: std::sync::OnceLock<(Vec<u32>, bool, usize)> = std::sync::OnceLock::new();
+    let (fast, has_one_core, of) = TOPOLOGY.get_or_init(|| {
         let sets = cpu_sets();
         // (whether there can be fast sets at all: `VESPER_CACHE_CORES` may
-        // change while the title runs, and `settle` follows it)
-        (fast_sets(&sets, false), sets.len())
+        // change while the title runs, and `settle` follows it; and whether
+        // a dedicated physical core can be isolated for `VESPER_LANE_CORE`)
+        (fast_sets(&sets, false), one_core(&sets).is_some(), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    let lane_wanted = lane_core() || cfg!(feature = "diagnostics");
+    // All alike (or nothing known) and no dedicated lane core to isolate: nothing to ask for.
+    if !should_ask(fast, *has_one_core, lane_wanted) {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -272,7 +320,13 @@ fn ask(what: &str, from: u32) {
     }
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "vesper-submit"));
     settle();
-    tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VESPER_FAST_CORES=0: not)");
+    tracing::info!(
+        what,
+        fast = fast.len(),
+        of,
+        lane_core = *has_one_core && lane_core(),
+        "the thread is kept on the fast cores (VESPER_FAST_CORES=0: not)"
+    );
 }
 
 #[cfg(test)]
@@ -330,5 +384,57 @@ mod tests {
             (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
         assert_eq!(fast_sets(&sets, true), (0..16).collect::<Vec<_>>());
         assert_eq!(fast_sets(&sets, false), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn homogeneous_eight_core_cpu_isolates_lane_core() {
+        // Single-CCD 8C/16T CPU (e.g. Ryzen 7 5800X3D): uniform EfficiencyClass=0
+        // and uniform 96 MiB L3 cache, so `fast` is empty.
+        let sets = alike(16);
+        let l3: Vec<(u32, u32)> = (0..16).map(|i| (256 + i, 96 * MB)).collect();
+        assert!(fast_by_class(&sets).is_empty());
+        assert!(fast_by_cache(&sets, &l3).is_empty());
+
+        let has_one = one_core(&sets).is_some();
+        assert!(has_one);
+        assert!(should_ask(&[], has_one, true));
+        assert!(!should_ask(&[], has_one, false));
+
+        // With `VESPER_LANE_CORE=1`: core 7 (both SMT siblings 270, 271) is
+        // reserved exclusively for `vesper-submit`; all other threads and
+        // process default run on cores 0..=6 (256..270).
+        let isolated = plan(&sets, &[], true);
+        let remaining: Vec<u32> = (256..270).collect();
+        assert_eq!(isolated.isolated, Some(vec![270, 271]));
+        assert_eq!(isolated.lane, vec![270, 271]);
+        assert_eq!(isolated.process_default, remaining);
+        assert_eq!(isolated.helpers, remaining);
+        assert!(isolated.lane.iter().all(|id| !isolated.helpers.contains(id)));
+        assert!(isolated.lane.iter().all(|id| !isolated.process_default.contains(id)));
+
+        // Without `VESPER_LANE_CORE`: nothing is restricted on a homogeneous CPU.
+        let off = plan(&sets, &[], false);
+        assert_eq!(off.isolated, None);
+        assert!(off.lane.is_empty());
+        assert!(off.helpers.is_empty());
+        assert!(off.process_default.is_empty());
+
+        // Hybrid 8P + 8E CPU with `VESPER_LANE_CORE=1`: helpers stay on the
+        // remaining P-cores only, while process default uses all non-lane cores.
+        let hybrid: Vec<(u32, u8, u8)> =
+            (0..16).map(|n| (n, 1, n as u8 / 2 * 2)).chain((16..24).map(|n| (n, 0, n as u8))).collect();
+        let fast = fast_by_class(&hybrid);
+        let hplan = plan(&hybrid, &fast, true);
+        assert_eq!(hplan.isolated, Some(vec![14, 15]));
+        assert_eq!(hplan.lane, vec![14, 15]);
+        assert_eq!(hplan.helpers, (0..14).collect::<Vec<_>>());
+        assert_eq!(hplan.process_default.len(), 22);
+        assert!(hplan.process_default.iter().all(|&id| id != 14 && id != 15));
+
+        // Fewer than 6 cores: cannot isolate a dedicated lane core.
+        let quad = alike(8);
+        assert!(one_core(&quad).is_none());
+        assert!(!should_ask(&[], false, true));
+        assert_eq!(plan(&quad, &[], true).isolated, None);
     }
 }

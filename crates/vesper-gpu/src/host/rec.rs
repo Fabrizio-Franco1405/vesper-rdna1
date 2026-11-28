@@ -51,6 +51,7 @@ pub(crate) fn last_coalesced() -> f32 {
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
@@ -58,9 +59,11 @@ pub(crate) struct Rec {
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+        let list6 = Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
         let list7 = Interface::cast::<ID3D12GraphicsCommandList7>(&list).ok();
         Self {
             list,
+            list6,
             list7,
             any: AtomicBool::new(false),
             held: Mutex::new(Held {
@@ -69,6 +72,15 @@ impl Rec {
                 buffers: Vec::new(),
             }),
         }
+    }
+
+    /// The mesh-shader command-list interface for this list, if supported.
+    /// Flushes any held barriers first so `DispatchMesh` never runs ahead of them.
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list6.as_ref()
     }
 
     /// The enhanced-barrier interface for this list, if supported.
@@ -156,6 +168,7 @@ impl Rec {
         } else {
             held.global = Some(barrier);
         }
+        STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
         true
     }
@@ -421,6 +434,18 @@ impl std::ops::Deref for Rec {
     }
 }
 
+impl super::HostList {
+    /// Returns the host `ID3D12Resource` backing this list's indirect-work
+    /// budget (`card_budget` if active, otherwise the mapped `budget` buffer),
+    /// after [`Self::budget`] has initialized it.
+    pub(crate) fn budget_resource(&self) -> Option<&ID3D12Resource> {
+        if let Some(Some(card)) = self.card_budget.get() {
+            return Some(card);
+        }
+        self.budget.get()?.as_ref().map(|(buffer, _)| buffer)
+    }
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
@@ -595,6 +620,7 @@ mod tests {
             return;
         }
         let list = host.new_list().unwrap();
+        let _ = list.list.list6();
         let Some(_l7) = list.list.list7() else {
             return;
         };

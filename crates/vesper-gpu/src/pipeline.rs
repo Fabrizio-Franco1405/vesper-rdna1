@@ -83,8 +83,26 @@ pub(crate) struct Shader {
     /// HDR/TAA/Bloom/Volumetric compute pass needing NaN/Inf/firefly scrub.
     #[cfg(windows)]
     pub(crate) hdr_scrub: Option<crate::ambient::HdrRole>,
+    /// Whether this compute shader is a stage of the ray-tracing structure builder.
+    #[cfg(windows)]
+    builder: bool,
+    /// Classification for ray-only compute dispatch skipping ([`for_rays`]).
+    #[cfg(windows)]
+    rt_only: RayOnly,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+}
+
+impl Drop for Shader {
+    fn drop(&mut self) {
+        KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        KEPT[1].fetch_sub(self.container.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(windows)]
+        if let Some(Some(t)) = self.translated.get() {
+            KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_sub(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -93,11 +111,13 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Live containers seen, by full content hash (held weakly so released
+/// pipelines free their raw containers and translated DXIL instead of pinning
+/// them forever).
+static SHADERS: Mutex<Option<HashMap<[u8; 32], std::sync::Weak<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// For the memory lines: live containers kept and their bytes, live
+/// translations kept and the bytes of their host code.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
@@ -123,36 +143,40 @@ pub(crate) fn kept() -> [u64; 7] {
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let hash = full.to_hex()[..16].to_owned();
-            Arc::new(Shader {
-                stage,
-                #[cfg(windows)]
-                bvh_input: stage == "compute" && bvh_input(&hash),
-                #[cfg(windows)]
-                bakes: stage == "pixel" && (bakes_by_name(bytes) || BAKE_PIXEL_SHADERS.contains(&hash.as_str())),
-                #[cfg(windows)]
-                is_exposure: stage == "pixel" && is_exposure(bytes),
-                #[cfg(windows)]
-                reflect_history: stage == "compute" && crate::ambient::is_reflect_history(bytes),
-                #[cfg(windows)]
-                hdr_scrub: (stage == "compute").then(|| crate::ambient::hdr_role(bytes)).flatten(),
-                hash,
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-            })
-        })
-        .clone()
+    let map = shaders.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(full.as_bytes()).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let hash = full.to_hex()[..16].to_owned();
+    let arc = Arc::new(Shader {
+        stage,
+        #[cfg(windows)]
+        bvh_input: stage == "compute" && bvh_input(&hash),
+        #[cfg(windows)]
+        bakes: stage == "pixel" && (bakes_by_name(bytes) || BAKE_PIXEL_SHADERS.contains(&hash.as_str())),
+        #[cfg(windows)]
+        is_exposure: stage == "pixel" && is_exposure(bytes),
+        #[cfg(windows)]
+        reflect_history: stage == "compute" && crate::ambient::is_reflect_history(bytes),
+        #[cfg(windows)]
+        hdr_scrub: (stage == "compute").then(|| crate::ambient::hdr_role(bytes)).flatten(),
+        #[cfg(windows)]
+        builder: stage == "compute" && is_builder_shader(bytes),
+        #[cfg(windows)]
+        rt_only: if stage == "compute" { for_rays(bytes) } else { RayOnly::No },
+        hash,
+        container: bytes.to_vec(),
+        #[cfg(windows)]
+        ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+        #[cfg(windows)]
+        probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+    });
+    map.insert(*full.as_bytes(), Arc::downgrade(&arc));
+    arc
 }
 
 /// A translated shader and the console resources its code reads.
@@ -312,20 +336,23 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     rests: 0,
 });
 
-/// Whether `shaders` are a pipeline of the structure builder.
+/// Whether compute shader `bytes` is a stage of the structure builder.
 #[cfg(windows)]
-fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+fn is_builder_shader(bytes: &[u8]) -> bool {
     use vesper_shader::{Container, FourCC};
-    let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Ok(c) = Container::parse(bytes) else {
         return false;
     };
     c.part(FourCC::DXIL)
         .and_then(|part| vesper_shader::native_programs(part.data).ok())
         .is_some_and(|programs| programs.iter().any(vesper_shader::spill::is_spilled))
+}
+
+/// Whether `shaders` are a pipeline of the structure builder.
+#[cfg(windows)]
+fn of_builder(shaders: &[Arc<Shader>]) -> bool {
+    let [shader] = shaders else { return false };
+    shader.stage == "compute" && shader.builder
 }
 
 /// The title's compute programs that skin, deform or unpack geometry for
@@ -827,7 +854,7 @@ fn hand_out(
         rt_only: shaders
             .iter()
             .filter(|s| s.stage == "compute")
-            .map(|s| for_rays(&s.container))
+            .map(|s| s.rt_only)
             .find(|k| *k != RayOnly::No)
             .unwrap_or(RayOnly::No),
         shaders,
@@ -1007,10 +1034,16 @@ mod library;
 mod make;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
-/// has loaded for a while (`library::trim`); called by the host's sweep.
+/// has loaded for a while (`library::trim`) and prunes expired weak entries
+/// from [`SHADERS`]; called by the host's sweep.
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+    if let Ok(mut shaders) = SHADERS.try_lock()
+        && let Some(map) = shaders.as_mut()
+    {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
 }
 
 /// The pipeline library's part of the report when the host device is
@@ -1264,5 +1297,37 @@ mod tests {
         assert!(!bakes(b"PS_PedSkin_0001"));
         assert!(is_exposure(b"..\0PS_CalculateExposure_396dfccc_Wrapped\0.."));
         assert!(!is_exposure(b"PS_SetExposurePrevious"));
+    }
+
+    #[test]
+    fn released_pipelines_drop_unreferenced_shaders() {
+        let code = b"VESPER_UNIQUE_RELEASE_SHADER_BYTES_7c39a1";
+        let full = *blake3::hash(code).as_bytes();
+        let desc = ComputeHead {
+            root: std::ptr::null(),
+            stage: Bytecode { code: code.as_ptr(), size: code.len() },
+        };
+        let (mut p, mut q) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+        assert_eq!(create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q), S_OK);
+        // Live pipelines still deduplicate through the weak table.
+        assert!(Arc::ptr_eq(&pipeline(p).shaders[0], &pipeline(q).shaders[0]));
+        let weak = {
+            let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+            shaders.as_ref().unwrap().get(&full).unwrap().clone()
+        };
+        assert!(weak.upgrade().is_some());
+        // Releasing one pipeline keeps the shared shader alive for the other.
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+        assert!(weak.upgrade().is_some());
+        // Releasing the last pipeline drops the shader container cleanly.
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+        assert!(weak.upgrade().is_none());
+        #[cfg(windows)]
+        {
+            trim_library();
+            let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!shaders.as_ref().unwrap().contains_key(&full));
+        }
     }
 }

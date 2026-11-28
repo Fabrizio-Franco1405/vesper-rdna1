@@ -145,6 +145,27 @@ struct ShaderHeap {
 #[cfg(windows)]
 static SHADER_HEAPS: std::sync::RwLock<Vec<ShaderHeap>> = std::sync::RwLock::new(Vec::new());
 
+/// Sentinel API key stored when our own descriptor API mirrored a non-view record
+/// (kind bits `11` never occur in valid view records, which use kinds `0`, `1`, `2`,
+/// and `0` is reserved for unset).
+#[cfg(windows)]
+const API_KEY_NON_VIEW: u64 = 3u64 << 62;
+
+/// Packs a written `[tag, i, generation]` descriptor record into a non-zero 64-bit
+/// key that preserves all 64 bits of valid view records (including `PLACED`, whose
+/// `generation` has bit 31 set) while staying distinct from `0` (unset).
+#[cfg(windows)]
+#[inline]
+fn api_record_key(tag: u32, i: u32, generation: u32) -> u64 {
+    if tag == VIEW_TAG {
+        let raw = (u64::from(generation) << 32) | u64::from(i);
+        if raw != 0 && (generation >> KIND_SHIFT) != 3 {
+            return raw;
+        }
+    }
+    API_KEY_NON_VIEW
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -164,21 +185,44 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    let samplers = heap.samplers();
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
+            // Read the record before `host.mirror` so a concurrent title overwrite after
+            // mirroring can never be stamped into `api_key` and skipped by `sync_heaps_marked`.
+            let key = (!samplers).then(|| {
+                // SAFETY: `handle` lies inside `heap` (validated by `heap.index` above).
+                let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                api_record_key(tag, i, generation)
+            });
             host.mirror(index, handle, false);
+            if let Some(key) = key {
+                host.note_api_key(index, key);
+                crate::port_descriptors::mark(handle);
+            }
         }
         return;
     }
     // Renderer port #2: pending slots are also marked for when the host heap is attached.
-    crate::port_descriptors::mark(handle);
+    if !samplers {
+        crate::port_descriptors::mark(handle);
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
+                let key = (!samplers).then(|| {
+                    // SAFETY: `handle` lies inside `heap` (validated by `heap.index` above).
+                    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    api_record_key(tag, i, generation)
+                });
                 host.mirror(index, handle, false);
+                if let Some(key) = key {
+                    host.note_api_key(index, key);
+                    crate::port_descriptors::mark(handle);
+                }
             }
         }
     }
@@ -301,17 +345,6 @@ fn sync_thread() -> bool {
             let mut last_maint_frame: u64 = 0;
             let mut maint_pending: Vec<(usize, Vec<u32>)> = Vec::new();
             loop {
-                if maint_pending.is_empty()
-                    && last.elapsed().as_millis() < 500
-                    && SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire)
-                {
-                    let spin_until = std::time::Instant::now() + std::time::Duration::from_micros(40);
-                    while SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire)
-                        && std::time::Instant::now() < spin_until
-                    {
-                        std::hint::spin_loop();
-                    }
-                }
                 let target = if !maint_pending.is_empty() && SYNC_ASKED.load(Acquire) <= SYNC_DONE.load(Acquire) {
                     let _maint = crate::timeline::span("the heaps' records, maintenance chunk");
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -536,13 +569,14 @@ fn sync_heaps_marked() {
         // Ranges of the heap to look at, and whether a range is one the
         // fallback of renderer port #2 looks at whole.
         let mut parts: Vec<(usize, usize, bool)> = Vec::new();
+        let samplers = heap.samplers();
         let port = crate::port_descriptors::adopted(start);
         if port {
             // Renderer port #2: the slots the title's patched stores and our
             // calls marked, in place of the changed pages; and a few of the
             // pages the watch says were written, looked at whole.
             let phase = crate::timeline::span("the heaps' records: the marks taken (renderer port 2)");
-            let runs = crate::port_descriptors::take(start).unwrap_or_default();
+            let mut runs = crate::port_descriptors::take(start).unwrap_or_default();
             phase.end();
             if crate::port_descriptors::ask_due(frame) {
                 let began = std::time::Instant::now();
@@ -553,6 +587,54 @@ fn sync_heaps_marked() {
                 crate::port_descriptors::asked(&taken);
             }
             let pages = crate::port_descriptors::to_check(frame);
+            // Filter out `copied_tabled` slots (that have no pending API key and do not
+            // lie inside a fallback check page) BEFORE `plan_parts` and `changes_in_place`
+            // so we skip reading/diffing 71k-90k draw-owned table slots every frame.
+            if !samplers && host.copied_waits() && !runs.is_empty() {
+                let start_usize = start as usize;
+                let end_usize = end as usize;
+                let mut check_slot_ranges: Vec<(u32, u32)> = Vec::with_capacity(pages.len());
+                for &page in &pages {
+                    let p_from = page.max(start_usize);
+                    let p_to = page.saturating_add(crate::watch::PAGE).min(end_usize);
+                    if p_from >= p_to {
+                        continue;
+                    }
+                    let c_first = ((p_from - start_usize) as u64).div_ceil(step) as u32;
+                    let c_end = (((p_to - start_usize) as u64 / step).min(u64::from(mirrored_count))) as u32;
+                    if c_first < c_end {
+                        check_slot_ranges.push((c_first, c_end));
+                    }
+                }
+                let mut filtered: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
+                for (first, n) in runs {
+                    let r_end = first.saturating_add(n).min(mirrored_count);
+                    let mut s = first;
+                    while s < r_end {
+                        let in_check = check_slot_ranges.iter().any(|&(cf, ce)| s >= cf && s < ce);
+                        if !in_check && host.copied_tabled(s, frame) && host.peek_api_key(s) == 0 {
+                            host.note_tabled_skipped(s);
+                            tabled += 1;
+                            s += 1;
+                            continue;
+                        }
+                        let run_start = s;
+                        s += 1;
+                        while s < r_end {
+                            let in_check = check_slot_ranges.iter().any(|&(cf, ce)| s >= cf && s < ce);
+                            if !in_check && host.copied_tabled(s, frame) && host.peek_api_key(s) == 0 {
+                                break;
+                            }
+                            s += 1;
+                        }
+                        match filtered.last_mut() {
+                            Some((at, len)) if *at + *len == run_start => *len += s - run_start,
+                            _ => filtered.push((run_start, s - run_start)),
+                        }
+                    }
+                }
+                runs = filtered;
+            }
             (parts, taken_in_check) = crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &runs, &pages, crate::watch::PAGE);
         } else {
             let began = std::time::Instant::now();
@@ -568,6 +650,9 @@ fn sync_heaps_marked() {
                 }
             }
         }
+        if parts.is_empty() {
+            continue;
+        }
         // The marks' runs are short: more of them a job.
         let pages_a_job = if port { pages_a_job.max(parts.len() / 48) } else { pages_a_job };
         // A few pages a thread at a time: read, compared with what was last
@@ -575,7 +660,6 @@ fn sync_heaps_marked() {
         // thread at 160 pages, run faults-6).
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
-        let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         let phase = crate::timeline::span("the heaps' records: pages read and compared");
@@ -591,7 +675,7 @@ fn sync_heaps_marked() {
                 // to the range that holds its first byte.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
                 let lead = (start + first * step) as usize;
-                let records: &[u8] = if in_place {
+                let (records, count): (&[u8], u64) = if in_place {
                     // Read where they are, each record once, and compared
                     // as it is read (`host::Copied::changes_in_place`).
                     let at = std::time::Instant::now();
@@ -613,7 +697,7 @@ fn sync_heaps_marked() {
                     // last seen now.
                     // SAFETY: this part's records alone, which nothing else
                     // writes meanwhile.
-                    unsafe { copied.seen(first as u32, count as usize) }
+                    (unsafe { copied.seen(first as u32, count as usize) }, count)
                 } else {
                     // The page's records are read through the kernel, into a
                     // copy: a page the title unmaps meanwhile fails the read
@@ -640,22 +724,33 @@ fn sync_heaps_marked() {
                     // another, and only records that lie whole in one are its.
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
                     out.ns[1] += since(at);
-                    records
+                    (records, count)
                 };
                 let at = std::time::Instant::now();
+                let word_at = |slot: u32, n: usize| {
+                    let off = (u64::from(slot) - first) as usize * step as usize;
+                    records
+                        .get(off + 4 * n..off + 4 * n + 4)
+                        .and_then(|b| b.try_into().ok())
+                        .map_or(0, u32::from_le_bytes)
+                };
                 for &index in &changed {
-                    let at = (u64::from(index) - first) as usize * step as usize;
-                    let word = |n: usize| {
-                        records
-                            .get(at + 4 * n..at + 4 * n + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes)
-                    };
-                    if check && !crate::port_descriptors::was_taken_in_check(&taken_in_check, index) {
-                        // Renderer port #2's fallback: what no mark told of.
-                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
+                    let was_tabled_skipped = !samplers && host.take_tabled_skipped(index);
+                    let w0 = word_at(index, 0);
+                    let w1 = word_at(index, 1);
+                    let w2 = word_at(index, 2);
+                    if !samplers {
+                        let api = if host.peek_api_key(index) != 0 { host.take_api_key(index) } else { 0 };
+                        if api != 0 && api == api_record_key(w0, w1, w2) {
+                            // Our own API call just mirrored this exact record (`copied` is now updated).
+                            continue;
+                        }
                     }
-                    if !samplers && word(0) == VIEW_TAG {
+                    if check && !was_tabled_skipped && !crate::port_descriptors::was_taken_in_check(&taken_in_check, index) {
+                        // Renderer port #2's fallback: what no mark told of.
+                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && w0 == VIEW_TAG, host.copied_tabled(index, frame));
+                    }
+                    if !samplers && w0 == VIEW_TAG {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
@@ -666,28 +761,76 @@ fn sync_heaps_marked() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        if matches!(w2 >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
                             out.wait.push(index);
                             continue;
                         }
                     }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
+                    // No view, in a slot that shows none (or is owned by a draw's table):
+                    // nothing to make or unmake (32,000 of 41,000 a frame on the water, run
                     // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                    if w0 != VIEW_TAG && (host.shows_none(index) || host.copied_tabled(index, frame)) {
                         out.nothing += 1;
                         continue;
                     }
                     out.make.push(index);
                     out.kinds[if samplers {
                         3
-                    } else if word(0) != VIEW_TAG {
+                    } else if w0 != VIEW_TAG {
                         0
-                    } else if word(2) >> KIND_SHIFT == 0 {
+                    } else if w2 >> KIND_SHIFT == 0 {
                         1
                     } else {
                         2
                     }] += 1;
+                }
+                // Handle ABA overwrites: our API wrote a new record (setting `api_key` and
+                // updating `host`), then the title overwrote the slot back to the bytes
+                // already in `copied`, so `changes_in_place` did not report it as changed.
+                if !samplers {
+                    let first32 = first as u32;
+                    let end32 = (first + count) as u32;
+                    if !check {
+                        let mut ci = 0usize;
+                        for slot in first32..end32 {
+                            while ci < changed.len() && changed[ci] < slot {
+                                ci += 1;
+                            }
+                            if ci < changed.len() && changed[ci] == slot {
+                                continue;
+                            }
+                            if host.peek_api_key(slot) != 0 {
+                                let api = host.take_api_key(slot);
+                                if api != 0 && api != api_record_key(word_at(slot, 0), word_at(slot, 1), word_at(slot, 2)) {
+                                    out.make.push(slot);
+                                }
+                            }
+                        }
+                    } else if !taken_in_check.is_empty() {
+                        let start_run = taken_in_check.partition_point(|&(rf, rn)| rf.saturating_add(rn) <= first32);
+                        let mut ci = 0usize;
+                        for &(rf, rn) in &taken_in_check[start_run..] {
+                            if rf >= end32 {
+                                break;
+                            }
+                            let lo = rf.max(first32);
+                            let hi = rf.saturating_add(rn).min(end32);
+                            for slot in lo..hi {
+                                while ci < changed.len() && changed[ci] < slot {
+                                    ci += 1;
+                                }
+                                if ci < changed.len() && changed[ci] == slot {
+                                    continue;
+                                }
+                                if host.peek_api_key(slot) != 0 {
+                                    let api = host.take_api_key(slot);
+                                    if api != 0 && api != api_record_key(word_at(slot, 0), word_at(slot, 1), word_at(slot, 2)) {
+                                        out.make.push(slot);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 out.ns[2] += since(at);
                 if let Some(began) = checking {

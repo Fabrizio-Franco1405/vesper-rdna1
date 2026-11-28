@@ -27,6 +27,252 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Xbox GDKX page protection and `XMem` allocation flags (`winnt.h` / `xmem.h`).
+pub(crate) const PAGE_WRITECOMBINE: u32 = 0x400;
+pub(crate) const PAGE_GRAPHICS_READONLY: u32 = 0x1000;
+pub(crate) const PAGE_GRAPHICS_READWRITE: u32 = 0x2000;
+pub(crate) const PAGE_GRAPHICS_COHERENT: u32 = 0x20000;
+pub(crate) const XMEM_GPU_OPTBW_MASK: u32 = 0x380;
+pub(crate) const XMEM_GPU_OPTBW_REQ: u32 = 0x280;
+
+const XMEM_BIT_WC_NONCOHERENT: u8 = 1 << 0;
+const XMEM_BIT_GPU_READONLY: u8 = 1 << 1;
+const XMEM_BIT_COHERENT: u8 = 1 << 2;
+
+/// Disjoint virtual address intervals recorded from `xmem` / `upload`:
+/// `base -> (end, raw_protect, xmem_flags)`. Typically < 30 title pools.
+static XMEM_RANGES: RwLock<BTreeMap<u64, (u64, u32, u32)>> = RwLock::new(BTreeMap::new());
+/// Monotonic version counter bumped on every mutation of [`XMEM_RANGES`],
+/// letting [`Shadow`] cache its pool classification lock-free on the hot path.
+static XMEM_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn effective_xmem_attrs(
+    o_prot: u32,
+    o_flags: u32,
+    raw_protect: u32,
+    xmem_flags: u32,
+) -> (u32, u32) {
+    let eff_prot = if raw_protect != 0 { raw_protect } else { o_prot };
+    let eff_flags = if raw_protect == 0 {
+        if (o_flags & XMEM_GPU_OPTBW_MASK) == 0 && (xmem_flags & XMEM_GPU_OPTBW_MASK) != 0 {
+            o_flags | (xmem_flags & XMEM_GPU_OPTBW_MASK)
+        } else if o_flags == 0 {
+            xmem_flags
+        } else {
+            o_flags
+        }
+    } else if xmem_flags != 0 {
+        xmem_flags
+    } else {
+        o_flags
+    };
+    (eff_prot, eff_flags)
+}
+
+/// Records the raw GDKX `protect` and `xmem_flags` for title virtual memory
+/// `[base, base + len)` (called before masking `protect & 0x1ff`).
+///
+/// Splits any overlapping existing ranges cleanly and coalesces adjacent
+/// identical entries so the map stays compact (< 30 title regions). When
+/// `raw_protect == 0` (e.g. physical-page section mapping attaching
+/// `XMemAllocatePhysicalPages` flags onto an existing virtual reservation),
+/// preserves any previously noted `raw_protect` while filling in missing
+/// `xmem_flags` bandwidth bits.
+pub fn note_xmem_range(base: u64, len: u64, raw_protect: u32, xmem_flags: u32) {
+    if len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    if end <= base {
+        return;
+    }
+    // Fast read-lock no-op check: scattered page mappings inside an already
+    // classified pool return in ~15 ns without taking the write lock or
+    // bumping `XMEM_GEN`.
+    {
+        let map = XMEM_RANGES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((&e_start, &(e_end, e_prot, e_flags))) = map.range(..=base).next_back()
+            && e_start <= base
+            && e_end >= end
+            && effective_xmem_attrs(e_prot, e_flags, raw_protect, xmem_flags) == (e_prot, e_flags)
+        {
+            return;
+        }
+    }
+    let mut map = XMEM_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    // Re-check under write lock and include touching neighbors for coalescing.
+    if let Some((&e_start, &(e_end, e_prot, e_flags))) = map.range(..=base).next_back()
+        && e_start <= base
+        && e_end >= end
+        && effective_xmem_attrs(e_prot, e_flags, raw_protect, xmem_flags) == (e_prot, e_flags)
+    {
+        return;
+    }
+    let prev_touch = map
+        .range(..=base)
+        .next_back()
+        .filter(|&(_, &(e_end, _, _))| e_end >= base)
+        .map(|(&k, _)| k);
+    let mut keys: Vec<u64> = prev_touch
+        .into_iter()
+        .chain(map.range(base.saturating_add(1)..=end).map(|(&k, _)| k))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut old: Vec<(u64, u64, u32, u32)> = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some((e_end, e_prot, e_flags)) = map.remove(&k) {
+            old.push((k, e_end, e_prot, e_flags));
+        }
+    }
+    let mut pieces: Vec<(u64, u64, u32, u32)> = Vec::with_capacity(old.len() + 3);
+    let mut cursor = base;
+    for (o_start, o_end, o_prot, o_flags) in old {
+        if o_end <= base {
+            // Left touching neighbor (does not overlap `[base, end)`).
+            pieces.push((o_start, o_end, o_prot, o_flags));
+            continue;
+        }
+        if o_start >= end {
+            // Right touching neighbor (flush `[cursor, end)` first).
+            if cursor < end {
+                pieces.push((cursor, end, raw_protect, xmem_flags));
+                cursor = end;
+            }
+            pieces.push((o_start, o_end, o_prot, o_flags));
+            continue;
+        }
+        if o_start < base {
+            pieces.push((o_start, base, o_prot, o_flags));
+        }
+        let ov_lo = o_start.max(base);
+        let ov_hi = o_end.min(end);
+        if ov_lo > cursor {
+            pieces.push((cursor, ov_lo, raw_protect, xmem_flags));
+        }
+        if ov_lo < ov_hi {
+            let (eff_prot, eff_flags) = effective_xmem_attrs(o_prot, o_flags, raw_protect, xmem_flags);
+            pieces.push((ov_lo, ov_hi, eff_prot, eff_flags));
+            cursor = ov_hi;
+        }
+        if o_end > end {
+            pieces.push((end, o_end, o_prot, o_flags));
+        }
+    }
+    if cursor < end {
+        pieces.push((cursor, end, raw_protect, xmem_flags));
+    }
+    let mut merged: Vec<(u64, u64, u32, u32)> = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        match merged.last_mut() {
+            Some(last) if last.1 == p.0 && last.2 == p.2 && last.3 == p.3 => last.1 = p.1,
+            _ => merged.push(p),
+        }
+    }
+    for (s, e, p, f) in merged {
+        map.insert(s, (e, p, f));
+    }
+    XMEM_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Removes `[base, base + len)` from the GDKX memory attribute table when a
+/// virtual reservation is released (`MEM_RELEASE`).
+pub fn clear_xmem_range(base: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let end = base.saturating_add(len);
+    if end <= base {
+        return;
+    }
+    let mut map = XMEM_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    let first = map
+        .range(..=base)
+        .next_back()
+        .filter(|&(_, &(e_end, _, _))| e_end > base)
+        .map(|(&k, _)| k);
+    let mut keys: Vec<u64> = first
+        .into_iter()
+        .chain(map.range(base.saturating_add(1)..end).map(|(&k, _)| k))
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut remainders: Vec<(u64, u64, u32, u32)> = Vec::new();
+    for k in keys {
+        if let Some((o_end, o_prot, o_flags)) = map.remove(&k) {
+            if k < base {
+                remainders.push((k, base, o_prot, o_flags));
+            }
+            if o_end > end {
+                remainders.push((end, o_end, o_prot, o_flags));
+            }
+        }
+    }
+    for (s, e, p, f) in remainders {
+        map.insert(s, (e, p, f));
+    }
+    XMEM_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Returns `(raw_protect, xmem_flags)` recorded for `addr`, if any.
+#[allow(dead_code)]
+pub(crate) fn xmem_attrs_at(addr: u64) -> Option<(u32, u32)> {
+    let map = XMEM_RANGES.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, &(end, protect, flags)) = map.range(..=addr).next_back()?;
+    (addr >= start && addr < end).then_some((protect, flags))
+}
+
+fn compute_xmem_pool_bits(addr: u64, map: &BTreeMap<u64, (u64, u32, u32)>) -> u8 {
+    let Some((&start, &(end, protect, xmem_flags))) = map.range(..=addr).next_back() else {
+        return 0;
+    };
+    if addr < start || addr >= end {
+        return 0;
+    }
+    let mut bits = 0u8;
+    if (protect & PAGE_GRAPHICS_COHERENT) != 0 {
+        bits |= XMEM_BIT_COHERENT;
+    } else if (protect & PAGE_WRITECOMBINE) != 0
+        || (xmem_flags & XMEM_GPU_OPTBW_MASK) == XMEM_GPU_OPTBW_REQ
+    {
+        bits |= XMEM_BIT_WC_NONCOHERENT;
+    }
+    if (protect & PAGE_GRAPHICS_READONLY) != 0 && (protect & PAGE_GRAPHICS_READWRITE) == 0 {
+        bits |= XMEM_BIT_GPU_READONLY;
+    }
+    bits
+}
+
+/// True when `addr` lies in a write-combined or GPU-optimal-bandwidth pool that
+/// is NOT marked `PAGE_GRAPHICS_COHERENT`.
+#[allow(dead_code)]
+pub(crate) fn is_wc_noncoherent_gpu_pool(addr: u64) -> bool {
+    xmem_attrs_at(addr).is_some_and(|(protect, xmem_flags)| {
+        (protect & PAGE_GRAPHICS_COHERENT) == 0
+            && ((protect & PAGE_WRITECOMBINE) != 0
+                || (xmem_flags & XMEM_GPU_OPTBW_MASK) == XMEM_GPU_OPTBW_REQ)
+    })
+}
+
+/// True when `addr` lies in a GPU read-only pool (`PAGE_GRAPHICS_READONLY`
+/// without `PAGE_GRAPHICS_READWRITE`) or a Vesper CPU-upload-only arena.
+#[allow(dead_code)]
+pub(crate) fn is_gpu_readonly_pool(addr: u64) -> bool {
+    xmem_attrs_at(addr).is_some_and(|(protect, _)| {
+        (protect & PAGE_GRAPHICS_READONLY) != 0 && (protect & PAGE_GRAPHICS_READWRITE) == 0
+    })
+}
+
+/// True when `addr` lies in a `PAGE_GRAPHICS_COHERENT` pool (copyback must
+/// never be skipped).
+#[allow(dead_code)]
+pub(crate) fn is_coherent_gpu_pool(addr: u64) -> bool {
+    xmem_attrs_at(addr).is_some_and(|(protect, _)| (protect & PAGE_GRAPHICS_COHERENT) != 0)
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -111,9 +357,18 @@ pub(crate) struct Shadow {
     /// Keeps any backing virtual view of [`Shadow::place`] alive until after `buffer` and `place` drop.
     #[allow(dead_code)]
     place_backing: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// Lock-free mirror of [`Card::gpu_only`] promotion: when true, GPU writes
+    /// Weak self-handle used by [`CARD_TOUCHED`] and [`gpu_only::watch_promoted`].
+    weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// `GPU_ONLY_COPYBACK` promotion/demotion tracker (shared by carded and
+    /// WC non-coherent non-carded buffers).
+    gpu_only: Mutex<gpu_only::GpuOnlyTracker>,
+    /// Lock-free mirror of [`Shadow::gpu_only`] promotion: when true, GPU writes
     /// skip compare, fetch, and merge until a CPU read demotes it.
     gpu_only_skip: std::sync::atomic::AtomicBool,
+    /// Cached [`XMEM_GEN`] for [`Shadow::xmem_pool`].
+    xmem_gen: AtomicU64,
+    /// Cached GDKX pool classification bits (`XMEM_BIT_*`) for `self.start`.
+    xmem_pool: AtomicU8,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -142,10 +397,6 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
-    /// Weak self-handle pushed to [`CARD_TOUCHED`] when `touched` flips false -> true.
-    weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
-    /// `GPU_ONLY_COPYBACK` promotion/demotion tracker.
-    gpu_only: Mutex<gpu_only::GpuOnlyTracker>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
@@ -679,13 +930,18 @@ static TOUCHED_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// Carded shadows whose CPU side was dirtied since the last [`card_dirty`] drain.
 static CARD_TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
-/// Registers a newly created carded copy in [`CARDED`] and initializes its
-/// weak self-handle for O(dirty) draining in [`card_dirty`].
+/// Wraps a newly built [`Shadow`] in an `Arc` and populates its weak self-handle.
+fn wrap_shadow(shadow: Shadow) -> Arc<Shadow> {
+    let arc = Arc::new(shadow);
+    let _ = arc.weak.set(Arc::downgrade(&arc));
+    arc
+}
+
+/// Registers a newly created carded copy in [`CARDED`] and ensures its
+/// weak self-handle is initialized for O(dirty) draining in [`card_dirty`].
 fn register_carded(shadow: &Arc<Shadow>) {
     let weak = Arc::downgrade(shadow);
-    if let Some(card) = &shadow.card {
-        let _ = card.weak.set(weak.clone());
-    }
+    let _ = shadow.weak.set(weak.clone());
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     if carded.len().is_multiple_of(256) {
         carded.retain(|w| w.strong_count() > 0);
@@ -711,10 +967,11 @@ fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64) -> Vec<(usi
         ranges
     };
     if !ranges.is_empty() && gpu_only::on() {
-        let mut tracker = c.gpu_only.lock().unwrap_or_else(|e| e.into_inner());
+        let wc_noncoherent = shadow.is_wc_noncoherent_gpu_pool();
+        let mut tracker = shadow.gpu_only.lock().unwrap_or_else(|e| e.into_inner());
         let mut demoted = false;
         for &(from, to) in &ranges {
-            demoted |= tracker.note_cpu_write(from, to - from);
+            demoted |= tracker.note_cpu_write_with(from, to - from, wc_noncoherent);
         }
         if demoted {
             shadow.gpu_only_skip.store(false, Ordering::Release);
@@ -3561,17 +3818,21 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
+        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = Vec::new();
+        let mut pinned_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut pinned_bytes = 0u64;
+        for (&key, s) in map.iter() {
+            let used = s.used.load(Ordering::Relaxed);
+            let id = Arc::as_ptr(s) as usize;
+            if Arc::strong_count(s) == 1
+                && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+            {
+                eligible.push((used, key, id, s.len));
+            } else if s.place.is_none() && pinned_seen.insert(id) {
+                pinned_bytes = pinned_bytes.saturating_add(s.len);
+            }
+        }
         eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
         let victims = if keep == u64::MAX {
             (0..eligible.len()).collect()
@@ -3580,7 +3841,7 @@ pub(crate) fn let_go_idle() {
                 .iter()
                 .map(|&(used, _, id, len)| (used, len, id))
                 .collect();
-            window_victims(&entries, keep)
+            window_victims(&entries, keep.saturating_sub(pinned_bytes))
         };
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
@@ -3753,28 +4014,61 @@ impl Shadow {
             mapped: false,
             place: None,
             place_backing: None,
+            weak: std::sync::OnceLock::new(),
+            gpu_only: Mutex::default(),
             gpu_only_skip: Default::default(),
+            xmem_gen: AtomicU64::new(0),
+            xmem_pool: AtomicU8::new(0),
         }
     }
 
-    /// Whether GPU writes to this carded buffer currently skip compare/fetch/merge.
+    /// Cached GDKX pool classification bits (`XMEM_BIT_*`) for `self.start`,
+    /// refreshed lock-free whenever [`XMEM_GEN`] advances.
+    #[inline]
+    fn xmem_pool_flags(&self) -> u8 {
+        let generation = XMEM_GEN.load(Ordering::Acquire);
+        if self.xmem_gen.load(Ordering::Acquire) == generation {
+            return self.xmem_pool.load(Ordering::Relaxed);
+        }
+        let map = XMEM_RANGES.read().unwrap_or_else(|e| e.into_inner());
+        let gen_now = XMEM_GEN.load(Ordering::Relaxed);
+        let bits = compute_xmem_pool_bits(self.start, &map);
+        drop(map);
+        self.xmem_pool.store(bits, Ordering::Relaxed);
+        self.xmem_gen.store(gen_now, Ordering::Release);
+        bits
+    }
+
+    #[inline]
+    fn is_wc_noncoherent_gpu_pool(&self) -> bool {
+        (self.xmem_pool_flags() & XMEM_BIT_WC_NONCOHERENT) != 0
+    }
+
+    #[inline]
+    fn is_gpu_readonly(&self) -> bool {
+        (self.xmem_pool_flags() & XMEM_BIT_GPU_READONLY) != 0
+    }
+
+    #[inline]
+    fn is_coherent_gpu_pool(&self) -> bool {
+        (self.xmem_pool_flags() & XMEM_BIT_COHERENT) != 0
+    }
+
+    /// Whether GPU writes to this buffer currently skip compare/fetch/merge.
     pub(crate) fn gpu_only_skip(&self) -> bool {
-        self.gpu_only_skip.load(Ordering::Acquire)
+        self.gpu_only_skip.load(Ordering::Acquire) && !self.is_coherent_gpu_pool()
     }
 
     /// Demotes a promoted `GPU_ONLY_COPYBACK` buffer if `[at, at + len)`
     /// overlaps any GPU-written region. Returns `true` if newly demoted.
     pub(crate) fn demote_gpu_only_if_overlapping(&self, at: u64, len: u64) -> bool {
-        let Some(card) = &self.card else {
-            return false;
-        };
         let end = at.saturating_add(len.max(1)).min(self.start + self.len);
         if end <= self.start || at >= self.start + self.len {
             return false;
         }
         let off = at.saturating_sub(self.start) as usize;
         let n = (end.saturating_sub(self.start) as usize).saturating_sub(off);
-        let demoted = card
+        let demoted = self
             .gpu_only
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3802,14 +4096,15 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // In place the shaders write title memory itself: no snapshot, no
-        // compare, nothing to copy back, and no wait on its account.
-        if self.place.is_some() {
+        // In place the shaders write title memory itself; in GPU read-only
+        // pools (including Vesper's CPU-upload arenas), shaders cannot write
+        // back to CPU memory.
+        if self.place.is_some() || self.is_gpu_readonly() {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
-        if self.card.is_some() && gpu_only::on() && self.gpu_only_skip.load(Ordering::Acquire) {
+        if gpu_only::on() && self.gpu_only_skip.load(Ordering::Acquire) && !self.is_coherent_gpu_pool() {
             gpu_only::note_skipped(len);
             return;
         }
@@ -3825,12 +4120,13 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        if self.place.is_some() || self.is_gpu_readonly() {
             return;
         }
         let range = (address, address + len);
-        // If this `Card` already promoted to GPU-only, skip compare/fetch/merge.
-        if self.card.is_some() && gpu_only::on() && self.gpu_only_skip.load(Ordering::Acquire) {
+        // If this buffer already promoted to GPU-only (and is not coherent),
+        // skip compare/fetch/merge.
+        if gpu_only::on() && self.gpu_only_skip.load(Ordering::Acquire) && !self.is_coherent_gpu_pool() {
             gpu_only::note_skipped(len as u64);
             return;
         }
@@ -3851,16 +4147,20 @@ impl Shadow {
             pending.push(range);
             self.has_pending.store(true, Ordering::Release);
             drop(pending);
-            if gpu_only::on() {
+            if gpu_only::on()
+                && !self.is_coherent_gpu_pool()
+                && self.watched.load(Ordering::Relaxed) != NOT_WATCHED
+            {
                 let off = (address as u64).saturating_sub(self.start) as usize;
-                let promoted = card
+                let wc_noncoherent = self.is_wc_noncoherent_gpu_pool();
+                let promoted = self
                     .gpu_only
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .note_gpu_write(crate::frame::current(), card.size, off, len);
+                    .note_gpu_write_with(crate::frame::current(), card.size, off, len, wc_noncoherent);
                 if promoted {
                     self.gpu_only_skip.store(true, Ordering::Release);
-                    if let Some(arc) = card.weak.get().and_then(|w| w.upgrade()) {
+                    if let Some(arc) = self.weak.get().and_then(|w| w.upgrade()) {
                         gpu_only::watch_promoted(&arc);
                     }
                 }
@@ -3870,62 +4170,83 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let parts = snapshot_parts(self.inside(address, len), &pending, |(a, e)| self.inside(a, e - a));
-        pending.push(range);
-        self.has_pending.store(true, Ordering::Release);
-        let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
-        BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
-        let total = self.len as usize;
-        let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
-        if keeps() {
-            // Piece by piece, and only the pieces not known current. A
-            // piece the part holds whole is current from now on; of a
-            // piece it holds partly only the part's bytes are taken, as
-            // without the switch, and it is taken again next time (the
-            // rest of it may belong to a range declared earlier, whose
-            // bytes stay as they were taken).
-            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.0.is_empty() {
-                kept.0 = vec![false; self.pieces(0, total.max(1)).end];
-            }
-            for (from, to) in parts {
-                if from >= to {
-                    continue;
+        {
+            let parts = snapshot_parts(self.inside(address, len), &pending, |(a, e)| self.inside(a, e - a));
+            pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
+            let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+            BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+            let total = self.len as usize;
+            let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let snapshot = before.get_or_insert_with(|| pooled(total));
+            if keeps() {
+                // Piece by piece, and only the pieces not known current. A
+                // piece the part holds whole is current from now on; of a
+                // piece it holds partly only the part's bytes are taken, as
+                // without the switch, and it is taken again next time (the
+                // rest of it may belong to a range declared earlier, whose
+                // bytes stay as they were taken).
+                let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+                if kept.0.is_empty() {
+                    kept.0 = vec![false; self.pieces(0, total.max(1)).end];
                 }
-                for piece in self.pieces(from, to) {
-                    if kept.0[piece] {
+                for (from, to) in parts {
+                    if from >= to {
                         continue;
                     }
-                    let (lo, hi) = self.piece(piece);
-                    let whole = from <= lo && hi <= to;
-                    let (lo, hi) = (lo.max(from), hi.min(to));
-                    // SAFETY: as below; `hi <= total`.
-                    unsafe {
-                        copy_streaming(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                    for piece in self.pieces(from, to) {
+                        if kept.0[piece] {
+                            continue;
+                        }
+                        let (lo, hi) = self.piece(piece);
+                        let whole = from <= lo && hi <= to;
+                        let (lo, hi) = (lo.max(from), hi.min(to));
+                        // SAFETY: as below; `hi <= total`.
+                        unsafe {
+                            copy_streaming(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                        }
+                        kept.0[piece] = whole;
                     }
-                    kept.0[piece] = whole;
+                }
+            } else if wide_back() {
+                // Noted, and taken with the submission's other snapshots when
+                // its refreshes are done (`take_snapshots`): the range is
+                // declared from here on, so nothing changes its bytes before
+                // then. The snapshot's memory stays where it is until the
+                // range is done with (`copy_back_done`).
+                let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+                let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
+                snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
+            } else {
+                for (from, to) in parts {
+                    if from < to {
+                        // SAFETY: the copy's mapping and the snapshot's allocation
+                        // (`pooled`) both hold `total` bytes, and `to <= total`.
+                        unsafe {
+                            copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                        }
+                    }
                 }
             }
-            return;
         }
-        if wide_back() {
-            // Noted, and taken with the submission's other snapshots when
-            // its refreshes are done (`take_snapshots`): the range is
-            // declared from here on, so nothing changes its bytes before
-            // then. The snapshot's memory stays where it is until the
-            // range is done with (`copy_back_done`).
-            let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
-            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
-            return;
-        }
-        for (from, to) in parts {
-            if from < to {
-                // SAFETY: the copy's mapping and the snapshot's allocation
-                // (`pooled`) both hold `total` bytes, and `to <= total`.
-                unsafe {
-                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
+        drop(pending);
+        // Extend GPU-only skip to non-carded (`self.card.is_none()`) buffers
+        // `>= 64 KiB` in WC non-coherent GPU pools when write-watched/guarded.
+        if gpu_only::mode() >= 2
+            && self.is_wc_noncoherent_gpu_pool()
+            && !self.is_coherent_gpu_pool()
+            && self.watched.load(Ordering::Relaxed) != NOT_WATCHED
+        {
+            let off = (address as u64).saturating_sub(self.start) as usize;
+            let promoted = self
+                .gpu_only
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note_gpu_write_with(crate::frame::current(), self.len, off, len, true);
+            if promoted {
+                self.gpu_only_skip.store(true, Ordering::Release);
+                if let Some(arc) = self.weak.get().and_then(|w| w.upgrade()) {
+                    gpu_only::watch_promoted(&arc);
                 }
             }
         }
@@ -4634,6 +4955,9 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            if self.gpu_only_skip.swap(false, Ordering::AcqRel) {
+                self.gpu_only.lock().unwrap_or_else(|e| e.into_inner()).demote();
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -4999,7 +5323,7 @@ impl Shadow {
             !card.touched.swap(true, Ordering::AcqRel)
         };
         if notify {
-            if let Some(weak) = card.weak.get() {
+            if let Some(weak) = self.weak.get() {
                 CARD_TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
             } else {
                 TOUCHED_ALL.store(true, Ordering::Release);
@@ -5181,7 +5505,7 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_none() || at + gpu.len() > self.len as usize {
+        if self.card.is_none() || self.is_gpu_readonly() || at + gpu.len() > self.len as usize {
             return 0;
         }
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -5252,7 +5576,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        if at + gpu.len() > self.len as usize {
+        if self.is_gpu_readonly() || at + gpu.len() > self.len as usize {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5309,12 +5633,10 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
-                weak: Default::default(),
-                gpu_only: Mutex::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
-        let shadow = Arc::new(shadow);
+        let shadow = wrap_shadow(shadow);
         std::mem::forget(shadow.clone());
         shadow
     }
@@ -5361,6 +5683,13 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        if self.is_gpu_readonly()
+            || (self.gpu_only_skip.load(Ordering::Acquire)
+                && !self.has_pending.load(Ordering::Acquire)
+                && !self.is_coherent_gpu_pool())
+        {
+            return 0;
+        }
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -5467,9 +5796,7 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
-                touched: Default::default(),
-            weak: Default::default(),
-            gpu_only: Mutex::default(),
+            touched: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -6271,8 +6598,6 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
-                weak: Default::default(),
-                gpu_only: Mutex::default(),
                 size,
             };
             (on_card, Some(card))
@@ -6288,7 +6613,7 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.card = card;
-    Some(Arc::new(shadow))
+    Some(wrap_shadow(shadow))
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -6566,11 +6891,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
-                weak: Default::default(),
-                gpu_only: Mutex::default(),
                 size: len,
             });
-            let shadow = Arc::new(shadow);
+            let shadow = wrap_shadow(shadow);
             register_carded(&shadow);
             Some(shadow)
         }
@@ -6582,7 +6905,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             let mut shadow = Shadow::new(staging, data, gpu, start, len);
             shadow.window = true;
             shadow.changes_only.store(true, Ordering::Relaxed);
-            Some(Arc::new(shadow))
+            Some(wrap_shadow(shadow))
         }
     }
 }
@@ -6675,7 +6998,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
+        let shadow = wrap_shadow(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
@@ -6707,8 +7030,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
-                weak: Default::default(),
-                gpu_only: Mutex::default(),
                 size: len,
             };
             (on_card, Some(card))
@@ -6725,7 +7046,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
-    let shadow = Arc::new(shadow);
+    let shadow = wrap_shadow(shadow);
     if shadow.card.is_some() {
         register_carded(&shadow);
     }
@@ -6790,7 +7111,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let shadow = wrap_shadow(Shadow::new(buffer, data, gpu, address, len));
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
@@ -6851,6 +7172,66 @@ mod window_tests {
         // Without dedupe both would be picked to reach a 40 MiB cap.
         let entries = [(1u64, 30 * M, 7usize), (2, 30 * M, 7), (3, 20 * M, 8)];
         assert_eq!(window_victims(&entries, 40 * M), vec![0]);
+    }
+
+    #[test]
+    fn window_budget_subtracts_pinned_bytes_and_evicts_all_idle_when_over_budget() {
+        const M: u64 = 1 << 20;
+        let entries = [(1u64, 100 * M, 1usize), (2, 200 * M, 2), (3, 150 * M, 3)];
+        let keep = 512 * M;
+        let pinned = 600 * M;
+        // When pinned bytes already exceed `keep`, effective keep is 0 -> evict all idle entries.
+        assert_eq!(window_victims(&entries, keep.saturating_sub(pinned)), vec![0, 1, 2]);
+        // Partial pinned headroom leaves only `keep - pinned` worth of idle entries.
+        let partial_pinned = 300 * M;
+        assert_eq!(window_victims(&entries, keep.saturating_sub(partial_pinned)), vec![0, 1]);
+    }
+
+    #[test]
+    fn xmem_range_classification_splits_merges_and_clears_accurately() {
+        use super::{
+            PAGE_GRAPHICS_COHERENT, PAGE_GRAPHICS_READONLY, PAGE_GRAPHICS_READWRITE, PAGE_WRITECOMBINE,
+            XMEM_GPU_OPTBW_REQ, clear_xmem_range, is_coherent_gpu_pool, is_gpu_readonly_pool,
+            is_wc_noncoherent_gpu_pool, note_xmem_range, xmem_attrs_at,
+        };
+        let base = 0x77_0000_0000u64;
+        // Outer coherent pool [base, base + 0x40_0000)
+        note_xmem_range(base, 0x40_0000, 0x4 | PAGE_WRITECOMBINE | PAGE_GRAPHICS_COHERENT, 0x3);
+        assert!(is_coherent_gpu_pool(base + 0x1000));
+        assert!(!is_wc_noncoherent_gpu_pool(base + 0x1000));
+
+        // Inner split WC non-coherent sub-range [base + 0x10_0000, base + 0x20_0000)
+        note_xmem_range(base + 0x10_0000, 0x10_0000, 0x4 | PAGE_WRITECOMBINE | PAGE_GRAPHICS_READWRITE, 0x283);
+        assert!(is_coherent_gpu_pool(base + 0x1000));
+        assert!(!is_coherent_gpu_pool(base + 0x10_1000));
+        assert!(is_wc_noncoherent_gpu_pool(base + 0x10_1000));
+        assert!(is_coherent_gpu_pool(base + 0x20_1000));
+
+        // Inner GPU read-only sub-range [base + 0x20_0000, base + 0x30_0000)
+        note_xmem_range(base + 0x20_0000, 0x10_0000, PAGE_WRITECOMBINE | PAGE_GRAPHICS_READONLY, 0);
+        assert!(is_gpu_readonly_pool(base + 0x20_1000));
+        assert!(!is_gpu_readonly_pool(base + 0x10_1000));
+
+        // OPTBW-only pool (without PAGE_WRITECOMBINE bit) also classifies as WC non-coherent
+        note_xmem_range(base + 0x40_0000, 0x10_0000, 0x4 | PAGE_GRAPHICS_READWRITE, XMEM_GPU_OPTBW_REQ | 0x3);
+        assert!(is_wc_noncoherent_gpu_pool(base + 0x40_1000));
+
+        // Scattered physical-page mapping with raw_protect=0 over an already-classified
+        // coherent pool must preserve PAGE_GRAPHICS_COHERENT and never classify it WC.
+        note_xmem_range(base + 0x1000, 0x1_0000, 0, XMEM_GPU_OPTBW_REQ | 0x3);
+        assert!(is_coherent_gpu_pool(base + 0x1000));
+        assert!(!is_wc_noncoherent_gpu_pool(base + 0x1000));
+
+        // Redundant note_xmem_range over an already-matching range is a no-op (does not bump XMEM_GEN).
+        let gen_before = super::XMEM_GEN.load(std::sync::atomic::Ordering::Acquire);
+        note_xmem_range(base + 0x10_0000, 0x1_0000, 0, 0x283);
+        assert_eq!(super::XMEM_GEN.load(std::sync::atomic::Ordering::Acquire), gen_before);
+
+        // Clearing removes the range cleanly
+        clear_xmem_range(base, 0x50_0000);
+        assert_eq!(xmem_attrs_at(base + 0x1000), None);
+        assert_eq!(xmem_attrs_at(base + 0x10_1000), None);
+        assert_eq!(xmem_attrs_at(base + 0x40_1000), None);
     }
 
     #[test]

@@ -302,10 +302,16 @@ pub(super) fn record_with(
 }
 
 /// Records the batched clamp pass onto a `HostList`, using scoped Enhanced
-/// `D3D12_BUFFER_BARRIER`s on `source_resources` + compute-only UAV global
-/// barrier when `VESPER_ENHANCED_CLAMP` and device Enhanced Barriers are active.
-/// Note: `batch_args` (`dst`) transitions via `pre_clamp_barriers` / `post_clamp_barrier`
-/// to stay consistent with `HostList::batches_common` until Step 3 wires `host.rs`.
+/// `D3D12_BUFFER_BARRIER`s on `source_resources` and the list's `budget`
+/// buffer when `VESPER_ENHANCED_CLAMP` and device Enhanced Barriers are active.
+///
+/// When `dst` (`batch_args`) starts in `COMMON` (the first batch of a buffer),
+/// D3D12 implicitly promotes it to `UNORDERED_ACCESS` on the clamp dispatch so
+/// no legacy pre-clamp barrier ping-pongs `Rec`; subsequent batches on the same
+/// buffer emit their legacy `INDIRECT_ARGUMENT -> UNORDERED_ACCESS` transition
+/// ahead of the enhanced buffer barriers so it coalesces with prior legacy work,
+/// and `post_clamp_barrier` leaves `dst` in `INDIRECT_ARGUMENT` for
+/// `HostList::batches_common`.
 pub(super) fn record_with_sources(
     c: &Clamp,
     list: &crate::host::HostList,
@@ -316,7 +322,8 @@ pub(super) fn record_with_sources(
     jobs: u64,
 ) {
     if super::enhanced_clamp_list(list).is_some() {
-        let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES] =
+        let budget_res = list.budget_resource();
+        let mut src_barriers: [D3D12_BUFFER_BARRIER; SOURCES + 1] =
             std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
         let mut len = 0usize;
         for &res in source_resources {
@@ -339,20 +346,28 @@ pub(super) fn record_with_sources(
             }
             len += 1;
         }
+        if let Some(budget_res) = budget_res {
+            src_barriers[len] = super::enhanced_buffer_barrier(
+                budget_res,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
+            len += 1;
+        }
         // SAFETY: open host list and live resources.
         unsafe {
-            let budget_barrier = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            };
-            list.list.enhanced_global(budget_barrier);
-            if len > 0 {
-                list.list.enhanced_buffers(&src_barriers[..len]);
-            }
             let cmd = super::CmdList::Rec(&list.list);
-            cmd.pre_clamp_barriers(dst, before, false);
+            if before != D3D12_RESOURCE_STATE_COMMON {
+                cmd.pre_clamp_barriers(dst, before, false);
+            }
+            if len > 0
+                && !list.list.enhanced_buffers(&src_barriers[..len])
+                && let Some(budget_res) = budget_res
+            {
+                list.list.barriers(&[super::uav_barrier_for(budget_res)]);
+            }
             let l = cmd.raw();
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);

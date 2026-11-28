@@ -83,8 +83,13 @@ impl HostPolicy {
         #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
             let ours = vesper_gpu::titlewrite::import(name, address);
-            // Renderer port #2: records copied into the view heap are marked.
-            let ours = vesper_gpu::port_descriptors::import(name, ours);
+            // Renderer port #2: opt-in `memcpy`/`memmove` wrapper (off by default:
+            // title copies into the frame allocator write CB payloads, not descriptors).
+            let ours = if port_descriptors_memcpy() {
+                vesper_gpu::port_descriptors::import(name, ours)
+            } else {
+                ours
+            };
             if ours != address {
                 return Some(ours);
             }
@@ -96,6 +101,17 @@ impl HostPolicy {
         }
         Some(address)
     }
+}
+
+/// Opt-in gate (`VESPER_PORT_DESCRIPTORS_MEMCPY=1`) for wrapping the title's
+/// `memcpy`/`memmove` imports to scan for copied view descriptors. Off by default
+/// because title `memcpy` calls into the view heap only write constant-buffer payloads.
+#[cfg(windows)]
+fn port_descriptors_memcpy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VESPER_PORT_DESCRIPTORS_MEMCPY").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// The host's own `name` from the System32 DLL `dll`: what a title import

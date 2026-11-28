@@ -95,7 +95,9 @@ struct Adopted {
     start: u64,
     count: usize,
     slots: &'static [AtomicU8],
+    slot_words: &'static [AtomicU64],
     chunks: &'static [AtomicU8],
+    chunk_words: &'static [AtomicU64],
     writers: &'static [AtomicUsize],
 }
 
@@ -114,18 +116,28 @@ fn adopt_now(start: u64, count: u32) -> bool {
         return false;
     }
     let count = count as usize;
-    let leak = |n: usize| -> &'static [AtomicU8] { Box::leak((0..n).map(|_| AtomicU8::new(0)).collect()) };
+    let chunk_count = count.div_ceil(CHUNK);
+    // Allocate 8-byte-aligned `AtomicU64` backing arrays so the patched title
+    // stores (`mov byte ptr [base + slot], 1`) and `mark()` write single bytes
+    // while `take()` reads/clears 8 slots per atomic qword.
     // (Never freed: a store of the title's may be marking while the heap
     // goes; a few MB at most.)
-    let slots = leak(count);
-    let chunks = leak(count.div_ceil(CHUNK));
+    let leak_words = |bytes: usize| -> (&'static [AtomicU64], &'static [AtomicU8]) {
+        let words: &'static [AtomicU64] = Box::leak((0..bytes.div_ceil(8)).map(|_| AtomicU64::new(0)).collect());
+        // SAFETY: `AtomicU64` is 8-byte aligned and has `bytes.div_ceil(8) * 8 >= bytes`
+        // bytes of interior-mutable atomic storage.
+        let as_bytes: &'static [AtomicU8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<AtomicU8>(), bytes) };
+        (words, as_bytes)
+    };
+    let (slot_words, slots) = leak_words(count);
+    let (chunk_words, chunks) = leak_words(chunk_count);
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers });
+    *adopted = Some(Adopted { start, count, slots, slot_words, chunks, chunk_words, writers });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -184,22 +196,45 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     let a = adopted.as_ref().filter(|a| a.start == start)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut n = 0u64;
-    for (c, chunk) in a.chunks.iter().enumerate() {
-        if chunk.load(Relaxed) == 0 {
+    for (cw, chunk_word) in a.chunk_words.iter().enumerate() {
+        let cbits = chunk_word.load(Relaxed);
+        if cbits == 0 {
             continue;
         }
-        // Cleared before its slots are read: a mark set meanwhile sets it again.
-        chunk.swap(0, AcqRel);
-        let first = c * CHUNK;
-        for (i, slot) in a.slots[first..(first + CHUNK).min(a.count)].iter().enumerate() {
-            if slot.load(Relaxed) == 0 || slot.swap(0, AcqRel) == 0 {
+        let c_base = cw * 8;
+        let c_limit = (a.chunks.len() - c_base).min(8);
+        for (cb, &cm) in cbits.to_le_bytes()[..c_limit].iter().enumerate() {
+            if cm == 0 {
                 continue;
             }
-            let index = (first + i) as u32;
-            n += 1;
-            match runs.last_mut() {
-                Some((at, len)) if *at + *len == index => *len += 1,
-                _ => runs.push((index, 1)),
+            let c = c_base + cb;
+            // Cleared before its slots are read: a mark set meanwhile sets it again.
+            a.chunks[c].swap(0, AcqRel);
+            let first = c * CHUNK;
+            let end_slot = (first + CHUNK).min(a.count);
+            let word_first = first / 8;
+            let word_end = end_slot.div_ceil(8);
+            for (w, slot_word) in a.slot_words[word_first..word_end].iter().enumerate() {
+                if slot_word.load(Relaxed) == 0 {
+                    continue;
+                }
+                let word = slot_word.swap(0, AcqRel);
+                if word == 0 {
+                    continue;
+                }
+                let base_slot = first + w * 8;
+                let limit = (a.count - base_slot).min(8);
+                for (b, &v) in word.to_le_bytes()[..limit].iter().enumerate() {
+                    if v == 0 {
+                        continue;
+                    }
+                    let index = (base_slot + b) as u32;
+                    n += 1;
+                    match runs.last_mut() {
+                        Some((at, len)) if *at + *len == index => *len += 1,
+                        _ => runs.push((index, 1)),
+                    }
+                }
             }
         }
     }
@@ -232,10 +267,10 @@ fn check_every() -> u64 {
 }
 
 /// Pages the fallback looks at a frame (`VESPER_PORT_DESCRIPTORS_CHECK=<pages>`,
-/// 16 if not given; 0: none).
+/// 2 if not given; 0: none).
 fn check_budget() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VESPER_PORT_DESCRIPTORS_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16usize))
+    *N.get_or_init(|| std::env::var("VESPER_PORT_DESCRIPTORS_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2usize))
 }
 
 /// The fallback's pages: those the watch said were written, not looked at yet;
@@ -405,6 +440,17 @@ fn should_warn_missed(n: u64) -> bool {
     n < 20 || n.is_power_of_two()
 }
 
+fn format_writer(rip: usize) -> String {
+    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+    if rip >= base && rip < base + size {
+        format!("title+{:#x}", rip - base)
+    } else if rip != 0 {
+        format!("{rip:#x} (not the title's)")
+    } else {
+        "not known (no fault on its block)".into()
+    }
+}
+
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
 pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
@@ -426,13 +472,12 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
     let n = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
-    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
     {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        *by.entry(writer.clone()).or_default() += 1;
+        *by.entry(rip).or_default() += 1;
     }
     if should_warn_missed(n) {
+        let writer = format_writer(rip);
         tracing::warn!(
             slot = index,
             handle = format_args!("{handle:#x}"),
@@ -531,8 +576,8 @@ static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
-/// Since the start: the missed records by the place that last faulted on their block.
-static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Since the start: the missed records by the `rip` that last faulted on their block.
+static WRITERS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
 static ALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -554,9 +599,9 @@ pub(crate) fn line(frames: f64) {
     }
     let writers = {
         let by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut v: Vec<(&String, &u64)> = by.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1));
-        v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
+        let mut v: Vec<(usize, u64)> = by.iter().map(|(&rip, &n)| (rip, n)).collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
+        v.iter().take(6).map(|&(rip, n)| format!("{} {n}", format_writer(rip))).collect::<Vec<_>>().join(", ")
     };
     tracing::info!(
         "renderer port 2 (VESPER_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
@@ -630,6 +675,24 @@ mod tests {
         mark(start + 5 * 32);
         assert!(take(start).is_none());
         assert_eq!(MARKS.len.load(Relaxed), 0);
+    }
+
+    /// Word-wide `take()` handles counts that are not a multiple of 8 and
+    /// coalesces runs cleanly across 8-byte word and 128-slot chunk boundaries.
+    #[test]
+    fn marked_slots_handles_non_multiple_of_eight_and_boundaries() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let start = 0x1800_0000u64;
+        assert!(adopt_now(start, 1003));
+        for slot in [0u64, 1, 7, 8, 127, 128, 129, 999, 1000, 1001, 1002, 1003] {
+            mark(start + slot * 32);
+        }
+        assert_eq!(
+            take(start).unwrap(),
+            [(0, 2), (7, 2), (127, 3), (999, 4)]
+        );
+        assert_eq!(take(start).unwrap(), []);
+        let_go(start);
     }
 
     #[test]

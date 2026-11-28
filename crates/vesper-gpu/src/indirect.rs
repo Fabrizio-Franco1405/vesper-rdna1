@@ -132,7 +132,20 @@ pub(crate) fn sync_bypass_indirect(
         }
         return;
     }
-    let uav_for = |r: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+    let mut barriers = [uav_barrier_for(args), D3D12_RESOURCE_BARRIER::default()];
+    let mut len = 1usize;
+    if let Some(c) = distinct_count {
+        barriers[len] = uav_barrier_for(c);
+        len += 1;
+    }
+    // SAFETY: an open list and live buffers.
+    unsafe { list.list.barriers(&barriers[..len]) };
+}
+
+/// Builds a resource-scoped legacy UAV barrier borrowing `r`.
+#[inline]
+pub(super) fn uav_barrier_for(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -141,15 +154,7 @@ pub(crate) fn sync_bypass_indirect(
                 pResource: unsafe { std::mem::transmute_copy(r) },
             }),
         },
-    };
-    let mut barriers = [uav_for(args), D3D12_RESOURCE_BARRIER::default()];
-    let mut len = 1usize;
-    if let Some(c) = distinct_count {
-        barriers[len] = uav_for(c);
-        len += 1;
     }
-    // SAFETY: an open list and live buffers.
-    unsafe { list.list.barriers(&barriers[..len]) };
 }
 
 /// Since the last frame line: clamps made (each one a compute dispatch of
@@ -744,8 +749,7 @@ fn clamp_into(
 }
 
 /// Records the clamp into `dst` kept permanently in `COMMON`, using scoped
-/// `D3D12_BUFFER_BARRIER`s on `src`, `count`, and `dst` plus a scoped
-/// compute-only UAV global barrier on the internal budget buffer.
+/// `D3D12_BUFFER_BARRIER`s on `src`, `count`, `budget`, and `dst`.
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_enhanced(
     list: &HostList,
@@ -772,7 +776,8 @@ fn record_clamp_enhanced(
     if records == 0 {
         return true;
     }
-    let mut pre_bufs: [D3D12_BUFFER_BARRIER; 3] =
+    let budget_res = list.budget_resource();
+    let mut pre_bufs: [D3D12_BUFFER_BARRIER; 4] =
         std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
     let mut pre_len = 0usize;
     if waits {
@@ -817,6 +822,16 @@ fn record_clamp_enhanced(
             }
             pre_len += 1;
         }
+        if let Some(budget_res) = budget_res {
+            pre_bufs[pre_len] = enhanced_buffer_barrier(
+                budget_res,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
+            pre_len += 1;
+        }
     }
     if dst_used {
         pre_bufs[pre_len] = enhanced_buffer_barrier(
@@ -835,21 +850,18 @@ fn record_clamp_enhanced(
         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
     )];
-    // SAFETY: an open list; live buffers in COMMON; compute shader + root signature.
+    // SAFETY: an open list; live buffers; compute shader + root signature.
     unsafe {
+        if pre_len > 0
+            && !list.list.enhanced_buffers(&pre_bufs[..pre_len])
+            && waits
+            && let Some(budget_res) = budget_res
+        {
+            list.list.barriers(&[uav_barrier_for(budget_res)]);
+        }
         if waits {
-            let budget_barrier = D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            };
-            list.list.enhanced_global(budget_barrier);
+            crate::host::rec::GROUP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if pre_len > 0 {
-            list.list.enhanced_buffers(&pre_bufs[..pre_len]);
-        }
-        crate::host::rec::GROUP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let l = &*list.list;
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);

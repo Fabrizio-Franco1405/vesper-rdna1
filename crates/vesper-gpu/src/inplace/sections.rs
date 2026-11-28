@@ -27,6 +27,11 @@ const K64: u64 = 64 << 10;
 /// or allocations change.
 static MAPPING_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Per-section generation counter bumped only when THAT section handle is
+/// created/reused or torn down ([`section_evict`]), so unrelated texture view
+/// remaps in other sections do not abort section placement.
+static SECTION_GENS: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+
 /// Current title-memory mapping generation.
 pub(crate) fn mapping_generation() -> u64 {
     MAPPING_GEN.load(Ordering::Acquire)
@@ -35,6 +40,23 @@ pub(crate) fn mapping_generation() -> u64 {
 /// Advances the mapping generation and returns the new value.
 pub(crate) fn bump_generation() -> u64 {
     MAPPING_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Current generation for a specific section handle (`0` if never evicted).
+fn section_generation(section: usize) -> u64 {
+    SECTION_GENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&section).copied())
+        .unwrap_or(0)
+}
+
+/// Advances the per-section generation for `section`.
+fn bump_section_generation(section: usize) {
+    let mut guard = SECTION_GENS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get_or_insert_with(HashMap::new).entry(section).or_insert(0);
+    *entry += 1;
 }
 
 struct SectionHeap {
@@ -64,6 +86,7 @@ pub(crate) fn stats() -> [u64; 6] {
 /// Evicts any cached `ID3D12Heap` for `section` (called when a section is
 /// closed or its handle number is reused) and retires it safely.
 pub(crate) fn section_evict(section: usize) {
+    bump_section_generation(section);
     bump_generation();
     let evicted = {
         let mut guard = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,30 +110,31 @@ pub(crate) enum SectionPlaceError {
     Host(windows::core::Error),
 }
 
-fn open_or_get(device: &ID3D12Device, section: usize, section_bytes: u64, generation: u64) -> Result<ID3D12Heap, SectionPlaceError> {
+fn open_or_get(device: &ID3D12Device, section: usize, section_bytes: u64, sec_gen: u64) -> Result<ID3D12Heap, SectionPlaceError> {
     {
         let guard = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.as_ref().and_then(|map| map.get(&section))
             && entry.bytes == section_bytes
+            && section_generation(section) == sec_gen
         {
             return Ok(entry.heap.clone());
         }
     }
-    // Check generation before asking the driver to open the handle.
-    if mapping_generation() != generation {
+    // Check per-section generation before asking the driver to open the handle.
+    if section_generation(section) != sec_gen {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return Err(SectionPlaceError::Remapped);
     }
     let heap = open(device, From::Section(section)).map_err(SectionPlaceError::Host)?;
-    if mapping_generation() != generation {
+    if section_generation(section) != sec_gen {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         crate::host::retire(heap);
         return Err(SectionPlaceError::Remapped);
     }
     let mut guard = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
-    // Re-check generation under `SECTION_HEAPS` lock to prevent inserting a stale
-    // heap if `section_evict` ran between opening the handle and acquiring the lock.
-    if mapping_generation() != generation {
+    // Re-check per-section generation under `SECTION_HEAPS` lock to prevent
+    // inserting a stale heap if `section_evict(section)` ran concurrently.
+    if section_generation(section) != sec_gen {
         drop(guard);
         STATS[4].fetch_add(1, Ordering::Relaxed);
         crate::host::retire(heap);
@@ -123,7 +147,7 @@ fn open_or_get(device: &ID3D12Device, section: usize, section_bytes: u64, genera
         crate::host::retire(heap);
         return Ok(existing.heap.clone());
     }
-    if let Some(old) = map.insert(section, SectionHeap { heap: heap.clone(), bytes: section_bytes, generation }) {
+    if let Some(old) = map.insert(section, SectionHeap { heap: heap.clone(), bytes: section_bytes, generation: sec_gen }) {
         STATS[5].fetch_add(1, Ordering::Relaxed);
         crate::host::retire(old.heap);
     }
@@ -137,12 +161,29 @@ fn open_or_get(device: &ID3D12Device, section: usize, section_bytes: u64, genera
     Ok(heap)
 }
 
+/// Verifies that `[at, at + bytes)` still maps to the exact same committed run
+/// of `section` and that `section` itself was not evicted. Unrelated global
+/// `MAPPING_GEN` bumps (e.g. texture streaming in another section) do not abort
+/// placement as long as this range's mapping is unchanged.
+fn still_mapped(at: u64, bytes: u64, section: usize, sec_offset: u64, sec_bytes: u64, global_gen: u64, sec_gen: u64) -> bool {
+    if section_generation(section) != sec_gen {
+        return false;
+    }
+    if mapping_generation() == global_gen {
+        return true;
+    }
+    committed_run(at as usize, bytes as usize) == Some((section, sec_offset, sec_bytes))
+        && section_generation(section) == sec_gen
+}
+
 /// Places a D3D12 buffer over `[start, start + len)` directly in a cached
 /// `OpenExistingHeapFromFileMapping` heap if the range is covered by one
 /// contiguous run of a committed (`SEC_COMMIT`) section.
 ///
-/// Validates the mapping generation counter before and after heap/resource
-/// creation so concurrent unmaps or remaps abort safely.
+/// Validates the per-section generation counter (and re-verifies this exact
+/// range if global view mappings changed) before and after heap/resource
+/// creation so concurrent unmaps or remaps of this range abort safely without
+/// unrelated texture remaps aborting placement.
 pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, SectionPlaceError> {
     if len == 0 {
         return Err(SectionPlaceError::NotCommittedRun);
@@ -152,20 +193,25 @@ pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Resu
         return Err(SectionPlaceError::NotCommittedRun);
     };
     let bytes = end - at;
-    let generation = mapping_generation();
+    let global_gen = mapping_generation();
     let Some((section, sec_offset, sec_bytes)) = committed_run(at as usize, bytes as usize) else {
         return Err(SectionPlaceError::NotCommittedRun);
     };
     if !sec_offset.is_multiple_of(K64) || sec_offset.checked_add(bytes).is_none_or(|e| e > sec_bytes) {
         return Err(SectionPlaceError::NotCommittedRun);
     }
-    let heap = open_or_get(device, section, sec_bytes, generation)?;
-    if mapping_generation() != generation {
+    let sec_gen = section_generation(section);
+    if !still_mapped(at, bytes, section, sec_offset, sec_bytes, global_gen, sec_gen) {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        return Err(SectionPlaceError::Remapped);
+    }
+    let heap = open_or_get(device, section, sec_bytes, sec_gen)?;
+    if !still_mapped(at, bytes, section, sec_offset, sec_bytes, global_gen, sec_gen) {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return Err(SectionPlaceError::Remapped);
     }
     let buffer = place(device, &heap, sec_offset, bytes).map_err(SectionPlaceError::Host)?;
-    if mapping_generation() != generation {
+    if !still_mapped(at, bytes, section, sec_offset, sec_bytes, global_gen, sec_gen) {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         crate::host::retire(buffer);
         return Err(SectionPlaceError::Remapped);
@@ -178,10 +224,24 @@ pub(crate) fn place_section(device: &ID3D12Device, start: u64, len: u64) -> Resu
 }
 
 /// High-level entry point for [`crate::inplace::place_for`] and [`crate::port::place_for`]:
-/// holds the non-blocking title-memory reading lock across section heap lookup
-/// and placement so section handles cannot be closed concurrently, without
-/// blocking under `BUFFERS`/`LOOSE` locks when `title_memory_remapping` is active.
+/// verifies `[start, start + len)` lies inside a committed section BEFORE
+/// attempting `title_memory_reading_now()` (so non-section lookups never false-count
+/// `aborted remaps`), then holds the non-blocking reading lock across placement.
 pub(crate) fn place_section_for(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, SectionPlaceError> {
+    if len == 0 {
+        return Err(SectionPlaceError::NotCommittedRun);
+    }
+    let at = start & !(K64 - 1);
+    let Some(end) = start.checked_add(len).and_then(|e| e.checked_next_multiple_of(K64)) else {
+        return Err(SectionPlaceError::NotCommittedRun);
+    };
+    let bytes = end - at;
+    let Some((_, sec_offset, sec_bytes)) = committed_run(at as usize, bytes as usize) else {
+        return Err(SectionPlaceError::NotCommittedRun);
+    };
+    if !sec_offset.is_multiple_of(K64) || sec_offset.checked_add(bytes).is_none_or(|e| e > sec_bytes) {
+        return Err(SectionPlaceError::NotCommittedRun);
+    }
     let Some(_reading) = crate::watch::title_memory_reading_now() else {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return Err(SectionPlaceError::Remapped);
@@ -322,6 +382,19 @@ mod tests {
         assert_eq!(used.load(Ordering::Acquire), 900);
         release_budget(&used, 2000);
         assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn per_section_generation_ignores_unrelated_evictions() {
+        let sec_a = 0xfeed_0001usize;
+        let sec_b = 0xfeed_0002usize;
+        let gen_a0 = section_generation(sec_a);
+        let gen_b0 = section_generation(sec_b);
+        section_evict(sec_b);
+        assert_eq!(section_generation(sec_a), gen_a0);
+        assert!(section_generation(sec_b) > gen_b0);
+        section_evict(sec_a);
+        assert!(section_generation(sec_a) > gen_a0);
     }
 
     #[test]

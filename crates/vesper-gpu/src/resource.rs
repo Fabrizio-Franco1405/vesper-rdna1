@@ -16,6 +16,9 @@ use crate::object::{
     guid,
 };
 
+#[cfg(windows)]
+pub use crate::shadow::{clear_xmem_range, note_xmem_range};
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -1223,14 +1226,14 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
-    made: std::sync::Mutex<Option<Made>>,
+    made: std::sync::RwLock<Option<Made>>,
     /// Lock-free mirror of `made.is_some()` for high-frequency descriptor checks.
     has_made: std::sync::atomic::AtomicBool,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
     /// When the host copy was last asked for (`crate::host::moment`),
-    /// written under `made`'s lock.
+    /// written while holding `made`'s read or write lock.
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
@@ -1449,7 +1452,20 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.mip_levels > 1 {
         crate::texlate::viewed(this as usize, first);
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
+        match made.as_ref() {
+            None => {
+                r.host.wanted.fetch_min(first, Relaxed);
+                return;
+            }
+            Some((host, _)) if host.base == 0 || host.base <= base_level(&r.desc, first) => {
+                return;
+            }
+            Some(_) => {}
+        }
+    }
+    let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
@@ -1836,7 +1852,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     r.desc.dimension != BUFFER
         && !r.host.has_made.load(Acquire)
         && !r.host.refused.load(Relaxed)
-        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && r.host.made.read().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1851,9 +1867,25 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if !make && !r.host.has_made.load(Acquire) {
         return None;
     }
-    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // Hot fast path: shared read lock when the host copy already exists so
+    // `vesper-list-*` threads reading shared G-buffer/depth targets never
+    // serialize on an exclusive mutex.
+    if r.host.has_made.load(Acquire) {
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = made.as_ref() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            return Some(existing.clone());
+        }
+    }
+    if !make {
+        return None;
+    }
+    let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if r.host.refused.load(Relaxed) {
             return None;
         }
         let clear = r
@@ -2184,7 +2216,7 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
         return None;
     }
     let memory = r.data() as u64;
-    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
     Some(match made.as_ref() {
         Some((host, _)) => (2, host.bytes, memory),
         None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
@@ -2242,7 +2274,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
             if !fills(&r.desc) {
                 continue;
             }
-            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
             match made.as_ref() {
                 Some((host, _)) => copies.push((r.data() as usize, r.desc, host.backing_bytes(), host.tiled.is_some())),
                 None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
@@ -2475,17 +2507,24 @@ pub(crate) fn let_go_idle() {
         (idle_ms, most, texture_most) =
             sweep_for_texture_budget((idle_ms, most), filled_texture_bytes(), retiring, limit);
     }
-    if most == 0 && texture_most == 0 {
+    let pressure_needed = most != 0 || texture_most != 0;
+    let dead_on = dead_sweep();
+    if !pressure_needed && !dead_on {
         return;
     }
     static EMPTY_BACKOFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if most != u64::MAX {
-        if skip_empty_pressure_sweep(EMPTY_BACKOFF.load(Relaxed), crate::host::now_ms(), idle_ms) {
-            return;
-        }
+    let skip_pressure = if pressure_needed && most != u64::MAX {
+        skip_empty_pressure_sweep(EMPTY_BACKOFF.load(Relaxed), crate::host::now_ms(), idle_ms)
     } else {
-        EMPTY_BACKOFF.store(0, Relaxed);
+        if most == u64::MAX {
+            EMPTY_BACKOFF.store(0, Relaxed);
+        }
+        false
+    };
+    if skip_pressure && !dead_on {
+        return;
     }
+    let run_live = pressure_needed && !skip_pressure;
     let began = std::time::Instant::now();
     let mut all = walked();
     let mut let_go: Vec<usize> = Vec::new();
@@ -2493,9 +2532,9 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut dxgi_bytes = 0;
-    // With a limit, the longest idle first.
+    // With a limit, the longest idle first (only when live pressure eviction is needed).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
+    if run_live && most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
@@ -2513,7 +2552,7 @@ pub(crate) fn let_go_idle() {
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VESPER_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
+    let part = if !run_live || most != u64::MAX {
         0
     } else if whole || idle_ms < 60_000 {
         usize::MAX
@@ -2523,17 +2562,15 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     // Separate bounded round-robin cursor for unmapped placed-texture
-    // reclamation: run on every sweep (including VRAM-limited and RAM-pressured
-    // sweeps) while capping both entries scanned and `committed()` kernel probes
-    // so `let_go_idle()` stays under ~1 ms on the submitting thread while still
-    // steadily reclaiming unmapped placed textures (~1-2 GiB).
-    let pressured_sweep = most != u64::MAX || idle_ms < 60_000;
-    let unmapped_part: usize = if pressured_sweep { 256 } else { 128 };
-    let max_probes: usize = if pressured_sweep { 48 } else { 24 };
+    // reclamation: runs unconditionally on EVERY sweep (including when VRAM
+    // < 80%) and evicts dead unmapped textures BEFORE live textures.
+    let pressured_sweep = (most > 0 && most != u64::MAX) || texture_most > 0 || idle_ms < 60_000;
+    let unmapped_part: usize = if pressured_sweep { 2048 } else { 1024 };
+    let max_probes: usize = 512;
     let unmapped_idle_ms: u64 = if pressured_sweep { 5_000 } else { 15_000 };
     static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut unmapped_candidates: Vec<usize> = Vec::new();
-    if dead_sweep() {
+    if dead_on {
         let ufrom = UNMAPPED_FROM.load(Relaxed);
         let mut ulooked = 0usize;
         let mut probes = 0usize;
@@ -2561,15 +2598,13 @@ pub(crate) fn let_go_idle() {
         }
         UNMAPPED_FROM.store(if ulooked == unmapped_part || probes >= max_probes { next_cursor } else { 0 }, Relaxed);
     }
-    for (at, unmapped) in all
-        .range(from..)
-        .take(part)
-        .copied()
-        .map(|at| (at, false))
+    for (at, unmapped) in unmapped_candidates
+        .iter()
+        .map(|&at| (at, true))
         .chain(by_age.iter().map(|&(_, at)| (at, false)))
-        .chain(unmapped_candidates.iter().map(|&at| (at, true)))
+        .chain(all.range(from..).take(part).copied().map(|at| (at, false)))
     {
-        if dxgi_bytes >= most && bytes >= texture_most {
+        if !unmapped && dxgi_bytes >= most && bytes >= texture_most {
             break;
         }
         if !unmapped {
@@ -2591,7 +2626,7 @@ pub(crate) fn let_go_idle() {
             continue;
         }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), need_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -2640,7 +2675,7 @@ pub(crate) fn let_go_idle() {
         }
     }
     drop(all);
-    if most != u64::MAX {
+    if run_live && most != u64::MAX {
         let next = if went == 0 {
             encode_pressure_backoff(
                 crate::host::now_ms().saturating_add(EMPTY_PRESSURE_SWEEP_COOLDOWN_MS),
@@ -2690,7 +2725,7 @@ pub(crate) fn targets_census() -> [u64; 12] {
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
         let Some((host, twin)) = made.as_ref() else {
             continue;
         };
@@ -2754,7 +2789,7 @@ pub(crate) fn census() -> [u64; 10] {
         walked_n += 1;
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
         match made.as_ref() {
             Some((host, twin)) => {
                 let kind = if host.filled { 4 } else { 0 };
@@ -3337,7 +3372,7 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: Hosted {
-            made: std::sync::Mutex::new(None),
+            made: std::sync::RwLock::new(None),
             has_made: std::sync::atomic::AtomicBool::new(false),
             state,
             // SAFETY: the title passes a whole clear value (the format,

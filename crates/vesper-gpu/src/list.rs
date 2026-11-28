@@ -163,6 +163,73 @@ fn with_indirect_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut c
 }
 
 #[cfg(windows)]
+thread_local! {
+    /// Active chunk-scoped `(list_ptr, state_ptr)` lock held by `thin::translate`
+    /// on this worker thread, letting [`with_state`] / [`flush_indirect`] borrow
+    /// `draw::State` directly without per-call mutex lock/unlock.
+    static ACTIVE_STATE: std::cell::Cell<Option<(usize, *mut crate::draw::State)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Locks `this`'s draw state once for an entire translated chunk in [`thin`]
+/// and exposes it via [`ACTIVE_STATE`]. Restores any outer slot on normal exit
+/// or panic unwind BEFORE unlocking the mutex.
+///
+/// # Safety
+/// `this` must be null or point to a live `List` for the entire duration of `f`.
+#[cfg(windows)]
+pub(super) unsafe fn with_chunk_state_lock<R>(this: This, f: impl FnOnce() -> R) -> R {
+    if this.is_null() {
+        return f();
+    }
+    // SAFETY: caller guarantees `this` points to a live `List` for `f`.
+    let mutex = unsafe { &(*this.cast::<List>()).state };
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let state_ptr: *mut crate::draw::State = &mut *guard;
+    struct Restore(Option<(usize, *mut crate::draw::State)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_STATE.with(|slot| slot.set(self.0));
+        }
+    }
+    let prev = ACTIVE_STATE.with(|slot| slot.replace(Some((this as usize, state_ptr))));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Borrows `this`'s `draw::State`, using the chunk-level TLS fast path when
+/// locked by [`with_chunk_state_lock`], otherwise locking `List::state`.
+#[cfg(windows)]
+#[inline]
+fn with_locked_state<R>(this: This, f: impl FnOnce(&mut crate::draw::State) -> R) -> R {
+    let key = this as usize;
+    let active = ACTIVE_STATE.with(|slot| match slot.get() {
+        Some((ptr, state_ptr)) if ptr == key => {
+            slot.set(None);
+            Some(state_ptr)
+        }
+        _ => None,
+    });
+    if let Some(state_ptr) = active {
+        struct Restore(usize, *mut crate::draw::State);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE_STATE.with(|slot| slot.set(Some((self.0, self.1))));
+            }
+        }
+        let _restore = Restore(key, state_ptr);
+        // SAFETY: an outer `with_chunk_state_lock` holds `(*this).state`'s
+        // `MutexGuard` on this thread, and clearing `ACTIVE_STATE` prevents any
+        // re-entrant aliasing `&mut State` borrow.
+        return f(unsafe { &mut *state_ptr });
+    }
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
+
+#[cfg(windows)]
 fn with_state_kind(
     this: This,
     flush: bool,
@@ -171,15 +238,12 @@ fn with_state_kind(
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    {
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    with_locked_state(this, |state| {
         if flush {
             state.flush_indirect(list);
         }
-        f(list, &mut state);
-    }
+        f(list, state);
+    });
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -189,12 +253,7 @@ fn with_state_kind(
 #[cfg(windows)]
 fn flush_indirect(this: This) {
     let Some(list) = host_list(this) else { return };
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_indirect(list);
+    with_locked_state(this, |state| state.flush_indirect(list));
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -447,13 +506,16 @@ fn cut(this: This, wait: ValueWait) {
     }
     with_state(this, |_, state| state.dispatch_runs_close());
     // SAFETY: the title passes one of our lists; a list is recorded by one
-    // thread at a time and is not submitted while it records.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = list.host.as_ref() else {
+    // thread at a time and is not submitted while it records. Access only
+    // disjoint fields (`host`, `earlier`, `gate`) via raw pointer so an outer
+    // `with_chunk_state_lock` borrow of `List::state` stays sound.
+    let list_ptr = this.cast_mut().cast::<List>();
+    let Some(current) = (unsafe { (*list_ptr).host.as_ref() }) else {
         return;
     };
     if current.untouched() {
-        list.gate.push(wait);
+        // SAFETY: disjoint field `gate` on uniquely recorded list.
+        unsafe { (*list_ptr).gate.push(wait) };
         return;
     }
     let Some(fresh) = fresh_list() else {
@@ -461,24 +523,26 @@ fn cut(this: This, wait: ValueWait) {
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
-        list.gate.push(wait);
+        // SAFETY: disjoint field `gate` on uniquely recorded list.
+        unsafe { (*list_ptr).gate.push(wait) };
         return;
     };
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+        // SAFETY: disjoint field `earlier` on uniquely recorded list.
+        let parts = unsafe { (*list_ptr).earlier.len() } + 2;
+        tracing::info!(parts, "a list is cut at a wait for a memory value");
     }
-    if let Some(done) = list.host.replace(fresh) {
-        let waits = std::mem::replace(&mut list.gate, vec![wait]);
-        list.earlier.push(Part { waits, host: done });
+    // SAFETY: disjoint fields `host`, `gate`, `earlier` on uniquely recorded list.
+    if let Some(done) = unsafe { (*list_ptr).host.replace(fresh) } {
+        let waits = unsafe { std::mem::replace(&mut (*list_ptr).gate, vec![wait]) };
+        unsafe { (*list_ptr).earlier.push(Part { waits, host: done }) };
     }
     // What the title set so far, on the new host list.
-    if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+    // SAFETY: disjoint field `host` on uniquely recorded list.
+    if let Some(host) = unsafe { (*list_ptr).host.as_ref() } {
+        with_locked_state(this, |state| state.replay(host));
     }
 }
 
@@ -816,11 +880,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // (a submission takes the parts it runs).
     #[cfg(windows)]
     {
+        let list_ptr = this.cast_mut().cast::<List>();
         // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
+        // into it nor submits it during its reset. Access only disjoint fields
+        // (`earlier`, `gate`) so an outer `with_chunk_state_lock` borrow of
+        // `List::state` stays sound.
+        unsafe {
+            (*list_ptr).earlier.clear();
+            (*list_ptr).gate.clear();
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -912,6 +980,36 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether a legacy `D3D12_RESOURCE_BARRIER` on a title buffer requires
+/// emitting a global `UAV_BARRIER(NULL)` synchronization on the host.
+///
+/// Skips aliasing barriers, split-barrier `BEGIN_ONLY` (`0x1`), console
+/// `D3D12XBOX_RESOURCE_BARRIER_FLAG_PREVENT_PIPELINE_FLUSH` (`0x00010000`), and
+/// pure read-to-read transition barriers (excluding `COMMON == 0`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn legacy_buffer_barrier_needs_sync(b: &Barrier) -> bool {
+    const BEGIN_ONLY: u32 = 0x1;
+    const PREVENT_PIPELINE_FLUSH: u32 = 0x0001_0000;
+    const PC_STATE_MASK: u32 = 0x01ff_ffff;
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
+
+    if b.kind == 1 || (b.flags & (BEGIN_ONLY | PREVENT_PIPELINE_FLUSH)) != 0 {
+        return false;
+    }
+    if b.kind == 0 {
+        let state_before = ((b.second >> 32) as u32) & PC_STATE_MASK;
+        let state_after = (b.last as u32) & PC_STATE_MASK;
+        if state_before != 0
+            && (state_before & WRITE_STATES) == 0
+            && state_after != 0
+            && (state_after & WRITE_STATES) == 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
@@ -933,9 +1031,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for earlier shader writes unless it is a
+        // split begin, PREVENT_PIPELINE_FLUSH, or pure read-to-read transition.
         if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            legacy_buffer_barrier_needs_sync(b)
+                && !b.first.is_null()
+                && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
@@ -1838,8 +1939,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
+        const FLUSH_RANGE_ALL: u64 = 0xFFFF_FFFF_FF00;
         let plan = decode_sync_shape(flags, control);
         if matches!(plan, SyncPlan::Skip) {
+            if flags != 0 {
+                crate::host::rec::GROUP_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return;
         }
         with_state(this, |_, state| {
@@ -1847,7 +1952,10 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             state.dispatch_runs_close();
         });
         if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
+                D3D12_RESOURCE_BARRIER,
+            };
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.
@@ -1869,17 +1977,45 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             if smart_barriers()
                 && let SyncPlan::Barrier { desc, .. } = plan
                 && crate::host::host().is_some_and(|h| h.enhanced_barriers())
-                && unsafe {
-                    list.list.enhanced_global(windows::Win32::Graphics::Direct3D12::D3D12_GLOBAL_BARRIER {
-                        SyncBefore: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC(desc.sync_before as i32),
-                        SyncAfter: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC(desc.sync_after as i32),
-                        AccessBefore: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS(desc.access_before as i32),
-                        AccessAfter: windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS(desc.access_after as i32),
-                    })
-                }
             {
-                crate::host::rec::GROUP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return;
+                // Range narrowing: when the title specifies a concrete buffer range
+                // that resolves cleanly to one existing host shadow buffer, emit a
+                // scoped `D3D12_BUFFER_BARRIER` instead of a global barrier.
+                if address != 0
+                    && size != 0
+                    && size != FLUSH_RANGE_ALL
+                    && desc.access_before != 0
+                    && desc.access_after != 0
+                    && let Some(shadow) = crate::shadow::peek(address, size)
+                    && crate::indirect::uav_capable(&shadow.buffer)
+                {
+                    list.keep(&shadow.buffer);
+                    let buf_barrier = crate::indirect::enhanced_buffer_barrier(
+                        &shadow.buffer,
+                        D3D12_BARRIER_SYNC(desc.sync_before as i32),
+                        D3D12_BARRIER_SYNC(desc.sync_after as i32),
+                        D3D12_BARRIER_ACCESS(desc.access_before as i32),
+                        D3D12_BARRIER_ACCESS(desc.access_after as i32),
+                    );
+                    // SAFETY: open list; `shadow.buffer` is kept alive by `list.keep`.
+                    if unsafe { list.list.enhanced_buffers(&[buf_barrier]) } {
+                        crate::host::rec::GROUP_STATS[1]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+                // SAFETY: open list; `enhanced_global` normalizes sync/access pairs.
+                if unsafe {
+                    list.list.enhanced_global(D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC(desc.sync_before as i32),
+                        SyncAfter: D3D12_BARRIER_SYNC(desc.sync_after as i32),
+                        AccessBefore: D3D12_BARRIER_ACCESS(desc.access_before as i32),
+                        AccessAfter: D3D12_BARRIER_ACCESS(desc.access_after as i32),
+                    })
+                } {
+                    crate::host::rec::GROUP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
             }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
@@ -2530,109 +2666,234 @@ enum SyncPlan {
     },
 }
 
-fn decode_sync_shape(flags: u32, control: u32) -> SyncPlan {
-    const SYNC_COPY: u32 = 0x200;
+fn decode_sync_shape(flags: u32, _control: u32) -> SyncPlan {
+    const SYNC_ALL: u32 = 0x1;
+    const SYNC_INDEX_INPUT: u32 = 0x4;
     const SYNC_VERTEX_SHADING: u32 = 0x8;
     const SYNC_PIXEL_SHADING: u32 = 0x10;
-    const SYNC_RENDER_TARGET: u32 = 0x40;
     const SYNC_COMPUTE_SHADING: u32 = 0x80;
+    const SYNC_COPY: u32 = 0x200;
     const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
-    const SYNC_INDEX_INPUT: u32 = 0x4;
     const SYNC_ALL_SHADING: u32 = 0x1000;
+
     const ACCESS_COMMON: u32 = 0x0;
     const ACCESS_VERTEX_BUFFER: u32 = 0x1;
     const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
     const ACCESS_INDEX_BUFFER: u32 = 0x4;
-    const ACCESS_RENDER_TARGET: u32 = 0x8;
     const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
     const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+    const ACCESS_STREAM_OUTPUT: u32 = 0x100;
     const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
     const ACCESS_COPY_DEST: u32 = 0x400;
     const ACCESS_COPY_SOURCE: u32 = 0x800;
 
-    // Scarlett `D3D12XBOX_SYNC_FLAGS`: CS=0x100000, VS=0x200000, PS=0x400000.
-    const BOP_CS: u32 = 0x0010_0000;
-    const BOP_VS: u32 = 0x0020_0000;
-    const BOP_PS: u32 = 0x0040_0000;
-    const BOP_ALL_SHADERS: u32 = BOP_CS | BOP_PS | BOP_VS;
+    // Concrete non-layout-exclusive global sync/access pair compatible with
+    // `rec::normalize_global_barrier` (never sets `LAYOUT_EXCLUSIVE` or
+    // `ACCESS_COMMON`, preserving stage scoping and coalescing).
+    const ALL_NON_LAYOUT_SYNC: u32 =
+        SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT | SYNC_COPY;
+    const ALL_NON_LAYOUT_ACCESS: u32 = ACCESS_UNORDERED_ACCESS
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_CONSTANT_BUFFER
+        | ACCESS_VERTEX_BUFFER
+        | ACCESS_INDEX_BUFFER
+        | ACCESS_INDIRECT_ARGUMENT
+        | ACCESS_COPY_SOURCE
+        | ACCESS_COPY_DEST;
 
-    const GCR_GLV: u32 = 0x0000_c280;
-    const GCR_GL1_GLV: u32 = 0x0000_c380;
-    const GCR_GL1_GLV_GLK: u32 = 0x0000_c3c0;
-    const CTRL_GCR: u32 = 0x0002_0000;
-    const CTRL_GCR_PFP: u32 = 0x8002_0000;
+    // Scarlett `D3D12XBOX_SYNC_FLAGS` bit definitions.
+    const FLAG_ICACHE_MASK: u32 = 0x0000_0003; // INVALIDATE (0x1) | RANGE (0x2) | MARGIN (0x3)
+    const FLAG_GL1_RANGE_MASK: u32 = 0x0000_000c; // GL1_RANGE (0x8) | GL1_MARGIN (0xc)
+    const FLAG_MCACHE_WB: u32 = 0x0000_0010;
+    const FLAG_MCACHE_INV: u32 = 0x0000_0020;
+    const FLAG_PFP_SYNC_ME: u32 = 0x0000_0040;
+    const FLAG_KCACHE_INV: u32 = 0x0000_0080;
+    const FLAG_VCACHE_INV: u32 = 0x0000_0100; // == GL0_INVALIDATE
+    const FLAG_GL1_INV: u32 = 0x0000_0200;
+    const FLAG_GL2_INV_UNSHARED: u32 = 0x0000_0400;
+    const FLAG_GL2_VOLATILE: u32 = 0x0000_0800;
+    const FLAG_GL2_RANGE: u32 = 0x0000_1000;
+    const FLAG_GL2_INV: u32 = 0x0000_4000;
+    const FLAG_GL2_WB: u32 = 0x0000_8000;
+    const FLAG_SYNC_CPDMA: u32 = 0x0002_0000;
+    const FLAG_CB_DATA_FLUSH: u32 = 0x0004_0000;
+    const FLAG_DB_DATA_FLUSH: u32 = 0x0008_0000;
+    const FLAG_CS_PARTIAL_FLUSH: u32 = 0x0010_0000;
+    const FLAG_VS_PARTIAL_FLUSH: u32 = 0x0020_0000;
+    const FLAG_PS_PARTIAL_FLUSH: u32 = 0x0040_0000;
+    const FLAG_STREAMOUT_FLUSH: u32 = 0x0080_0000;
+    const FLAG_BASE_COHERENCY: u32 = 0x0100_0000;
+    const FLAG_CB_INVALIDATE: u32 = 0x0200_0000;
+    const FLAG_DB_INVALIDATE: u32 = 0x0400_0000;
+    const FLAG_CB_META_FLUSH: u32 = 0x0800_0000;
+    const FLAG_DB_META_FLUSH: u32 = 0x1000_0000;
+    const FLAG_DB_COHERENCY: u32 = 0x2000_0000;
+    const FLAG_CB_COHERENCY: u32 = 0x4000_0000;
+    const FLAG_IDLE: u32 = 0x8000_0000;
 
-    if flags == 0 && control == 0 {
+    const NOOP_CACHE_ONLY: u32 = FLAG_ICACHE_MASK | FLAG_KCACHE_INV;
+    const BOP_ALL_SHADERS: u32 =
+        FLAG_CS_PARTIAL_FLUSH | FLAG_VS_PARTIAL_FLUSH | FLAG_PS_PARTIAL_FLUSH;
+    const SHADER_FLUSH_MASK: u32 = BOP_ALL_SHADERS | FLAG_STREAMOUT_FLUSH;
+    const CACHE_FLUSH_MASK: u32 = FLAG_MCACHE_WB
+        | FLAG_MCACHE_INV
+        | FLAG_VCACHE_INV
+        | FLAG_GL1_INV
+        | FLAG_GL1_RANGE_MASK
+        | FLAG_GL2_INV_UNSHARED
+        | FLAG_GL2_VOLATILE
+        | FLAG_GL2_RANGE
+        | FLAG_GL2_INV
+        | FLAG_GL2_WB;
+    const CB_DB_FLUSH_OR_IDLE: u32 = FLAG_CB_DATA_FLUSH
+        | FLAG_DB_DATA_FLUSH
+        | FLAG_CB_META_FLUSH
+        | FLAG_DB_META_FLUSH
+        | FLAG_CB_COHERENCY
+        | FLAG_DB_COHERENCY
+        | FLAG_BASE_COHERENCY
+        | FLAG_IDLE;
+    const CB_DB_INVALIDATE: u32 = FLAG_CB_INVALIDATE | FLAG_DB_INVALIDATE;
+
+    // Hardware-internal instruction / scalar-constant cache invalidations alone
+    // (or empty flags) are no-ops on PC D3D12.
+    if flags == 0 || (flags & !NOOP_CACHE_ONLY) == 0 {
         return SyncPlan::Skip;
     }
-    if control == 0 && (flags & !BOP_ALL_SHADERS) == 0 {
-        if flags == BOP_ALL_SHADERS {
+
+    // Explicit CB/DB data/meta flush, coherency, or full pipe IDLE requires
+    // full `COMMON` global visibility so RT/DS writes reach bindless reads.
+    if (flags & CB_DB_FLUSH_OR_IDLE) != 0 {
+        return SyncPlan::Barrier {
+            desc: GlobalBarrierDesc {
+                sync_before: SYNC_ALL,
+                sync_after: SYNC_ALL,
+                access_before: ACCESS_COMMON,
+                access_after: ACCESS_COMMON,
+            },
+            covers_all_uavs: true,
+        };
+    }
+
+    // CB/DB cache invalidate alone orders prior shader/copy writes before
+    // subsequent RT/DS writes without nuking `SyncBefore`.
+    if (flags & CB_DB_INVALIDATE) != 0 {
+        return SyncPlan::Barrier {
+            desc: GlobalBarrierDesc {
+                sync_before: SYNC_ALL_SHADING | SYNC_COPY,
+                sync_after: SYNC_ALL,
+                access_before: ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                access_after: ACCESS_COMMON,
+            },
+            covers_all_uavs: true,
+        };
+    }
+
+    // Pure `PFP_SYNC_ME` only stalls command-processor prefetch (ExecuteIndirect / Index).
+    if (flags & !(FLAG_PFP_SYNC_ME | NOOP_CACHE_ONLY)) == 0 {
+        return SyncPlan::Barrier {
+            desc: GlobalBarrierDesc {
+                sync_before: SYNC_ALL_SHADING | SYNC_COPY,
+                sync_after: SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT,
+                access_before: ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                access_after: ACCESS_INDIRECT_ARGUMENT | ACCESS_INDEX_BUFFER,
+            },
+            covers_all_uavs: false,
+        };
+    }
+
+    // Pure `SYNC_CPDMA` (with optional `PFP_SYNC_ME` / no-op cache bits) syncs copy writes.
+    if (flags & !(FLAG_SYNC_CPDMA | FLAG_PFP_SYNC_ME | NOOP_CACHE_ONLY)) == 0 {
+        let mut sync_after = SYNC_COPY | SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT;
+        let mut access_after = ACCESS_COPY_SOURCE
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_INDIRECT_ARGUMENT;
+        if (flags & FLAG_PFP_SYNC_ME) != 0 {
+            sync_after |= SYNC_INDEX_INPUT;
+            access_after |= ACCESS_INDEX_BUFFER;
+        }
+        return SyncPlan::Barrier {
+            desc: GlobalBarrierDesc {
+                sync_before: SYNC_COPY,
+                sync_after,
+                access_before: ACCESS_COPY_DEST,
+                access_after,
+            },
+            covers_all_uavs: false,
+        };
+    }
+
+    // Pure shader partial flushes (`BOP_CS` / `BOP_VS` / `BOP_PS` / `STREAMOUT_FLUSH`)
+    // without layout-exclusive `ACCESS_RENDER_TARGET` or `ACCESS_COMMON` poisoning.
+    if (flags & !(SHADER_FLUSH_MASK | FLAG_PFP_SYNC_ME | NOOP_CACHE_ONLY)) == 0 {
+        let has_so = (flags & FLAG_STREAMOUT_FLUSH) != 0;
+        if (flags & BOP_ALL_SHADERS) == BOP_ALL_SHADERS {
+            let mut access_before = ACCESS_UNORDERED_ACCESS;
+            if has_so {
+                access_before |= ACCESS_STREAM_OUTPUT;
+            }
             return SyncPlan::Barrier {
                 desc: GlobalBarrierDesc {
-                    sync_before: SYNC_ALL_SHADING | SYNC_RENDER_TARGET,
-                    sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT,
-                    access_before: ACCESS_UNORDERED_ACCESS | ACCESS_RENDER_TARGET,
-                    access_after: ACCESS_COMMON,
+                    sync_before: SYNC_ALL_SHADING,
+                    sync_after: ALL_NON_LAYOUT_SYNC,
+                    access_before,
+                    access_after: ALL_NON_LAYOUT_ACCESS,
                 },
                 covers_all_uavs: true,
             };
         }
         let mut sync_before = 0u32;
-        let mut access_before = ACCESS_UNORDERED_ACCESS;
-        if (flags & BOP_CS) != 0 {
+        let mut access_before = 0u32;
+        if (flags & FLAG_CS_PARTIAL_FLUSH) != 0 {
             sync_before |= SYNC_COMPUTE_SHADING;
+            access_before |= ACCESS_UNORDERED_ACCESS;
         }
-        if (flags & BOP_PS) != 0 {
-            sync_before |= SYNC_PIXEL_SHADING | SYNC_RENDER_TARGET;
-            access_before |= ACCESS_RENDER_TARGET;
+        if (flags & FLAG_PS_PARTIAL_FLUSH) != 0 {
+            sync_before |= SYNC_PIXEL_SHADING;
+            access_before |= ACCESS_UNORDERED_ACCESS;
         }
-        if (flags & BOP_VS) != 0 {
+        if (flags & FLAG_VS_PARTIAL_FLUSH) != 0 {
             sync_before |= SYNC_VERTEX_SHADING;
+            access_before |= ACCESS_UNORDERED_ACCESS;
+        }
+        if has_so {
+            sync_before |= SYNC_VERTEX_SHADING;
+            access_before |= ACCESS_STREAM_OUTPUT;
         }
         return SyncPlan::Barrier {
             desc: GlobalBarrierDesc {
                 sync_before,
-                sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT,
+                sync_after: ALL_NON_LAYOUT_SYNC,
                 access_before,
-                access_after: ACCESS_COMMON,
+                access_after: ALL_NON_LAYOUT_ACCESS,
             },
             covers_all_uavs: false,
         };
     }
-    match (flags, control) {
-        (GCR_GLV, CTRL_GCR) | (GCR_GL1_GLV, CTRL_GCR) => SyncPlan::Barrier {
-            desc: GlobalBarrierDesc {
-                sync_before: SYNC_ALL_SHADING | SYNC_COPY,
-                sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT | SYNC_COPY,
-                access_before: ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
-                access_after: ACCESS_UNORDERED_ACCESS
-                    | ACCESS_SHADER_RESOURCE
-                    | ACCESS_CONSTANT_BUFFER
-                    | ACCESS_VERTEX_BUFFER
-                    | ACCESS_INDEX_BUFFER
-                    | ACCESS_INDIRECT_ARGUMENT
-                    | ACCESS_COPY_SOURCE,
-            },
-            covers_all_uavs: false,
+
+    // GL0/GL1/GL2/MCACHE flushes and GCR combinations (including `GCR_GLV`,
+    // `GCR_GL1_GLV`, `GCR_GL1_GLV_GLK`), plus mixed shader+CPDMA or fallback:
+    // keep concrete non-layout-exclusive accesses so `normalize_global_barrier`
+    // preserves stage scoping and barrier coalescing.
+    let mut access_before = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    if (flags & FLAG_STREAMOUT_FLUSH) != 0 {
+        access_before |= ACCESS_STREAM_OUTPUT;
+    }
+    let covers_all_uavs = if (flags & CACHE_FLUSH_MASK) != 0 {
+        (flags & (FLAG_GL2_WB | FLAG_GL2_INV)) != 0 && (flags & FLAG_PFP_SYNC_ME) != 0
+    } else {
+        (flags & BOP_ALL_SHADERS) == BOP_ALL_SHADERS
+            || (flags & !(SHADER_FLUSH_MASK | FLAG_SYNC_CPDMA | FLAG_PFP_SYNC_ME | NOOP_CACHE_ONLY)) != 0
+    };
+    SyncPlan::Barrier {
+        desc: GlobalBarrierDesc {
+            sync_before: SYNC_ALL_SHADING | SYNC_COPY,
+            sync_after: ALL_NON_LAYOUT_SYNC,
+            access_before,
+            access_after: ALL_NON_LAYOUT_ACCESS,
         },
-        (GCR_GL1_GLV_GLK, CTRL_GCR_PFP) => SyncPlan::Barrier {
-            desc: GlobalBarrierDesc {
-                sync_before: SYNC_ALL_SHADING | SYNC_COPY,
-                sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT,
-                access_before: ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
-                access_after: ACCESS_COMMON,
-            },
-            covers_all_uavs: true,
-        },
-        _ => SyncPlan::Barrier {
-            desc: GlobalBarrierDesc {
-                sync_before: SYNC_ALL_SHADING,
-                sync_after: SYNC_ALL_SHADING | SYNC_EXECUTE_INDIRECT | SYNC_INDEX_INPUT,
-                access_before: ACCESS_UNORDERED_ACCESS,
-                access_after: ACCESS_COMMON,
-            },
-            covers_all_uavs: true,
-        },
+        covers_all_uavs,
     }
 }
 
@@ -2713,13 +2974,25 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
     const ACCESS_RT: u32 = 0x8;
     const ACCESS_UAV: u32 = 0x10;
     const ACCESS_DS_WRITE: u32 = 0x20;
+    const ACCESS_DS_READ: u32 = 0x40;
     const ACCESS_SRV: u32 = 0x80;
     const ACCESS_SO: u32 = 0x100;
     const ACCESS_INDIRECT: u32 = 0x200;
     const ACCESS_COPY_DEST: u32 = 0x400;
     const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+    const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
     const ACCESS_RT_AS_WRITE: u32 = 0x8000;
+    const ACCESS_SHADING_RATE: u32 = 0x10000;
     const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+    const LAYOUT_UNDEFINED: u32 = 0xffff_ffff;
+    const TEXTURE_FLAG_DISCARD: u32 = 0x1;
+    const LAYOUT_EXCLUSIVE: u32 = ACCESS_RT
+        | ACCESS_DS_WRITE
+        | ACCESS_DS_READ
+        | ACCESS_RESOLVE_DEST
+        | ACCESS_RESOLVE_SOURCE
+        | ACCESS_SHADING_RATE;
 
     const BUFFER_WRITE: u32 = ACCESS_UAV | ACCESS_COPY_DEST | ACCESS_SO | ACCESS_RT_AS_WRITE;
     const GLOBAL_WRITE: u32 = BUFFER_WRITE | ACCESS_RT | ACCESS_DS_WRITE | ACCESS_RESOLVE_DEST;
@@ -2744,12 +3017,14 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
 
     let accumulate = |out: &mut BarrierSummary, mut sb: u32, mut sa: u32, ab: u32, aa: u32| {
         const SYNC_VERTEX_SHADING: u32 = 0x8;
+        let aa_layout = aa != ACCESS_NO_ACCESS && (aa & LAYOUT_EXCLUSIVE) != 0;
+        let ab_layout = ab != ACCESS_NO_ACCESS && (ab & LAYOUT_EXCLUSIVE) != 0;
         // Vesper's indirect argument clamp runs as a compute SRV pass AND
         // `VESPER_MESH_LAUNCH=1` launches via Amplification Shader (`SYNC_VERTEX_SHADING`)
         // reading args via root SRV; widen indirect targets for both.
         if (sa & SYNC_INDIRECT != 0) || (aa & ACCESS_INDIRECT != 0) {
             sa |= SYNC_COMPUTE | SYNC_VERTEX_SHADING;
-            if aa != ACCESS_COMMON && aa != ACCESS_NO_ACCESS {
+            if aa != ACCESS_COMMON && aa != ACCESS_NO_ACCESS && !aa_layout {
                 // Keep COMMON/NO_ACCESS unmasked; otherwise include SRV for raw reads.
                 out.access_after |= ACCESS_SRV;
             }
@@ -2757,20 +3032,21 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
         // Translated VS/MS stages may read vertex/index buffers as raw SRVs.
         if aa & (ACCESS_VB | ACCESS_IB) != 0 {
             sa |= SYNC_ALL_SHADING;
-            if aa != ACCESS_COMMON && aa != ACCESS_NO_ACCESS {
+            if aa != ACCESS_COMMON && aa != ACCESS_NO_ACCESS && !aa_layout {
                 out.access_after |= ACCESS_SRV;
             }
         }
-        // D3D12 Enhanced Global Barriers require SYNC_ALL whenever Access is
-        // COMMON and forbid NO_ACCESS / SYNC_NONE; map split-ends and transient
-        // acquire/release sides onto SYNC_ALL + COMMON.
-        if sb == SYNC_NONE || sb == SYNC_SPLIT || ab == ACCESS_COMMON || ab == ACCESS_NO_ACCESS {
+        // D3D12 Enhanced Global Barriers forbid `LAYOUT_EXCLUSIVE` and `NO_ACCESS` /
+        // `SYNC_NONE`, and require `SYNC_ALL` whenever Access is `COMMON`. Handle the
+        // `before` and `after` sides independently so a layout-exclusive `AccessAfter`
+        // (e.g. `UAV/SRV -> RT`) does not leak into `access_after` and nuke `SyncBefore`.
+        if sb == SYNC_NONE || sb == SYNC_SPLIT || ab == ACCESS_COMMON || ab == ACCESS_NO_ACCESS || ab_layout {
             sb = SYNC_ALL;
             out.flags |= BarrierSummary::COMMON_BEFORE;
         } else {
             out.access_before |= ab;
         }
-        if sa == SYNC_NONE || aa == ACCESS_COMMON || aa == ACCESS_NO_ACCESS {
+        if sa == SYNC_NONE || aa == ACCESS_COMMON || aa == ACCESS_NO_ACCESS || aa_layout {
             sa = SYNC_ALL;
             out.flags |= BarrierSummary::COMMON_AFTER;
         } else {
@@ -2813,7 +3089,20 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
             // SAFETY: caller's `g.num` barrier structs of `stride` bytes each;
             // the first 16 bytes of Global, Texture, and Buffer barriers are
             // always `[SyncBefore, SyncAfter, AccessBefore, AccessAfter]`.
-            let [sb, sa, ab, aa] = unsafe { std::ptr::read_unaligned(g.barriers.add(j * stride).cast::<[u32; 4]>()) };
+            let ([sb, sa, ab, aa], tex_discard_or_undef) = if g.kind == 1 {
+                let tex = unsafe {
+                    std::ptr::read_unaligned(g.barriers.add(j * stride).cast::<TextureBarrierDesc>())
+                };
+                (
+                    [tex.sync_before, tex.sync_after, tex.access_before, tex.access_after],
+                    tex.layout_before == LAYOUT_UNDEFINED || (tex.flags & TEXTURE_FLAG_DISCARD) != 0,
+                )
+            } else {
+                (
+                    unsafe { std::ptr::read_unaligned(g.barriers.add(j * stride).cast::<[u32; 4]>()) },
+                    false,
+                )
+            };
             if sa == SYNC_SPLIT {
                 continue;
             }
@@ -2825,7 +3114,9 @@ pub(crate) fn summarize_barrier_groups(count: u32, groups: *const u8) -> Barrier
             } else if acquire && release {
                 false
             } else if acquire {
-                aa == ACCESS_COMMON || (aa & ACQUIRE_TARGET != 0)
+                // An acquire from `LAYOUT_UNDEFINED` or with `FLAG_DISCARD` has no
+                // prior contents to flush and does not need upstream `SYNC_ALL`/`COMMON_BEFORE`.
+                !tex_discard_or_undef && (aa == ACCESS_COMMON || (aa & ACQUIRE_TARGET != 0))
             } else if release {
                 ab == ACCESS_COMMON || (ab & WAR_WRITE != 0)
             } else {
@@ -2971,26 +3262,27 @@ fn value_written(this: This, address: u64, value: u64) {
             return;
         }
         // SAFETY: the title passes one of our lists; a list is recorded by
-        // one thread at a time and is not submitted while it records.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(current) = list.host.as_ref() else {
+        // one thread at a time and is not submitted while it records. Access
+        // only disjoint fields (`host`, `earlier`, `gate`) via raw pointer so
+        // an outer `with_chunk_state_lock` borrow of `List::state` stays sound.
+        let list_ptr = this.cast_mut().cast::<List>();
+        let Some(current) = (unsafe { (*list_ptr).host.as_ref() }) else {
             return;
         };
         let Some(fresh) = fresh_list() else {
             return;
         };
         current.close();
-        if let Some(done) = list.host.replace(fresh) {
+        // SAFETY: disjoint fields `host`, `gate`, `earlier` on uniquely recorded list.
+        if let Some(done) = unsafe { (*list_ptr).host.replace(fresh) } {
             // The part so far keeps its waits; nothing stands before the
             // next one but this part itself.
-            let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
+            let waits = unsafe { std::mem::take(&mut (*list_ptr).gate) };
+            unsafe { (*list_ptr).earlier.push(Part { waits, host: done }) };
         }
-        if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+        // SAFETY: disjoint field `host` on uniquely recorded list.
+        if let Some(host) = unsafe { (*list_ptr).host.as_ref() } {
+            with_locked_state(this, |state| state.replay(host));
         }
     }
     #[cfg(not(windows))]
@@ -3574,6 +3866,47 @@ mod tests {
 
         let [w1, w2] = s.pack_words();
         assert_eq!(BarrierSummary::unpack_words(s.flags, w1, w2), s);
+
+        // Acquire from `D3D12_BARRIER_LAYOUT_UNDEFINED` or with `FLAG_DISCARD`
+        // skips upstream `SYNC_ALL` / `COMMON_BEFORE`.
+        let acq_undef = [Tex([0, SYNC_RT, ACCESS_NO_ACCESS, ACCESS_RT, 0xffff_ffff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])];
+        let g_undef = [TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            barriers: acq_undef.as_ptr().cast(),
+        }];
+        assert!(!summarize_barrier_groups(1, g_undef.as_ptr().cast()).needs_sync());
+
+        let acq_discard = [Tex([0, SYNC_CS, ACCESS_NO_ACCESS, ACCESS_UAV, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1, 0])];
+        let g_discard = [TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            barriers: acq_discard.as_ptr().cast(),
+        }];
+        assert!(!summarize_barrier_groups(1, g_discard.as_ptr().cast()).needs_sync());
+
+        // `UAV -> RT` has `LAYOUT_EXCLUSIVE` only on `AccessAfter`, so `SyncBefore`
+        // and `AccessBefore` stay scoped instead of nuking both sides to `SYNC_ALL`.
+        let uav_to_rt = [Tex([SYNC_CS, SYNC_RT, ACCESS_UAV, ACCESS_RT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])];
+        let g_uav_rt = [TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            barriers: uav_to_rt.as_ptr().cast(),
+        }];
+        let s_uav_rt = summarize_barrier_groups(1, g_uav_rt.as_ptr().cast());
+        assert!(s_uav_rt.needs_sync());
+        #[cfg(windows)]
+        {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_SYNC,
+                D3D12_BARRIER_SYNC_ALL,
+            };
+            let g = s_uav_rt.to_global_barrier();
+            assert_eq!(g.SyncBefore, D3D12_BARRIER_SYNC(SYNC_CS as i32));
+            assert_eq!(g.AccessBefore, D3D12_BARRIER_ACCESS(ACCESS_UAV as i32));
+            assert_eq!(g.SyncAfter, D3D12_BARRIER_SYNC_ALL);
+            assert_eq!(g.AccessAfter, D3D12_BARRIER_ACCESS_COMMON);
+        }
     }
 
     #[test]
@@ -3586,20 +3919,138 @@ mod tests {
         });
         assert_eq!(widened.sync_after, 0x800 | 0x80 | 0x8);
         assert_eq!(widened.access_after, 0x200 | 0x80);
+
+        // No-op cache-only flags skip.
         assert!(matches!(decode_sync_shape(0, 0), SyncPlan::Skip));
-        assert!(matches!(decode_sync_shape(0x70_0000, 0), SyncPlan::Barrier { covers_all_uavs: true, .. }));
-        // Verify Scarlett `D3D12XBOX_SYNC_FLAGS`: VS=0x200000 -> SYNC_VERTEX_SHADING (0x8),
-        // PS=0x400000 -> SYNC_PIXEL_SHADING (0x10) | SYNC_RENDER_TARGET (0x40).
+        assert!(matches!(decode_sync_shape(0x1, 0), SyncPlan::Skip));
+        assert!(matches!(decode_sync_shape(0x3, 0), SyncPlan::Skip));
+        assert!(matches!(decode_sync_shape(0x80, 0), SyncPlan::Skip));
+        assert!(matches!(decode_sync_shape(0x83, 0x8000_0000), SyncPlan::Skip));
+
+        // Pure `PFP_SYNC_ME` targets indirect + index without `SYNC_ALL` / `ACCESS_COMMON`.
+        match decode_sync_shape(0x40, 0) {
+            SyncPlan::Barrier { desc, .. } => {
+                assert_eq!(desc.sync_after, 0x800 | 0x4);
+                assert_eq!(desc.access_after, 0x200 | 0x4);
+            }
+            other => panic!("expected PFP_SYNC_ME barrier, got {other:?}"),
+        }
+
+        // `SYNC_CPDMA` scopes `SyncBefore` to `SYNC_COPY` (`COPY_DEST`).
+        match decode_sync_shape(0x2_0000, 0) {
+            SyncPlan::Barrier { desc, .. } => {
+                assert_eq!(desc.sync_before, 0x200);
+                assert_eq!(desc.access_before, 0x400);
+                assert_ne!(desc.access_after, 0);
+            }
+            other => panic!("expected SYNC_CPDMA barrier, got {other:?}"),
+        }
+
+        // Verify Scarlett `D3D12XBOX_SYNC_FLAGS`: VS=0x200000 -> `SYNC_VERTEX_SHADING` (0x8),
+        // PS=0x400000 -> `SYNC_PIXEL_SHADING` (0x10) with `ACCESS_UNORDERED_ACCESS` (0x10),
+        // never `ACCESS_RENDER_TARGET` (0x8) or `ACCESS_COMMON` (0).
         match decode_sync_shape(0x20_0000, 0) {
-            SyncPlan::Barrier { desc, .. } => assert_eq!(desc.sync_before, 0x8),
+            SyncPlan::Barrier { desc, .. } => {
+                assert_eq!(desc.sync_before, 0x8);
+                assert_eq!(desc.access_before, 0x10);
+                assert_ne!(desc.access_after, 0);
+            }
             other => panic!("expected VS barrier, got {other:?}"),
         }
         match decode_sync_shape(0x40_0000, 0) {
             SyncPlan::Barrier { desc, .. } => {
-                assert_eq!(desc.sync_before, 0x10 | 0x40);
-                assert_eq!(desc.access_before, 0x10 | 0x8);
+                assert_eq!(desc.sync_before, 0x10);
+                assert_eq!(desc.access_before, 0x10);
+                assert_ne!(desc.access_after, 0);
+                #[cfg(windows)]
+                {
+                    use windows::Win32::Graphics::Direct3D12::{
+                        D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
+                    };
+                    let n = crate::host::rec::normalize_global_barrier(D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC(desc.sync_before as i32),
+                        SyncAfter: D3D12_BARRIER_SYNC(desc.sync_after as i32),
+                        AccessBefore: D3D12_BARRIER_ACCESS(desc.access_before as i32),
+                        AccessAfter: D3D12_BARRIER_ACCESS(desc.access_after as i32),
+                    });
+                    assert_eq!(n.SyncBefore, D3D12_BARRIER_SYNC(0x10));
+                    assert_eq!(n.AccessBefore, D3D12_BARRIER_ACCESS(0x10));
+                    assert_eq!(n.SyncAfter, D3D12_BARRIER_SYNC(desc.sync_after as i32));
+                }
             }
-            other => panic!("expected PS+RT barrier, got {other:?}"),
+            other => panic!("expected PS barrier without RT self-nuking, got {other:?}"),
+        }
+        match decode_sync_shape(0x70_0000, 0) {
+            SyncPlan::Barrier { desc, covers_all_uavs } => {
+                assert!(covers_all_uavs);
+                assert_eq!(desc.sync_before, 0x1000);
+                assert_eq!(desc.access_before, 0x10);
+                assert_ne!(desc.access_after, 0);
+            }
+            other => panic!("expected BOP_ALL_SHADERS barrier, got {other:?}"),
+        }
+        match decode_sync_shape(0x0000_c3c0, 0x8002_0000) {
+            SyncPlan::Barrier { desc, covers_all_uavs } => {
+                assert!(covers_all_uavs);
+                assert_ne!(desc.access_after, 0);
+            }
+            other => panic!("expected GCR_GL1_GLV_GLK barrier, got {other:?}"),
+        }
+        // Explicit CB/DB data flush emits `SYNC_ALL -> SYNC_ALL, COMMON -> COMMON`.
+        match decode_sync_shape(0x0004_0000, 0) {
+            SyncPlan::Barrier { desc, covers_all_uavs } => {
+                assert!(covers_all_uavs);
+                assert_eq!((desc.sync_before, desc.sync_after, desc.access_before, desc.access_after), (1, 1, 0, 0));
+            }
+            other => panic!("expected CB flush barrier, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_buffer_barrier_skips_split_begin_prevent_flush_and_read_to_read() {
+        let mk = |kind, flags, before: u32, after: u32| Barrier {
+            kind,
+            flags,
+            first: 0x1000 as This,
+            second: 0xffff_ffff | (u64::from(before) << 32),
+            last: u64::from(after),
+        };
+        assert!(!legacy_buffer_barrier_needs_sync(&mk(0, 0x1, 0x8, 0x40))); // BEGIN_ONLY
+        assert!(!legacy_buffer_barrier_needs_sync(&mk(0, 0x0001_0000, 0x8, 0x40))); // PREVENT_PIPELINE_FLUSH
+        assert!(!legacy_buffer_barrier_needs_sync(&mk(2, 0x0001_0000, 0, 0))); // UAV + PREVENT_PIPELINE_FLUSH
+        assert!(!legacy_buffer_barrier_needs_sync(&mk(0, 0, 0x40, 0x200))); // SRV -> INDIRECT (read-to-read)
+        assert!(!legacy_buffer_barrier_needs_sync(&mk(0, 0, 0xac3, 0x1))); // GENERIC_READ -> VB/CB
+        assert!(legacy_buffer_barrier_needs_sync(&mk(0, 0, 0, 0x40))); // COMMON -> SRV
+        assert!(legacy_buffer_barrier_needs_sync(&mk(0, 0, 0x8, 0x40))); // UAV -> SRV
+        assert!(legacy_buffer_barrier_needs_sync(&mk(0, 0, 0x400, 0x800))); // COPY_DEST -> COPY_SOURCE
+        assert!(legacy_buffer_barrier_needs_sync(&mk(0, 0, 0x40, 0x8))); // SRV -> UAV (WAR)
+        assert!(legacy_buffer_barrier_needs_sync(&mk(2, 0, 0, 0))); // UAV barrier
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chunk_state_lock_borrows_without_relock_and_restores_on_panic() {
+        let list = boxed(0, std::ptr::null(), true);
+        let raw: This = (&*list as *const List).cast();
+        // SAFETY: `list` lives for the entire test and is uniquely owned here.
+        unsafe {
+            with_chunk_state_lock(raw, || {
+                assert!(ACTIVE_STATE.with(|s| s.get().is_some()));
+                with_locked_state(raw, |_state| {
+                    // Slot is cleared during the inner borrow to prevent re-entrant aliasing.
+                    assert!(ACTIVE_STATE.with(|s| s.get().is_none()));
+                });
+                assert!(ACTIVE_STATE.with(|s| s.get().is_some()));
+            });
+            assert!(ACTIVE_STATE.with(|s| s.get().is_none()));
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_chunk_state_lock(raw, || {
+                    with_locked_state(raw, |_| panic!("boom"));
+                });
+            }));
+            assert!(panicked.is_err());
+            assert!(ACTIVE_STATE.with(|s| s.get().is_none()));
         }
     }
 }

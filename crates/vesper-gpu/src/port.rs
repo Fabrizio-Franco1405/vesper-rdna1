@@ -50,7 +50,7 @@
 //! nothing waits for them. The title's constants are its CPU's; how many
 //! such steps there are is on the frame-rate line ([`log`]).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -174,6 +174,13 @@ impl Drop for Region {
 }
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+/// Section-backed (`SEC_COMMIT`) placed spans tracked for accurate [`touches`]
+/// and [`forget`] accounting without opening a [`Region`].
+/// Lock ordering: always acquire `REGIONS` -> `SEC_SPANS` -> `PORTED_SPANS`.
+static SEC_SPANS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Sorted, coalesced spans of every live ported [`Region`] and section-placed
+/// range, checked by [`touches`] after the [`BOUNDS`] fast path.
+static PORTED_SPANS: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 static HOT_BYTES: AtomicU64 = AtomicU64::new(0);
 static REGION_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -293,6 +300,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     // 0 MB OS working-set lock).
     match sections::place_section_for(&host.device, start, len) {
         Ok(placed) => {
+            let sec_at = start & !(K64 - 1);
+            let sec_end = start.saturating_add(len.max(1)).next_multiple_of(K64);
+            note_section_span(sec_at, sec_end);
             if start >= LOW {
                 HOT_BYTES.fetch_add(len, Ordering::Relaxed);
             }
@@ -308,10 +318,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             }
             return Some(placed);
         }
-        Err(SectionPlaceError::Remapped) => {
-            STATS[3].fetch_add(1, Ordering::Relaxed);
-        }
-        Err(SectionPlaceError::NotCommittedRun | SectionPlaceError::Host(_)) => {}
+        Err(SectionPlaceError::Remapped | SectionPlaceError::NotCommittedRun | SectionPlaceError::Host(_)) => {}
     }
     let allow_view_fallback = start.saturating_add(len) <= LOW || hot_on() || expand_mode() >= 3;
     if !allow_view_fallback {
@@ -453,18 +460,52 @@ fn committed(at: usize, len: usize) -> bool {
     true
 }
 
+fn coalesce_spans(spans: &mut Vec<(u64, u64)>) {
+    spans.retain(|&(s, e)| s < e);
+    spans.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for &(s, e) in spans.iter() {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    *spans = out;
+}
+
+fn rebuild_spans(regions: &[Region], sec_spans: &[(u64, u64)]) {
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(regions.len() + sec_spans.len());
+    merged.extend(regions.iter().map(|r| (r.start, r.end)));
+    merged.extend_from_slice(sec_spans);
+    coalesce_spans(&mut merged);
+    let lo = merged.first().map_or(0, |s| s.0);
+    let hi = merged.last().map_or(0, |s| s.1);
+    *PORTED_SPANS.write().unwrap_or_else(|e| e.into_inner()) = merged;
+    BOUNDS[0].store(lo, Ordering::Release);
+    BOUNDS[1].store(hi, Ordering::Release);
+}
+
 fn bounds(regions: &[Region]) {
-    let lo = regions.iter().map(|r| r.start).min().unwrap_or(0);
-    let hi = regions.iter().map(|r| r.end).max().unwrap_or(0);
-    BOUNDS[0].store(lo, Ordering::Relaxed);
-    BOUNDS[1].store(hi, Ordering::Relaxed);
+    let sec_spans = SEC_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    rebuild_spans(regions, &sec_spans);
+}
+
+fn note_section_span(start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sec_spans = SEC_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    sec_spans.push((start, end));
+    coalesce_spans(&mut sec_spans);
+    rebuild_spans(&regions, &sec_spans);
 }
 
 /// The title maps other pages at `[at, at + len)`: the regions over it are
 /// forgotten (what is placed in them is let go by the caller).
 pub(crate) fn forget(at: usize, len: usize) {
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
-    if BOUNDS[1].load(Ordering::Relaxed) <= at || BOUNDS[0].load(Ordering::Relaxed) >= end {
+    if BOUNDS[1].load(Ordering::Acquire) <= at || BOUNDS[0].load(Ordering::Acquire) >= end {
         return;
     }
     let gone: Vec<Region> = {
@@ -484,7 +525,24 @@ pub(crate) fn forget(at: usize, len: usize) {
             }
         }
         STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
-        bounds(&regions);
+        let mut sec_spans = SEC_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+        if !sec_spans.is_empty() {
+            let mut next = Vec::with_capacity(sec_spans.len());
+            for &(s, e) in sec_spans.iter() {
+                if e <= at || s >= end {
+                    next.push((s, e));
+                } else {
+                    if s < at {
+                        next.push((s, at));
+                    }
+                    if e > end {
+                        next.push((end, e));
+                    }
+                }
+            }
+            *sec_spans = next;
+        }
+        rebuild_spans(&regions, &sec_spans);
         gone
     };
     if !gone.is_empty() && crate::host::host().is_some() {
@@ -492,10 +550,21 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
 }
 
-/// Whether `[at, at + len)` touches ported memory (a quick look).
+/// Whether `[at, at + len)` touches any actual ported region or section span
+/// (fast envelope reject via [`BOUNDS`], then binary search over [`PORTED_SPANS`]).
 fn touches(at: usize, len: usize) -> bool {
-    let hi = BOUNDS[1].load(Ordering::Relaxed);
-    hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
+    if len == 0 {
+        return false;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    let hi = BOUNDS[1].load(Ordering::Acquire);
+    if hi == 0 || start >= hi || end <= BOUNDS[0].load(Ordering::Acquire) {
+        return false;
+    }
+    let spans = PORTED_SPANS.read().unwrap_or_else(|e| e.into_inner());
+    let idx = spans.partition_point(|&(_, e)| e <= start);
+    spans.get(idx).is_some_and(|&(s, _)| s < end)
 }
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
@@ -583,6 +652,24 @@ mod tests {
         exclude_alias(alias_at, 0x2_0000);
         assert!(!wanted_for_mode(alias_at as u64, 0x1_0000, false, 2));
         assert!(wanted_for_mode(alias_at as u64 + 0x4_0000, 0x1_0000, false, 2));
+    }
+
+    #[test]
+    fn touches_checks_actual_placed_spans_not_envelope_gap() {
+        let low_base = 0x3431_0000u64;
+        let high_base = 0x10_0000_0000u64;
+        note_section_span(low_base, low_base + 0x10_0000);
+        note_section_span(high_base, high_base + 0x10_0000);
+        assert!(touches(low_base as usize + 0x1000, 0x1000));
+        assert!(touches(high_base as usize + 0x1000, 0x1000));
+        // Unported gap in between (spanning tens of GiB) must NOT match.
+        assert!(!touches(0x0d_4940_0000usize, 0x1_0000));
+        assert!(!touches(0x0f_a5a0_0000usize, 0x1_0000));
+        // Forgetting cleans up section spans cleanly.
+        forget(low_base as usize, 0x10_0000);
+        forget(high_base as usize, 0x10_0000);
+        assert!(!touches(low_base as usize + 0x1000, 0x1000));
+        assert!(!touches(high_base as usize + 0x1000, 0x1000));
     }
 
     /// A stretch of a reserved section, mapped as `xmem` maps physical

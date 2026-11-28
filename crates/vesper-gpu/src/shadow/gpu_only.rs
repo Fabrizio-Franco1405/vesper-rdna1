@@ -17,6 +17,12 @@ use super::{PIECE, Shadow};
 pub(crate) const PROMOTE_FRAMES: u64 = 60;
 /// Minimum distinct 64 KiB pieces touched by GPU writes before promotion.
 pub(crate) const PROMOTE_PIECES: usize = 16;
+/// Minimum buffer size (64 KiB) for WC non-coherent GPU pool buffers.
+pub(crate) const WC_NONCOHERENT_MIN_BYTES: u64 = PIECE as u64;
+/// Minimum frames with GPU writes before promoting a WC non-coherent buffer.
+pub(crate) const WC_PROMOTE_FRAMES: u64 = 4;
+/// Minimum distinct 64 KiB pieces before promoting a WC non-coherent buffer.
+pub(crate) const WC_PROMOTE_PIECES: usize = 1;
 
 /// `VESPER_GPU_ONLY_COPYBACK`:
 /// - `0`: disabled
@@ -122,16 +128,42 @@ impl GpuOnlyTracker {
 
     /// Records a GPU shader write of `[offset, offset + len)` at `frame`.
     /// Returns `true` on the transition into promoted GPU-only state.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn note_gpu_write(&mut self, frame: u64, size: u64, offset: usize, len: usize) -> bool {
+        self.note_gpu_write_with(frame, size, offset, len, false)
+    }
+
+    /// Records a GPU shader write of `[offset, offset + len)` at `frame`, with
+    /// GDKX WC non-coherent GPU pool awareness.
+    ///
+    /// When `wc_noncoherent` is true and `mode >= 2`, lowers the size floor to
+    /// 64 KiB, relaxes promotion to [`WC_PROMOTE_FRAMES`] / [`WC_PROMOTE_PIECES`],
+    /// and does not let CPU writes permanently demote the buffer (CPU reads via
+    /// [`note_cpu_read`] still demote immediately).
+    pub(crate) fn note_gpu_write_with(
+        &mut self,
+        frame: u64,
+        size: u64,
+        offset: usize,
+        len: usize,
+        wc_noncoherent: bool,
+    ) -> bool {
         let mode = mode();
-        if mode == 0 || size < min_bytes() || self.demoted || len == 0 {
+        if mode == 0 || self.demoted || len == 0 {
             return false;
         }
+        let fast_wc = wc_noncoherent && mode >= 2;
+        let floor = if fast_wc { WC_NONCOHERENT_MIN_BYTES } else { min_bytes() };
+        if size < floor {
+            return false;
+        }
+        let need_frames = if fast_wc { WC_PROMOTE_FRAMES } else { PROMOTE_FRAMES };
+        let need_pieces = if fast_wc { WC_PROMOTE_PIECES } else { PROMOTE_PIECES };
         let to = offset.saturating_add(len);
         // In mode 2, one-shot CPU cold-fill initialization before the first GPU
         // write should not permanently block promotion if CPU writes stop once
         // the GPU owns the buffer. Subsequent CPU writes overlapping `gpu_ranges`
-        // still demote immediately.
+        // still demote non-WC buffers immediately.
         if mode == 2 && self.gpu_frames == 0 && self.gpu_ranges.is_empty() {
             self.cpu_ranges.clear();
         }
@@ -140,7 +172,7 @@ impl GpuOnlyTracker {
             self.demote();
             return false;
         }
-        if mode == 2 && ranges_overlap(&self.gpu_ranges, &self.cpu_ranges) {
+        if !fast_wc && mode == 2 && ranges_overlap(&self.gpu_ranges, &self.cpu_ranges) {
             self.demote();
             return false;
         }
@@ -150,8 +182,8 @@ impl GpuOnlyTracker {
         }
         if !self.promoted
             && self.cpu_reads == 0
-            && self.gpu_frames >= PROMOTE_FRAMES
-            && self.gpu_piece_count() >= PROMOTE_PIECES
+            && self.gpu_frames >= need_frames
+            && self.gpu_piece_count() >= need_pieces
         {
             self.promoted = true;
             return true;
@@ -161,8 +193,19 @@ impl GpuOnlyTracker {
 
     /// Records a CPU upload/staging write at `[offset, offset + len)`.
     /// Returns `true` if a promoted buffer had to demote due to overlap (or mode `1`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn note_cpu_write(&mut self, offset: usize, len: usize) -> bool {
+        self.note_cpu_write_with(offset, len, false)
+    }
+
+    /// Records a CPU upload/staging write at `[offset, offset + len)`.
+    /// For WC non-coherent GPU pools in mode `>= 2`, CPU writes upload cleanly
+    /// on refresh without permanently demoting the buffer back to GPU->CPU copyback.
+    pub(crate) fn note_cpu_write_with(&mut self, offset: usize, len: usize, wc_noncoherent: bool) -> bool {
         if len == 0 {
+            return false;
+        }
+        if wc_noncoherent && mode() >= 2 {
             return false;
         }
         if mode() == 2 && self.gpu_ranges.is_empty() {
@@ -362,6 +405,32 @@ mod tests {
         assert!(promoted && t3.is_promoted());
         assert!(t3.note_cpu_write(0, 4096));
         assert!(!t3.is_promoted());
+    }
+
+    #[test]
+    fn wc_noncoherent_promotes_64k_in_4_frames_survives_cpu_write_and_demotes_on_cpu_read() {
+        if mode() < 2 {
+            return;
+        }
+        let mut t = GpuOnlyTracker::default();
+        let sz = 64 << 10; // 64 KiB, well below default 4 MiB floor
+        for f in 1..=3 {
+            assert!(!t.note_gpu_write_with(f, sz, 0, 256, true));
+        }
+        assert!(!t.is_promoted());
+        assert!(t.note_gpu_write_with(4, sz, 0, 256, true));
+        assert!(t.is_promoted());
+
+        // Overlapping CPU write on a WC non-coherent buffer must NOT permanently demote it.
+        assert!(!t.note_cpu_write_with(0, 256, true));
+        assert!(t.is_promoted());
+        assert!(!t.demoted);
+
+        // CPU read overlapping the GPU-written region MUST still demote immediately.
+        assert!(t.note_cpu_read(0, 64));
+        assert!(!t.is_promoted());
+        assert!(t.demoted);
+        assert!(!t.note_gpu_write_with(10, sz, 0, 256, true));
     }
 
     #[test]

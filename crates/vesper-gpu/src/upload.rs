@@ -99,8 +99,17 @@ impl Upload {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
+                let bytes = (blocks * BLOCK) as u64;
                 let at = reserve(blocks * BLOCK)?;
-                crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
+                // Vesper's own `AllocateFromCommandAllocatorX` CPU-upload arenas are
+                // written by CPU and read by shaders (never written back by GPU).
+                crate::shadow::note_xmem_range(
+                    at as u64,
+                    bytes,
+                    crate::shadow::PAGE_WRITECOMBINE | crate::shadow::PAGE_GRAPHICS_READONLY,
+                    0,
+                );
+                crate::shadow::register(at, at as u64, bytes);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });
                 (arenas.len() - 1, 0)

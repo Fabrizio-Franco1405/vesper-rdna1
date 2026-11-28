@@ -74,6 +74,11 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Whether this entry can still take more entries behind it in the same
+    /// queue ([`Work::take_along`]).
+    fn can_take_more(&self) -> bool {
+        true
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -311,87 +316,138 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
-        // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        // Whether one of them stands for others not known yet.
-        let mut folded = false;
-        {
-            let state = self.lock();
-            for e in state.items.iter().take_while(|e| e.number < limit) {
-                if !heads.iter().any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
-                    folded |= e.what.folded();
-                }
-            }
+        // Fast path & head scan under a single lock acquisition: if the oldest
+        // entry has no wait (`ask().is_none()`), pop it immediately without
+        // dropping and re-acquiring the lock. Otherwise scan each queue's head
+        // and track `has_present` in the same lock so no second lock is needed
+        // when checking forced present progress.
+        enum Pick<W: Work> {
+            Ready { entry: Entry<W>, floor: u64 },
+            Unfolded,
+            Check { heads: Vec<(u64, usize, Option<W::Ask>, bool)>, folded: bool, has_present: bool },
+            Empty,
         }
-        let Some(&(first, ..)) = heads.first() else {
-            return false;
-        };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
-            Some(ask) => W::met(ask),
-            // A present comes behind everything given before it.
-            None => !shows || *number == first || !super::forces(),
-        });
-        let (number, forced) = match ready {
-            Some(head) => (head.0, false),
-            None => {
-                // Nothing is free to run. With a present in the line the
-                // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
-                if folded {
-                    return false;
+        let pick = {
+            let mut state = self.lock();
+            match state.items.front().filter(|e| e.number < limit) {
+                None => Pick::Empty,
+                Some(e) if e.what.ask().is_none() => {
+                    let entry = state.items.pop_front().unwrap();
+                    if entry.what.folded() {
+                        Self::unfold(&mut state, 0, entry);
+                        Pick::Unfolded
+                    } else {
+                        let floor = if entry.what.runs() { state.floor(entry.queue) } else { 0 };
+                        state.running = Some(entry.queue);
+                        Pick::Ready { entry, floor }
+                    }
                 }
-                let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
-                    return false;
+                Some(_) => {
+                    let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+                    let mut folded = false;
+                    let mut has_present = false;
+                    for e in state.items.iter().take_while(|e| e.number < limit) {
+                        let shows = e.what.shows();
+                        has_present |= shows;
+                        if !heads.iter().any(|h| h.1 == e.queue) {
+                            heads.push((e.number, e.queue, e.what.ask(), shows));
+                            folded |= e.what.folded();
+                        }
+                    }
+                    Pick::Check { heads, folded, has_present }
                 }
-                (first, true)
             }
         };
-        let mut entry = {
-            let mut state = self.lock();
-            let Some(at) = state.items.iter().position(|e| e.number == number) else {
-                return false;
-            };
-            let Some(entry) = state.items.remove(at) else {
-                return false;
-            };
-            state.running = Some(entry.queue);
-            entry
+        let (mut entry, forced, mut floor) = match pick {
+            Pick::Empty => return false,
+            Pick::Unfolded => {
+                self.moved.notify_all();
+                return true;
+            }
+            Pick::Ready { entry, floor } => (entry, false, floor),
+            Pick::Check { heads, folded, has_present } => {
+                let Some(&(first, ..)) = heads.first() else {
+                    return false;
+                };
+                let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+                    Some(ask) => W::met(ask),
+                    // A present comes behind everything given before it.
+                    None => !shows || *number == first || !super::forces(),
+                });
+                let (number, forced) = match ready {
+                    Some(head) => (head.0, false),
+                    None => {
+                        // Nothing is free to run. With a present in the line the
+                        // oldest goes on regardless: a wait is not kept across
+                        // frames (`super::present`). (Not while there is work whose
+                        // parts are not known: it may be what is waited for.)
+                        if folded || !super::forces() || !has_present {
+                            return false;
+                        }
+                        (first, true)
+                    }
+                };
+                let mut state = self.lock();
+                let Some(at) = state.items.iter().position(|e| e.number == number) else {
+                    return false;
+                };
+                let Some(entry) = state.items.remove(at) else {
+                    return false;
+                };
+                if entry.what.folded() {
+                    // Its parts take its place: behind everything before it, before
+                    // everything after it (they share its number; the first of them
+                    // is found first).
+                    Self::unfold(&mut state, at, entry);
+                    drop(state);
+                    self.moved.notify_all();
+                    return true;
+                }
+                let floor = if entry.what.runs() { state.floor(entry.queue) } else { 0 };
+                state.running = Some(entry.queue);
+                (entry, forced, floor)
+            }
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
-        if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+        // Highest `W::mark_later()` of waits resolved during this step, applied
+        // to `state.floors` in one lock instead of once per wait.
+        let mut raised = 0u64;
+        if entry.what.ask().is_some() && entry.what.raises() {
             // A wait that goes: what its queue has behind it was written
             // before it was met, which is now at the latest.
-            let later = W::mark_later();
-            self.lock().raise(entry.queue, later);
-        }
-        if entry.what.folded() {
-            // Its parts take its place: behind everything before it, before
-            // everything after it (they share its number; the first of them
-            // is found first).
-            let mut state = self.lock();
-            state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
-            drop(state);
-            self.moved.notify_all();
-            return true;
+            raised = W::mark_later();
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
-        while runs > 0 && !forced {
+        let mut search_from = 0usize;
+        while runs > 0 && !forced && entry.what.can_take_more() {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
+                let at = state
+                    .items
+                    .iter()
+                    .enumerate()
+                    .skip(search_from)
+                    .find(|(_, e)| e.queue == entry.queue && e.number < limit)
+                    .map(|(i, _)| i);
+                match at {
+                    Some(at) => state.items.remove(at).map(|e| (at, e)),
+                    None => {
+                        if raised > 0 {
+                            state.raise(entry.queue, raised);
+                            raised = 0;
+                        }
+                        floor = state.floor(entry.queue);
+                        None
+                    }
+                }
             };
             let Some((at, next)) = next else {
                 break;
             };
+            search_from = at;
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
@@ -401,6 +457,11 @@ impl<W: Work> Lane<W> {
                     continue;
                 }
                 state.items.insert(at, next);
+                if raised > 0 {
+                    state.raise(entry.queue, raised);
+                    raised = 0;
+                }
+                floor = state.floor(entry.queue);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -410,23 +471,36 @@ impl<W: Work> Lane<W> {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
                     if waits {
-                        let later = W::mark_later();
-                        self.lock().raise(queue, later);
+                        raised = raised.max(W::mark_later());
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    let mut state = self.lock();
+                    state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                    if raised > 0 {
+                        state.raise(entry.queue, raised);
+                        raised = 0;
+                    }
+                    floor = state.floor(entry.queue);
                     break;
                 }
             }
         }
         if runs > 0 {
-            let floor = self.lock().floor(entry.queue);
+            if raised > 0 {
+                let mut state = self.lock();
+                state.raise(entry.queue, raised);
+                floor = state.floor(entry.queue);
+                raised = 0;
+            }
             entry.what.marked(mark.max(floor));
         }
         entry.what.go(forced);
         {
             let mut state = self.lock();
+            if raised > 0 {
+                state.raise(entry.queue, raised);
+            }
             state.running = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
@@ -451,8 +525,17 @@ enum Job {
     /// the parts of it are known when they are.
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
-    /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    /// begin in the order, the signals given behind them, and the incrementally
+    /// merged written ranges of all joined parts so far (`None` until first
+    /// `Job::Run` join check populates it, making `take_along` O(k) instead of O(k^2)).
+    Joined(
+        usize,
+        Vec<crate::list::Detached>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<(usize, u64)>,
+        Option<Vec<(usize, usize)>>,
+    ),
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -551,50 +634,96 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
+    fn can_take_more(&self) -> bool {
+        let (most, most_lists) = crate::host::joins();
+        if most < 2 {
+            return false;
+        }
+        match self {
+            Job::Run(_, _, order) => order.len() < most_lists,
+            Job::Joined(_, _, order, parts, ..) => 1 + parts.len() < most && order.len() < most_lists,
+            _ => false,
+        }
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals) => (1 + parts.len(), (&*lists, &*order), &signals[..]),
+        let (count, order_len) = match self {
+            Job::Run(_, _, order) => (1, order.len()),
+            Job::Joined(_, _, order, parts, ..) => (1 + parts.len(), order.len()),
             _ => return Err(next),
         };
-        let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
+        let mut computed_written: Option<Vec<(usize, usize)>> = None;
         match &next {
             Job::Value(wait) => {
                 let met = wait.met()
                     || crate::host::late_met_known(wait) == Some(true)
-                    || hosts().any(|list| crate::host::will_meet(list, wait));
+                    || match self {
+                        Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                            order.iter().any(|&i| crate::host::will_meet(lists[i].host(), wait))
+                        }
+                        _ => false,
+                    };
                 if !met {
                     return Err(next);
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                let signalled = match self {
+                    Job::Joined(_, _, _, _, signals, _) => signals.iter().any(|&(f, v)| f == fence && v >= value),
+                    _ => false,
+                };
+                if crate::fence::completed(fence as This) < value && !signalled {
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+            Job::Run(_, more, more_order) => {
+                if count >= most || order_len + more_order.len() > most_lists {
                     return Err(next);
+                }
+                let runs: Vec<&crate::host::HostList> = more_order.iter().map(|&i| more[i].host()).collect();
+                if !crate::host::joinable_next(&runs) {
+                    return Err(next);
+                }
+                match self {
+                    Job::Joined(.., Some(written)) => {
+                        if !crate::host::joinable_with(written, &runs) {
+                            return Err(next);
+                        }
+                        crate::host::join_written(&runs, written);
+                    }
+                    Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                        let ahead: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                        let mut written = Vec::new();
+                        crate::host::join_written(&ahead, &mut written);
+                        if !crate::host::joinable_with(&written, &runs) {
+                            return Err(next);
+                        }
+                        crate::host::join_written(&runs, &mut written);
+                        computed_written = Some(written);
+                    }
+                    _ => return Err(next),
                 }
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
+        let (queue, mut lists, mut order, mut parts, mut signals, mut written) = match taken {
+            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new(), None),
+            Job::Joined(queue, lists, order, parts, signals, written) => (queue, lists, order, parts, signals, written),
             other => {
                 *self = other;
                 return Err(next);
             }
         };
+        if computed_written.is_some() {
+            written = computed_written;
+        }
         let run = matches!(next, Job::Run(..));
         match next {
             Job::Run(_, more, then) => {
@@ -606,7 +735,7 @@ impl Work for Job {
             Job::Signal(fence, value) => signals.push((fence, value)),
             _ => {}
         }
-        *self = Job::Joined(queue, lists, order, parts, signals);
+        *self = Job::Joined(queue, lists, order, parts, signals, written);
         Ok(run)
     }
 
@@ -639,7 +768,7 @@ impl Work for Job {
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts, signals, _) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {

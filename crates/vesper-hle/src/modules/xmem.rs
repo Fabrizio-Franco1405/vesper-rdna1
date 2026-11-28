@@ -114,6 +114,10 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+            if !base.is_null() && size > 0 {
+                vesper_gpu::resource::note_xmem_range(base as u64, size as u64, asked, flags as u32);
+            }
+            note_protection(asked, kind, flags, base as usize, size);
             // Part of a placeholder the title split: it stays one.
             return base;
         }
@@ -176,6 +180,9 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    if !at.is_null() && size > 0 {
+        vesper_gpu::resource::note_xmem_range(at as u64, size as u64, asked, flags as u32);
     }
     if !at.is_null() && !placeholder {
         vesper_gpu::title_memory_allocated(at as usize, size);
@@ -383,6 +390,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         if attributes & ALLOC_32BIT != 0 {
             let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             if windows_sys::Win32::System::Memory::VirtualQuery(address, &mut info, size_of_val(&info)) != 0 && info.RegionSize > 0 {
+                vesper_gpu::resource::clear_xmem_range(address as u64, info.RegionSize as u64);
                 vesper_gpu::title_memory_freeing(address as usize, info.RegionSize);
                 vesper_gpu::title_memory_freed(address as usize, info.RegionSize);
             }
@@ -414,6 +422,11 @@ struct Section {
     handle: HANDLE,
     pages: usize,
     first_page: usize,
+    /// Whether this section was created with `SEC_COMMIT` (all pages committed
+    /// up front) rather than lazy `SEC_RESERVE`.
+    whole_committed: bool,
+    /// Original GDKX allocation flags passed to `XMemAllocatePhysicalPages`.
+    xmem_flags: u32,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -458,7 +471,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !self.whole_committed && !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -486,7 +499,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !self.whole_committed && !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
         for p in pages {
@@ -785,23 +798,38 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
+    // A pagefile-backed section of `size` bytes. Upfront `SEC_COMMIT` is used
+    // only under Wine, for 32-bit graphics heaps (`ADDRESS_32BIT`), or for
+    // sections small enough to be opened in place (`<= VESPER_INPLACE_HOT_MB`
+    // in mode 1 / `<= 1 GiB` in mode 2); huge multi-GiB 64-bit pools stay lazy
+    // `SEC_RESERVE` and commit pages on map/write (`commit_shown` / `window`).
+    let mut whole_committed = section_commit_upfront(flags, size);
     // SAFETY: plain section creation.
-    let handle = unsafe {
+    let mut handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             std::ptr::null(),
-            // Under Wine or expanded in-place mode, commit whole sections so
-            // D3D12 can open them via `OpenExistingHeapFromFileMapping` without
-            // pinning working set or taking OS map/commit faults on every view.
-            PAGE_READWRITE | if on_wine() || port_expand_on() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | if whole_committed { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
         )
     };
+    if handle.is_null() && whole_committed && !on_wine() {
+        // Fall back to lazy `SEC_RESERVE` if the system commit limit refused upfront commit.
+        whole_committed = false;
+        // SAFETY: plain section creation fallback.
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
@@ -812,17 +840,19 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        whole_committed,
         "XMemAllocatePhysicalPages"
     );
-    let whole_committed = on_wine() || port_expand_on();
     // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
+    // opened as a host heap via `OpenExistingHeapFromFileMapping`.
     vesper_gpu::title_memory_section(handle as usize, size as u64, whole_committed);
     let first = NEXT_PAGE.fetch_add(n * FRAMES, Ordering::Relaxed);
     let section = Arc::new(Section {
         handle,
         pages: n,
         first_page: first,
+        whole_committed,
+        xmem_flags: flags as u32,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
@@ -879,7 +909,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.whole_committed && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -1211,15 +1241,64 @@ pub(crate) fn lift_thread() {
     }
 }
 
-/// Expanded in-place placement (`VESPER_PORT_EXPAND` non-zero, the default;
-/// `"0"` disables it): enables `SEC_COMMIT` backing and 64-bit fresh-slice
-/// arrangement so 64-bit placeholder pools become contiguous section stretches.
-fn port_expand_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("VESPER_PORT_EXPAND").is_none_or(|v| v != "0")
-            || std::env::var("VESPER_INPLACE_ALL").is_ok_and(|v| v.trim() == "1")
+/// Mirrors `vesper_gpu::port::expand_mode()` (`VESPER_PORT_EXPAND`):
+/// `0` off, `1`/`safe` (default), `2`/`sections`, `3`/`all` (or `VESPER_INPLACE_ALL=1`).
+fn port_expand_mode() -> u8 {
+    static MODE: LazyLock<u8> = LazyLock::new(|| {
+        match std::env::var("VESPER_PORT_EXPAND").ok().as_deref().map(str::trim) {
+            Some("0") => 0,
+            Some("2") | Some("sections") => 2,
+            Some("3") | Some("all") => 3,
+            Some("1") | Some("safe") | None => {
+                if std::env::var("VESPER_INPLACE_ALL").is_ok_and(|v| v.trim() == "1") {
+                    3
+                } else {
+                    1
+                }
+            }
+            Some(_) => 1,
+        }
     });
-    *ON
+    *MODE
+}
+
+/// Mirrors `VESPER_INPLACE_HOT_MB` (default `384 MiB`), used as the lazy
+/// `SEC_COMMIT` cutoff for 64-bit physical-page sections in safe mode (`1`).
+fn hot_commit_limit_bytes() -> usize {
+    static LIMIT: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VESPER_INPLACE_HOT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(384)
+            .saturating_mul(MIB)
+    });
+    *LIMIT
+}
+
+/// Decides whether a section of `size` bytes with `XMemAllocatePhysicalPages`
+/// `flags` should be created upfront with `SEC_COMMIT` or lazily with
+/// `SEC_RESERVE`.
+fn section_commit_upfront_for(flags: u64, size: usize, mode: u8, hot_limit: usize, wine: bool) -> bool {
+    if wine {
+        return true;
+    }
+    match mode {
+        0 => false,
+        3.. => true,
+        2 => (flags & ADDRESS_32BIT) != 0 || size <= (1usize << 30),
+        _ => (flags & ADDRESS_32BIT) != 0 || size <= hot_limit,
+    }
+}
+
+fn section_commit_upfront(flags: u64, size: usize) -> bool {
+    section_commit_upfront_for(flags, size, port_expand_mode(), hot_commit_limit_bytes(), on_wine())
+}
+
+/// Expanded in-place placement (`VESPER_PORT_EXPAND` non-zero, the default;
+/// `"0"` disables it): enables 64-bit fresh-slice arrangement and selective
+/// `SEC_COMMIT` backing so in-place pools become contiguous section stretches.
+fn port_expand_on() -> bool {
+    port_expand_mode() > 0
 }
 
 /// Renderer port 1 (`VESPER_PORT_CONSTANTS=1`, or expanded in-place mode):
@@ -1942,6 +2021,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some(slice) if done => {
                 // As in `map`.
                 shown_note(op.at, PAGE, &slice);
+                if slice.section.xmem_flags != 0 {
+                    vesper_gpu::resource::note_xmem_range(op.at as u64, PAGE as u64, 0, slice.section.xmem_flags);
+                }
                 vesper_gpu::title_memory_remapped(op.at, PAGE);
                 vesper_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
@@ -2086,6 +2168,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
     shown_note(base, len, &slice);
+    if slice.section.xmem_flags != 0 {
+        vesper_gpu::resource::note_xmem_range(base as u64, len as u64, 0, slice.section.xmem_flags);
+    }
     // New contents, read-write: the GPU side's copies no longer guard it.
     vesper_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -2150,8 +2235,8 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() || port_expand_on() {
-        return true; // sections are committed whole there
+    if on_wine() {
+        return true; // sections are committed whole under Wine
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
@@ -2366,6 +2451,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
             if unsafe { windows_sys::Win32::System::Memory::VirtualQuery(address, &mut info, size_of_val(&info)) } != 0 {
                 query_size = info.RegionSize;
             }
+        }
+        if (kind & MEM_RELEASE) != 0 && query_size > 0 {
+            vesper_gpu::resource::clear_xmem_range(address as u64, query_size as u64);
         }
         vesper_gpu::title_memory_freeing(address as usize, query_size);
         vesper_gpu::title_memory_freed(address as usize, size);
@@ -3200,5 +3288,24 @@ mod tests {
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
         assert_eq!(XMemFreePhysicalPages(128, pages.as_ptr()), 1);
         assert!(!pages_all_known(&pages[..1]));
+    }
+
+    #[test]
+    fn lazy_sec_commit_skips_upfront_commit_for_huge_64bit_sections() {
+        let hot = 384 * MIB;
+        // Mode 1 (default): 32-bit heaps and <= 384 MiB sections commit upfront;
+        // multi-GiB 64-bit pools stay lazy SEC_RESERVE.
+        assert!(section_commit_upfront_for(GRAPHICS | ADDRESS_32BIT, 185 * MIB, 1, hot, false));
+        assert!(section_commit_upfront_for(GRAPHICS | ADDRESS_32BIT, 2 * 1024 * MIB, 1, hot, false));
+        assert!(section_commit_upfront_for(GRAPHICS, 256 * MIB, 1, hot, false));
+        assert!(!section_commit_upfront_for(GRAPHICS, 2 * 1024 * MIB, 1, hot, false));
+        assert!(!section_commit_upfront_for(GRAPHICS, 6 * 1024 * MIB, 1, hot, false));
+        // Mode 2 caps at 1 GiB for 64-bit sections.
+        assert!(section_commit_upfront_for(GRAPHICS, 512 * MIB, 2, hot, false));
+        assert!(!section_commit_upfront_for(GRAPHICS, 2 * 1024 * MIB, 2, hot, false));
+        // Mode 0 disables upfront commit; mode 3 and Wine always commit upfront.
+        assert!(!section_commit_upfront_for(GRAPHICS | ADDRESS_32BIT, 64 * MIB, 0, hot, false));
+        assert!(section_commit_upfront_for(GRAPHICS, 6 * 1024 * MIB, 3, hot, false));
+        assert!(section_commit_upfront_for(GRAPHICS, 6 * 1024 * MIB, 1, hot, true));
     }
 }

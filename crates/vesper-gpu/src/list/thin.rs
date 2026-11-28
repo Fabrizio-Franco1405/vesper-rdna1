@@ -960,8 +960,21 @@ extern "system" fn copy_texture_region_x(
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
+///
+/// Locks `list.state` once for the entire chunk so every translated command
+/// borrows `draw::State` directly via TLS without per-call mutex thrashing.
 #[cfg_attr(test, allow(dead_code))]
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    if stream.is_empty() {
+        return (0, false);
+    }
+    // SAFETY: `list` is this recording's uniquely-owned backing `Box<List>`,
+    // live for the entire chunk with no concurrent thread mutating it.
+    unsafe { super::with_chunk_state_lock(list, || translate_inner(list, stream, left)) }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn translate_inner(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {

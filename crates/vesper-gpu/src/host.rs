@@ -599,15 +599,23 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VESPER_SWEEP=0` keeps everything, as before.
-fn sweep() {
-    // The in-place probe and census, if asked for (`VESPER_INPLACE_PROBE`).
-    crate::inplace::tick();
+/// Whether periodic idle-memory reclamation is enabled (`VESPER_SWEEP=0`: off).
+fn sweep_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VESPER_SWEEP").is_none_or(|v| v != "0")) {
+    *ON.get_or_init(|| std::env::var_os("VESPER_SWEEP").is_none_or(|v| v != "0"))
+}
+
+/// Triggers [`sweep_now`] on a low-priority background thread at most once a
+/// second, so `vesper-submit` never stalls on idle reclamation or waits for
+/// in-flight submissions to settle. Every object reclaimed inside [`sweep_now`]
+/// is either already idle/rested or retired fence-safely through [`retire`].
+fn sweep_async() {
+    use std::sync::mpsc::{SyncSender, sync_channel};
+    // The in-place probe and census, if asked for (`VESPER_INPLACE_PROBE`).
+    if crate::inplace::level() > 0 || crate::inplace::probe_level() > 0 {
+        crate::inplace::tick();
+    }
+    if !sweep_enabled() {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -620,13 +628,47 @@ fn sweep() {
     {
         return;
     }
+    static TX: OnceLock<Option<SyncSender<()>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("vesper-sweep".into())
+            .spawn(move || {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: lowers only this background sweep thread's priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                while rx.recv().is_ok() {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sweep_now));
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match tx {
+        Some(tx) => {
+            // Coalesce overlapping ticks while a sweep is already pending/running.
+            let _ = tx.try_send(());
+        }
+        None => sweep_now(),
+    }
+}
+
+/// Lets go of idle pools and GPU copies nothing names any more (copies of
+/// windows of title memory, staging buffers, host copies of textures the
+/// title fills). Runs asynchronously on `vesper-sweep`.
+fn sweep_now() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     let host_pressure = crate::residency::refresh();
     if host_pressure {
         trim_spare_chunks();
     }
-    if host_pressure || crate::residency::limited_host_ram() {
+    if host_pressure
+        || crate::residency::limited_host_ram()
+        || ALIVE[0].load(Ordering::Relaxed) > BURY_LAG_ALIVE_LISTS
+    {
         crate::list::trim();
         send::trim();
         crate::shadow::trim_snapshots();
@@ -710,18 +752,48 @@ pub(crate) fn frames_ahead() -> usize {
 /// Background reaper worker offloading list resets & COM destruction (`VESPER_REAPER`).
 static REAPER: OnceLock<Option<std::sync::mpsc::Sender<reaper::Reaped<Retired>>>> = OnceLock::new();
 
+/// Alive host-list count above which [`bury_lag`] tightens so completed
+/// command allocators recycle promptly instead of pinning gigabytes of RAM.
+const BURY_LAG_ALIVE_LISTS: u64 = 384;
+
+fn effective_bury_lag(base: u64, explicit: bool, pressured: bool, critical: bool, alive_lists: u64) -> u64 {
+    if explicit {
+        base
+    } else if pressured || critical || alive_lists > BURY_LAG_ALIVE_LISTS {
+        base.min(4)
+    } else {
+        base
+    }
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VESPER_DEFER_FREE_FRAMES=0`: not.
+/// Under RAM pressure or command-allocator bloat (> 384 alive lists), tightens
+/// down to 4 submissions unless explicitly overridden.
 fn bury_lag() -> u64 {
-    static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
-        let default = config::current().bury_lag.min(if crate::residency::limited_host_ram() { 16 } else { 64 });
-        std::env::var("VESPER_DEFER_FREE_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    })
+    static BASE: OnceLock<(u64, bool)> = OnceLock::new();
+    let &(base, explicit) = BASE.get_or_init(|| {
+        match std::env::var("VESPER_DEFER_FREE_FRAMES").ok().and_then(|v| v.parse().ok()) {
+            Some(v) => (v, true),
+            None => {
+                let default = config::current()
+                    .bury_lag
+                    .min(if crate::residency::limited_host_ram() { 16 } else { 64 });
+                (default, false)
+            }
+        }
+    });
+    effective_bury_lag(
+        base,
+        explicit,
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+        ALIVE[0].load(Ordering::Relaxed),
+    )
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]).
@@ -899,12 +971,19 @@ fn stood(since: std::time::Instant) {
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+/// A fence/value pair already signalled on `Host::queue` that [`CardClock`]
+/// monitors without emitting a redundant `queue.Signal()` per submission.
+enum ClockTarget {
+    Main(u64),
+    Other(ID3D12Fence, u64),
+}
+
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
-    fence: ID3D12Fence,
-    /// Signals sent so far; and, while the card has reached the last of
-    /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    main: ID3D12Fence,
+    /// Signals noted so far, the latest signalled target, and, while the card
+    /// has reached the last of them, since when and what [`worked`] said then.
+    state: Mutex<(u64, Option<ClockTarget>, Option<(std::time::Instant, u64)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -922,23 +1001,31 @@ fn card_clock_watch(clock: &'static CardClock) {
     };
     let mut seen = 0;
     loop {
-        let target = {
+        let (seq, target) = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             while state.0 == seen {
                 state = clock.sent.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.0
+            let seq = state.0;
+            let target = match state.1.as_ref() {
+                Some(ClockTarget::Main(v)) => Some((clock.main.clone(), *v)),
+                Some(ClockTarget::Other(f, v)) => Some((f.clone(), *v)),
+                None => None,
+            };
+            (seq, target)
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+        if let Some((fence, value)) = target {
+            // SAFETY: a live fence already signalled on our queue, and this thread's event.
+            unsafe {
+                if fence.SetEventOnCompletion(value, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
             }
         }
-        seen = target;
+        seen = seq;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+        if state.0 == seq && state.2.is_none() {
+            state.2 = Some((std::time::Instant::now(), worked()));
         }
     }
 }
@@ -3701,23 +3788,53 @@ fn joins_asked() -> (usize, usize) {
     (parts, lists)
 }
 
+/// Appends the ranges written by `lists` (declared shader writes,
+/// bottom-of-pipe writes, and read-back buffers) into the sorted, merged
+/// range set `out`, locking each list's deferred state once without cloning
+/// `Arc<Shadow>`s.
+pub(crate) fn join_written(lists: &[&HostList], out: &mut Vec<(usize, usize)>) {
+    let mut raw = Vec::new();
+    for list in lists {
+        let deferred = list.deferred();
+        for step in &deferred.copies {
+            if let Step::GpuWrite(_, address, len) = step {
+                raw.push((*address, *address + *len));
+            }
+        }
+        raw.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        raw.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            (at, at + rows.saturating_sub(1) * pitch + row)
+        }));
+    }
+    if !raw.is_empty() {
+        join_ranges(out, raw);
+    }
+}
+
+/// Whether `next` changes no title memory on the CPU (`Step::Copy`, `Step::Run`)
+/// that prevents joining it behind earlier parts.
+pub(crate) fn joinable_next(next: &[&HostList]) -> bool {
+    !next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_))))
+}
+
+/// Whether the part `next` can be prepared together with earlier parts whose
+/// merged written ranges are `written`.
+pub(crate) fn joinable_with(written: &[(usize, usize)], next: &[&HostList]) -> bool {
+    joinable_next(next) && blocked_by(written, next, false).is_none()
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
+#[allow(dead_code)]
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if !joinable_next(next) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
-    for list in &ahead {
-        let deferred = list.deferred();
-        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
-    }
     let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
+    join_written(&ahead, &mut joined);
     blocked_by(&joined, next, false).is_none()
 }
 
@@ -4331,7 +4448,22 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{BURY_LAG_ALIVE_LISTS, continues, effective_bury_lag, join_ranges, touches};
+
+    #[test]
+    fn bury_lag_tightens_under_pressure_and_allocator_bloat() {
+        // Explicit user override (`VESPER_DEFER_FREE_FRAMES`) is always respected.
+        assert_eq!(effective_bury_lag(0, true, true, true, 1000), 0);
+        assert_eq!(effective_bury_lag(16, true, true, true, 1000), 16);
+        // Calm & low alive lists: keeps base lag.
+        assert_eq!(effective_bury_lag(8, false, false, false, 200), 8);
+        assert_eq!(effective_bury_lag(16, false, false, false, BURY_LAG_ALIVE_LISTS), 16);
+        // Host RAM pressure, critical commit, or > 384 alive lists: drops to 4.
+        assert_eq!(effective_bury_lag(8, false, true, false, 100), 4);
+        assert_eq!(effective_bury_lag(16, false, false, true, 100), 4);
+        assert_eq!(effective_bury_lag(16, false, false, false, BURY_LAG_ALIVE_LISTS + 1), 4);
+        assert_eq!(effective_bury_lag(2, false, true, false, 900), 2);
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -4803,16 +4935,15 @@ impl Host {
     }
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
+    /// Shares `self.fence` so normal submissions need no second `queue.Signal`.
     fn card_clock(&self) -> Option<&'static CardClock> {
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
             .get_or_init(|| {
-                // SAFETY: a plain fence on our device.
-                let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
                 Some(CardClock {
-                    fence,
-                    state: Mutex::new((0, None)),
+                    main: self.fence.clone(),
+                    state: Mutex::new((0, None, None)),
                     sent: std::sync::Condvar::new(),
                 })
             })
@@ -4825,23 +4956,32 @@ impl Host {
         Some(clock)
     }
 
-    /// Lists of ours just went to the queue: the clock's signal goes
-    /// behind them, and an idle stretch of the card, if one was under way,
-    /// ends here ([`CARD_CLOCK_US`]).
-    fn card_sent(&self) {
+    /// Lists of ours just went to the queue with `target` already signalled
+    /// behind them: an idle stretch of the card, if one was under way, ends
+    /// here ([`CARD_CLOCK_US`]).
+    fn card_sent_target(&self, target: ClockTarget) {
         let Some(clock) = self.card_clock() else {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
-        if let Some((since, worked_then)) = state.1.take() {
+        state.1 = Some(target);
+        if let Some((since, worked_then)) = state.2.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         drop(state);
         clock.sent.notify_one();
+    }
+
+    /// Notes a submission already signalled on `self.fence` at `value`.
+    fn card_sent_main(&self, value: u64) {
+        self.card_sent_target(ClockTarget::Main(value));
+    }
+
+    /// Notes a direct-queue submission already signalled on `fence` at `value`.
+    fn card_sent_on(&self, fence: &ID3D12Fence, value: u64) {
+        self.card_sent_target(ClockTarget::Other(fence.clone(), value));
     }
 
     fn card_differs() -> &'static OnceLock<(usize, usize)> {
@@ -5619,8 +5759,8 @@ impl Host {
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
-                self.card_sent();
                 self.queue.Signal(&fence, sent)?;
+                self.card_sent_on(&fence, sent);
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
@@ -5938,9 +6078,9 @@ impl Host {
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    self.card_sent_main(*submitted);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -6357,8 +6497,8 @@ impl Host {
     /// still held.
     ///
     /// `parts`: the lists of `runs` at which another part begins
-    /// ([`joins`]): those go to the queue in calls of their own, one after the
-    /// other, as they would have.
+    /// ([`joins`]): used by [`Batch::refresh_front`] to respect inter-part
+    /// write boundaries while the joined lists submit in one batch.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -6421,27 +6561,22 @@ impl Host {
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            if upcheck::on() {
+        // Idle reclamation runs asynchronously on `vesper-sweep` (all reclaimed
+        // objects are already idle/rested or retired fence-safely via `retire`),
+        // so `vesper-submit` never stalls on a periodic synchronous `settle`.
+        // Only the opt-in `VESPER_UPCOPY_CHECK=1` diagnostic requires GPU rest.
+        static UPCHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if upcheck::on() {
+            if !behind {
                 upcheck::at_rest(self);
-            }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
+                UPCHECKED.store(now_ms(), Ordering::Relaxed);
+            } else if late_free_present() && now_ms() > UPCHECKED.load(Ordering::Relaxed) + 1500 {
+                self.settle(&mut submitted, WHY_SYNC);
                 upcheck::at_rest(self);
+                UPCHECKED.store(now_ms(), Ordering::Relaxed);
             }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        sweep_async();
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
@@ -6455,8 +6590,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
         // Diagnostics: where each list of `lists` starts and what it is, for
         // a timing run to time each on its own (`VESPER_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
@@ -6569,7 +6702,6 @@ impl Host {
             for (run, (mid_prelude, main_cmd)) in per_run_lists.into_iter().enumerate() {
                 #[cfg(not(feature = "diagnostics"))]
                 let _ = run;
-                firsts.push(lists.len());
                 if let Some(p) = mid_prelude {
                     #[cfg(feature = "diagnostics")]
                     marks.push((lists.len(), crate::copystat::Timed::Prelude));
@@ -6589,7 +6721,6 @@ impl Host {
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
             for (_run, list) in runs.iter().enumerate() {
                 let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
-                firsts.push(lists.len());
                 if let Some(prelude) = list.prelude(&uploads) {
                     #[cfg(feature = "diagnostics")]
                     marks.push((lists.len(), crate::copystat::Timed::Prelude));
@@ -6654,7 +6785,6 @@ impl Host {
                 marks.iter_mut().for_each(|m| m.0 += 1);
                 marks.insert(0, (0, crate::copystat::Timed::Other));
             }
-            firsts.iter_mut().for_each(|first| *first += 1);
         }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -6689,7 +6819,6 @@ impl Host {
             marks.insert(0, (0, crate::copystat::Timed::Other));
             marks.push((lists.len(), crate::copystat::Timed::Other));
             lists.push(Some(behind));
-            firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
@@ -6699,15 +6828,14 @@ impl Host {
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // Joined parts have no intervening queue signals or waits (taken-along
+            // signals follow the flight, and taken-along waits are already met or
+            // satisfied in queue order), so submit all lists in a single call.
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                if !lists.is_empty() {
+                    self.queue.ExecuteCommandLists(&lists);
                 }
                 drop(card_order.take());
                 self.queue.Signal(&self.fence, *submitted)
@@ -6715,7 +6843,9 @@ impl Host {
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
+            if signalled.is_ok() {
+                self.card_sent_main(*submitted);
+            }
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
@@ -6779,10 +6909,11 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 drop(card_order.take());
-                self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                if signalled.is_ok() {
+                    self.card_sent_main(*submitted);
+                }
+                let waited = signalled
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
@@ -6832,7 +6963,6 @@ impl Host {
             }
             let _ = (_i, started);
         }
-        let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();

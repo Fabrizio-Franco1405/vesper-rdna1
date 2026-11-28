@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1409,18 +1408,19 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let mut packed = ScratchBuf::take(&INTERMEDIATE_SCRATCH, request.intermediate_size as usize);
+        let n = inflate(source.as_slice(), packed.as_mut_slice()).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
-        Cow::Owned(packed)
+        drop(source);
+        SourceBuf::Scratch(packed)
     } else {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => bcpack::decode(bc, source.as_slice(), out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(source.as_slice(), out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1429,6 +1429,101 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// Maximum capacity retained per thread-local DirectStorage scratch buffer
+/// (4 MiB): large one-off requests still allocate, then release their backing
+/// storage on drop so bursts never stay pinned on worker threads.
+const SCRATCH_KEEP_MAX: usize = 4 << 20;
+
+thread_local! {
+    static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static INTERMEDIATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DEST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Panic-safe RAII guard borrowing a thread-local scratch `Vec<u8>`.
+struct ScratchBuf {
+    buf: Vec<u8>,
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+}
+
+impl ScratchBuf {
+    fn take(
+        slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+        len: usize,
+    ) -> Self {
+        if len > SCRATCH_KEEP_MAX {
+            return Self {
+                buf: vec![0; len],
+                slot,
+            };
+        }
+        let mut buf = slot
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut guard| std::mem::take(&mut *guard))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if len > buf.capacity() {
+            let target = len.next_power_of_two().min(SCRATCH_KEEP_MAX);
+            buf.reserve_exact(target - buf.len());
+        }
+        buf.resize(len, 0);
+        Self { buf, slot }
+    }
+
+    fn take_zeroed(
+        slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+        len: usize,
+    ) -> Self {
+        let mut scratch = Self::take(slot, len);
+        scratch.buf.fill(0);
+        scratch
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.buf.truncate(len);
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() > SCRATCH_KEEP_MAX {
+            return;
+        }
+        let _ = self.slot.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.capacity() < buf.capacity()
+            {
+                *slot = buf;
+            }
+        });
+    }
+}
+
+enum SourceBuf {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl SourceBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(scratch) => scratch.as_slice(),
+        }
+    }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1519,17 +1614,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a reused thread-local scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBuf, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBuf::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = ScratchBuf::take(&SOURCE_SCRATCH, size);
+    read_into(request, bytes.as_mut_slice())?;
+    Ok(SourceBuf::Scratch(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -1655,8 +1750,8 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    let mut data = ScratchBuf::take_zeroed(&DEST_SCRATCH, len);
+    let n = fill(data.as_mut_slice())?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VESPER_DSTORAGE_RETRIES`, default 12,
@@ -1665,12 +1760,12 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VESPER_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = super::xmem::write_physical(pages, offset, &data.as_slice()[..n]);
     let mut tries = 0;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = super::xmem::write_physical(pages, offset, &data.as_slice()[..n]);
     }
     if written {
         super::xmem::pages_written(pages, offset, n);
@@ -2550,5 +2645,43 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn scratch_buffers_reuse_and_cap_capacity() {
+        thread_local! {
+            static TEST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // First allocation warms the thread-local slot to 64 KiB.
+        let first_ptr = {
+            let mut s = ScratchBuf::take(&TEST_SCRATCH, 40_000);
+            assert_eq!(s.as_slice().len(), 40_000);
+            s.as_mut_slice().fill(0xAB);
+            s.as_slice().as_ptr()
+        };
+        // Second smaller request reuses the exact same backing allocation.
+        {
+            let s = ScratchBuf::take(&TEST_SCRATCH, 16_000);
+            assert_eq!(s.as_slice().len(), 16_000);
+            assert_eq!(s.as_slice().as_ptr(), first_ptr);
+        }
+        // `take_zeroed` reuses the same allocation and zeroes all bytes.
+        {
+            let s = ScratchBuf::take_zeroed(&TEST_SCRATCH, 32_000);
+            assert_eq!(s.as_slice().as_ptr(), first_ptr);
+            assert!(s.as_slice().iter().all(|&b| b == 0));
+        }
+        // A burst above `SCRATCH_KEEP_MAX` allocates on demand, releases on
+        // drop, and leaves the warm cached slot untouched.
+        {
+            let big = ScratchBuf::take(&TEST_SCRATCH, SCRATCH_KEEP_MAX + 4096);
+            assert_eq!(big.as_slice().len(), SCRATCH_KEEP_MAX + 4096);
+            assert_ne!(big.as_slice().as_ptr(), first_ptr);
+        }
+        TEST_SCRATCH.with(|cell| {
+            let slot = cell.borrow();
+            assert!(slot.capacity() <= SCRATCH_KEEP_MAX);
+            assert_eq!(slot.as_ptr(), first_ptr);
+        });
     }
 }

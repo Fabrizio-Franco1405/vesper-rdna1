@@ -103,7 +103,7 @@ fn default_tex_stage_ms() -> u64 {
     std::env::var("VESPER_TEXTURE_STAGE_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(250)
+        .unwrap_or(4)
         .clamp(4, 500)
 }
 
@@ -148,7 +148,7 @@ fn tex_catchup_cell() -> &'static AtomicBool {
     })
 }
 
-/// Whether backlog `>= 1024` due slots trigger 3x staging bursts (`VESPER_TEXTURE_CATCHUP`).
+/// Whether backlog `>= 1024` due slots trigger capped staging catch-up bursts (`VESPER_TEXTURE_CATCHUP`).
 pub fn tex_catchup() -> bool {
     tex_catchup_cell().load(Relaxed)
 }
