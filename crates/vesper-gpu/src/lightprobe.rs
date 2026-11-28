@@ -83,6 +83,55 @@ fn file() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
     .as_ref()
 }
 
+/// Whether scene-aware exposure clamping on `PS_CalculateExposure` is active
+/// (`VESPER_EXPOSURE_CLAMP=0` disables; default on).
+#[allow(dead_code)]
+pub(crate) fn exposure_clamp_on() -> bool {
+    crate::ambient::exposure_clamp_on()
+}
+
+/// Configured maximum outdoor EV ceiling from `VESPER_EXPOSURE_MAX_EV_X10`
+/// (default `65` = `-6.5` EV; `0` disables ceiling).
+#[allow(dead_code)]
+pub(crate) fn exposure_max_ev() -> Option<f32> {
+    static MAX_EV: OnceLock<Option<f32>> = OnceLock::new();
+    *MAX_EV.get_or_init(|| {
+        let raw = std::env::var("VESPER_EXPOSURE_MAX_EV_X10")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(65);
+        (raw > 0).then(|| -((raw as f32) / 10.0))
+    })
+}
+
+/// Configured outdoor relative exposure bias from `VESPER_EXPOSURE_BIAS_X10`
+/// (default `0.0` EV, clamped to `[-10.0, 10.0]`).
+#[allow(dead_code)]
+pub(crate) fn exposure_bias_ev() -> f32 {
+    static BIAS_EV: OnceLock<f32> = OnceLock::new();
+    *BIAS_EV.get_or_init(|| {
+        std::env::var("VESPER_EXPOSURE_BIAS_X10")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map_or(0.0, |v| (v.clamp(-100, 100) as f32) / 10.0)
+    })
+}
+
+/// Applies the scene-aware `CLAMP_EXP` pass to `PS_CalculateExposure`'s 1x1
+/// `RGBA32F` render target when `VESPER_EXPOSURE_CLAMP` is enabled.
+#[allow(dead_code)]
+pub(crate) fn clamp_exposure(list: &HostList, target: &ID3D12Resource) -> bool {
+    if !exposure_clamp_on() {
+        return false;
+    }
+    let max_ev = exposure_max_ev();
+    let bias_ev = exposure_bias_ev();
+    if max_ev.is_none() && bias_ev == 0.0 {
+        return false;
+    }
+    crate::ambient::clamp_exposure_1x1(list, target, max_ev.unwrap_or(0.0), bias_ev)
+}
+
 /// Whether the probe is on.
 pub(crate) fn on() -> bool {
     file().is_some()
@@ -297,6 +346,9 @@ mod tests {
         assert_eq!(role(b"..PS_CalculateExposure_396dfccc_Wrapped.."), Some(Role::Exposure));
         assert_eq!(role(b"avgLuminanceCompute:ComputeLuxCompressionInfoSmooth_5b8554dd"), lux_on().then_some(Role::Lux));
         assert_eq!(role(b"PS_SetExposurePrevious"), None);
+        assert!(exposure_clamp_on());
+        assert_eq!(exposure_max_ev(), Some(-6.5));
+        assert_eq!(exposure_bias_ev(), 0.0);
     }
 
     /// The passes compile with the system's compiler.

@@ -13,6 +13,31 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+#[cfg(test)]
+thread_local! {
+    /// Test hook for [`mesh_payload_bytes`].
+    pub(crate) static MESH_LAUNCH_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes of payload every translated mesh shader declares and never
+/// reads: 4 unless `VESPER_MESH_LAUNCH=0` (none then, as before).
+pub fn mesh_payload_bytes() -> u32 {
+    #[cfg(test)]
+    if let Some(on) = MESH_LAUNCH_HERE.get() {
+        return if on { 4 } else { 0 };
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("VESPER_MESH_LAUNCH").is_none_or(|v| v != "0")) {
+        4
+    } else {
+        0
+    }
+}
+
+/// The register space the host's amplification shader binds in (`b0`,
+/// `t0`, `u0`): no translated shader binds there.
+pub const LAUNCH_SPACE: u32 = 9;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -41,8 +66,16 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// Read by a program that takes the address out of a descriptor it picks
 /// at a computed index and walks the memory behind it.
 pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
-/// Bytes of the whole [`SLOT_STRIDES`] buffer.
+/// Bytes of the whole [`SLOT_STRIDES`] buffer (strides + view addresses).
 pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+/// Where the element counts table begins in [`SLOT_STRIDES`] /
+/// [`SLOT_TABLE_STRIDES`] (bytes): one dword per slot (`VIEW_COUNTS / 4` dwords in).
+pub const VIEW_COUNTS: u32 = SLOT_STRIDES_BYTES;
+/// Total bytes including [`VIEW_COUNTS`].
+pub const SLOT_STRIDES_ALL_BYTES: u32 = VIEW_COUNTS + SLOT_STRIDES_COUNT * 4;
+/// Root SRV slot in [`ROOT_CBV_SPACE`] for per-table buffer strides and counts
+/// (avoids [`SLOT_MEMORY_VAS`] at 252).
+pub const SLOT_TABLE_STRIDES: u8 = 251;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -263,6 +296,10 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Root UAV slots through which an emitted operation may write.
+    pub written_root_uavs: Vec<u8>,
+    /// A translated store or atomic can write through the guest page directory.
+    pub writes_guest_memory: bool,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -320,6 +357,8 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            written_root_uavs: Vec::new(),
+            writes_guest_memory: false,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -353,6 +392,16 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        // Raw root UAVs are also legal inputs. Only a read through a handle
+        // is known to leave it unchanged; any other use, including atomics,
+        // is treated conservatively.
+        if !matches!(opcode, 68 | 72 | 139) // BufferLoad, GetDimensions, RawBufferLoad
+            && let Some(first) = args.first()
+            && let Some(&(slot, _)) = self.root_uavs.iter().find(|(_, h)| h == first)
+            && !self.written_root_uavs.contains(&slot)
+        {
+            self.written_root_uavs.push(slot);
+        }
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -909,7 +958,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        mesh_payload_bytes(),
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];

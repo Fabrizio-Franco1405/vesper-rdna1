@@ -765,6 +765,45 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+/// Whether [`ask_ahead_held`] bounds merged watch runs to a single
+/// `VirtualAlloc` reservation (`VESPER_WATCH_RESERVATION`, default on) so
+/// `GetWriteWatch` never crosses a reservation edge and fails.
+fn watch_reservation() -> bool {
+    crate::toggled!("VESPER_WATCH_RESERVATION")
+}
+
+/// Page bounds `(first_page, last_page)` of the `VirtualAlloc` reservation
+/// containing `at`, or `None` if `at` is unreserved.
+fn reservation(at: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer of exact size.
+    if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0
+        || info.State == MEM_FREE
+        || info.AllocationBase.is_null()
+    {
+        return None;
+    }
+    let base = info.AllocationBase as usize;
+    let mut end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    while end > at {
+        let mut next: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer of exact size.
+        if unsafe { VirtualQuery(end as *const _, &mut next, size_of_val(&next)) } == 0
+            || next.State == MEM_FREE
+            || next.AllocationBase != info.AllocationBase
+        {
+            break;
+        }
+        let step = (next.BaseAddress as usize).saturating_add(next.RegionSize);
+        if step <= end {
+            break;
+        }
+        end = step;
+    }
+    Some((base / PAGE, end / PAGE))
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -796,15 +835,22 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let run_max = if spread() { (32 << 20) / PAGE } else { AHEAD_MAX };
+    let res_aware = watch_reservation();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        let res = if res_aware { reservation(first * PAGE) } else { None };
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= run_max
+            && res.is_none_or(|(rb, re)| {
+                pieces[k].0 >= rb
+                    && pieces[k].1 <= re
+                    && reservation(pieces[k].0 * PAGE) == Some((rb, re))
+            })
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -1276,6 +1322,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    crate::shadow::gpu_only::note_cpu_read(start as u64, end.saturating_sub(start) as u64);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -5995,5 +6042,50 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    #[test]
+    fn adjacent_reservations_keep_distinct_bounds_and_multi_commit_stays_one() {
+        assert!(watch_reservation());
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: test-owned VirtualAlloc reservations released before returning.
+        unsafe {
+            let res_a = VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            let res_b = VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(res_a, 0);
+            assert_ne!(res_b, 0);
+
+            // Commit two non-adjacent regions [0..1) and [2..4) inside res_a.
+            assert!(!VirtualAlloc(res_a as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(!VirtualAlloc((res_a + 2 * PAGE) as *const _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+
+            let ra = reservation(res_a).expect("res_a");
+            let rb = reservation(res_b).expect("res_b");
+            assert_eq!(ra.0, res_a / PAGE);
+            assert_eq!(ra.1, res_a / PAGE + 4);
+            assert_eq!(reservation(res_a + 2 * PAGE), Some(ra));
+            assert_eq!(rb.0, res_b / PAGE);
+            assert_eq!(rb.1, res_b / PAGE + 2);
+            assert_ne!(ra, rb);
+
+            VirtualFree(res_a as *mut _, 0, MEM_RELEASE);
+            VirtualFree(res_b as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

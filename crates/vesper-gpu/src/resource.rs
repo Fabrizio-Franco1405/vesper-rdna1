@@ -1193,6 +1193,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Non-empty when created via `ID3D12Device10::CreateCommittedResource3`
+    /// with D3D12 Relaxed Format Casting (`R32_* <-> R9G9B9E5_SHAREDEXP`):
+    /// every view format in this list can bind directly without an alias copy.
+    castable: &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1497,6 +1501,49 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Title textures given a host copy (most still have it), by address: what
+/// [`let_go_idle`] and the memory census walk (`VESPER_HOSTED_WALK=0` falls
+/// back to scanning every texture in [`TEXTURES`]).
+#[cfg(windows)]
+static HOSTED: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Textures given a host copy since the last [`walked`] pass.
+#[cfg(windows)]
+static HOSTED_NEW: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn hosted_walk() -> bool {
+    crate::toggled!("VESPER_HOSTED_WALK")
+}
+
+#[cfg(windows)]
+pub(crate) fn textures_alive() -> usize {
+    textures().len()
+}
+
+#[cfg(windows)]
+fn walked() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    if !hosted_walk() {
+        return textures();
+    }
+    let mut hosted = HOSTED.lock().unwrap_or_else(|e| e.into_inner());
+    let new = std::mem::take(&mut *HOSTED_NEW.lock().unwrap_or_else(|e| e.into_inner()));
+    hosted.extend(new);
+    hosted
+}
+
+/// Since the start: host copies [`let_go_idle`] let go because their title
+/// memory was unmapped (`VESPER_DEAD_SWEEP`), and their bytes.
+#[cfg(windows)]
+pub(crate) static DEAD_GONE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+fn dead_sweep() -> bool {
+    crate::toggled!("VESPER_DEAD_SWEEP")
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -1526,17 +1573,177 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VESPER_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
-    use std::sync::atomic::Ordering::Relaxed;
+fn alias_copy_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VESPER_ALIAS_COPY").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VESPER_ALIAS_COPY").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn alias_copy_whole() -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var_os("VESPER_ALIAS_COPY").is_none_or(|v| v != "1"))
+}
+
+#[cfg(windows)]
+fn relaxed_cast_enabled() -> bool {
+    crate::toggled!("VESPER_RELAXED_CAST")
+}
+
+/// Whether `device` supports `D3D12_FEATURE_DATA_D3D12_OPTIONS12::RelaxedFormatCastingSupported`
+/// and exposes `ID3D12Device10` (`CreateCommittedResource3`).
+#[cfg(windows)]
+fn device_supports_relaxed_casting(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: plain feature query into our own initialized struct.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .is_ok();
+    ok && options.RelaxedFormatCastingSupported.as_bool() && device.cast::<ID3D12Device10>().is_ok()
+}
+
+/// Whether D3D12 Relaxed Format Casting is enabled (`VESPER_RELAXED_CAST`,
+/// default on) and supported by `device`.
+#[cfg(windows)]
+pub(crate) fn relaxed_casting_supported(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> bool {
+    if !relaxed_cast_enabled() {
+        return false;
+    }
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let supported = device_supports_relaxed_casting(device);
+        tracing::info!(supported, "D3D12 relaxed format casting (VESPER_RELAXED_CAST)");
+        supported
+    })
+}
+
+/// Castable view formats for normalized host texture description `desc`:
+/// permits `R9G9B9E5_SHAREDEXP` SRVs to bind directly on `R32_*` UAV textures.
+#[cfg(windows)]
+fn castable_formats_for(
+    desc: &ResourceDesc,
+) -> &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT] {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    const DENY_SHADER_RESOURCE: u32 = 8;
+    const R32_CASTABLE: &[DXGI_FORMAT] = &[
+        DXGI_FORMAT_R32_UINT,
+        DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R32_SINT,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    ];
+    if desc.dimension == BUFFER
+        || desc.sample_count > 1
+        || desc.flags & UNORDERED == 0
+        || desc.flags & (DEPTH | DENY_SHADER_RESOURCE) != 0
     {
+        return &[];
+    }
+    match desc.format {
+        // R32_TYPELESS (39), R32_FLOAT (41), R32_UINT (42), R32_SINT (43)
+        39 | 41 | 42 | 43 => R32_CASTABLE,
+        _ => &[],
+    }
+}
+
+/// For a placed texture SRV at `address` with title resource description `desc`
+/// and `view_format` (0 = placed resource's own format), returns the live
+/// host-written target resource at `address` if its geometry matches and its
+/// host copy supports relaxed format casting to that SRV format.
+#[cfg(windows)]
+pub(crate) fn relaxed_alias_target(
+    address: u64,
+    desc: &[u32; 14],
+    view_format: u32,
+) -> Option<This> {
+    if address == 0 || !alias_copy_on() || !relaxed_cast_enabled() {
         return None;
     }
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VESPER_ALIAS_COPY").is_none_or(|v| v != "1"));
+    let host = crate::host::host()?;
+    if !relaxed_casting_supported(&host.device) {
+        return None;
+    }
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let whole = alias_copy_whole();
+    let one = |d: &ResourceDesc| {
+        d.dimension != BUFFER
+            && d.mip_levels >= 1
+            && d.depth_or_array_size >= 1
+            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
+            && d.sample_count <= 1
+    };
+    if !fills(&d) || !one(&d) {
+        return None;
+    }
+    let fmt = pc_format(if view_format != 0 { view_format } else { d.format });
+    let (other, o_fmt) = {
+        const DEPTH: u32 = 0x2;
+        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let other = *targets.get(&address)? as This;
+        let o = resource(other);
+        let same = one(&o.desc)
+            && o.desc.dimension == d.dimension
+            && o.desc.width == d.width
+            && o.desc.height == d.height
+            && o.desc.mip_levels == d.mip_levels
+            && o.desc.depth_or_array_size == d.depth_or_array_size
+            && o.desc.flags & DEPTH == 0
+            && target_format(o.desc.format) == o.desc.format
+            && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(d.format));
+        if !same {
+            return None;
+        }
+        let copy = host_copy(other)?;
+        if !copy.can_cast(fmt) {
+            return None;
+        }
+        (other, o.desc.format)
+    };
+    static LOGGED: std::sync::Mutex<std::collections::BTreeSet<[u32; 6]>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let key = [
+        d.width as u32,
+        d.height,
+        u32::from(d.depth_or_array_size),
+        u32::from(d.mip_levels),
+        o_fmt,
+        fmt,
+    ];
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if logged.len() < 64 && logged.insert(key) {
+        tracing::info!(
+            texture = ?other,
+            width = d.width,
+            height = d.height,
+            layers = d.depth_or_array_size,
+            mips = d.mip_levels,
+            written_as = o_fmt,
+            read_as = fmt,
+            "format-aliased view bound directly via D3D12 relaxed format casting (no alias copy)"
+        );
+    }
+    Some(other)
+}
+
+#[cfg(windows)]
+pub(crate) fn alias_of(this: This) -> Option<This> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !alias_copy_on() {
+        return None;
+    }
+    let whole = alias_copy_whole();
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
@@ -1679,7 +1886,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _, _)| t)
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1710,11 +1921,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let texture = match texture {
-            Some(texture) => Some(texture),
+        let made_texture = match texture {
+            Some(texture) => Some((texture, &[][..], false)),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
-        let Some(texture) = texture else {
+        let Some((texture, castable, initial_common)) = made_texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1730,11 +1941,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let state = if initial_common {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.castable = castable;
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -1755,6 +1971,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         r.host.has_made.store(true, Release);
+        HOSTED_NEW.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2014,8 +2231,11 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     // Textures the title fills without a host copy: never one, one let go.
     let mut without = [0u64; 2];
     {
-        let all = textures();
+        let total = if hosted_walk() { textures().len() as u64 } else { 0 };
+        let all = walked();
+        let mut walked_n = 0u64;
         for &at in all.iter() {
+            walked_n += 1;
             // SAFETY: as in `let_go_idle`.
             let r = unsafe { &*(at as *const Resource) };
             if !fills(&r.desc) {
@@ -2026,6 +2246,9 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 Some((host, _)) => copies.push((r.data() as usize, r.desc, host.backing_bytes(), host.tiled.is_some())),
                 None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
             }
+        }
+        if hosted_walk() {
+            without[0] += total.saturating_sub(walked_n);
         }
     }
     let kinds = KINDS.each_ref().map(|k| k.load(Relaxed));
@@ -2263,7 +2486,8 @@ pub(crate) fn let_go_idle() {
         EMPTY_BACKOFF.store(0, Relaxed);
     }
     let began = std::time::Instant::now();
-    let all = textures();
+    let mut all = walked();
+    let mut let_go: Vec<usize> = Vec::new();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2304,16 +2528,16 @@ pub(crate) fn let_go_idle() {
     // sweep keeps each sweep under ~0.5 ms while still reclaiming unmapped
     // textures steadily across the whole set.
     const UNMAPPED_PART: usize = 128;
-    const UNMAPPED_IDLE_MS: u64 = 10_000;
+    const UNMAPPED_IDLE_MS: u64 = 30_000;
     static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let mut unmapped_candidates: Vec<usize> = Vec::new();
-    if part == PART {
+    if part == PART && dead_sweep() {
         let ufrom = UNMAPPED_FROM.load(Relaxed);
         let mut ulooked = 0usize;
         for &at in all.range(ufrom..).take(UNMAPPED_PART) {
             ulooked += 1;
             UNMAPPED_FROM.store(if ulooked == UNMAPPED_PART { at + 1 } else { 0 }, Relaxed);
-            // SAFETY: as below, `all` holds the `TEXTURES` lock.
+            // SAFETY: as below, `all` holds the walk lock.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0
@@ -2377,9 +2601,14 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            let_go.push(at);
             let backing = host.backing_bytes();
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(backing, Relaxed);
+            if unmapped {
+                DEAD_GONE[0].fetch_add(1, Relaxed);
+                DEAD_GONE[1].fetch_add(backing, Relaxed);
+            }
             went += 1;
             bytes += backing;
             dxgi_bytes += host.bytes;
@@ -2393,6 +2622,11 @@ pub(crate) fn let_go_idle() {
             } else {
                 crate::host::retire(host);
             }
+        }
+    }
+    if hosted_walk() {
+        for at in let_go {
+            all.remove(&at);
         }
     }
     drop(all);
@@ -2442,7 +2676,7 @@ pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sy
 pub(crate) fn targets_census() -> [u64; 12] {
     use std::sync::atomic::Ordering::Relaxed;
     let mut c = [0u64; 12];
-    let all = textures();
+    let all = walked();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -2503,8 +2737,11 @@ pub(crate) fn census() -> [u64; 10] {
     const EVERY: u64 = 16;
     let mut count = [0u64; 10];
     let mut placed_filled = 0u64;
-    let all = textures();
+    let total = if hosted_walk() { textures().len() as u64 } else { 0 };
+    let all = walked();
+    let mut walked_n = 0u64;
     for &at in all.iter() {
+        walked_n += 1;
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2536,6 +2773,9 @@ pub(crate) fn census() -> [u64; 10] {
             }
         }
     }
+    if hosted_walk() {
+        count[2] += total.saturating_sub(walked_n);
+    }
     count
 }
 
@@ -2562,6 +2802,16 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 impl HostTexture {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
+    }
+
+    pub(crate) fn castable_formats(
+        &self,
+    ) -> &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT] {
+        self.castable
+    }
+
+    pub(crate) fn can_cast(&self, format: u32) -> bool {
+        self.castable.iter().any(|f| f.0 as u32 == format)
     }
 
     /// The backing counted toward the texture budget. A reserved texture
@@ -2591,6 +2841,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            castable: &[],
         }
     }
 
@@ -2618,6 +2869,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            castable: &[],
         }
     }
 }
@@ -2699,14 +2951,72 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Creates a committed texture with D3D12 Relaxed Format Casting via
+/// `ID3D12Device10::CreateCommittedResource3`, starting in
+/// `D3D12_BARRIER_LAYOUT_COMMON` (compatible with legacy transitions from `COMMON`).
+#[cfg(windows)]
+fn create_committed_castable(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    heap_flags: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS,
+    d: &ResourceDesc,
+    clear_value: Option<&[u32; 5]>,
+    castable: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+    const TARGET_OR_DEPTH: u32 = 1 | 2;
+    let device10: ID3D12Device10 = device.cast()?;
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+        Alignment: d.alignment,
+        Width: d.width,
+        Height: d.height,
+        DepthOrArraySize: d.depth_or_array_size,
+        MipLevels: d.mip_levels,
+        Format: DXGI_FORMAT(d.format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: d.sample_count,
+            Quality: d.sample_quality,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT(d.layout as i32),
+        Flags: D3D12_RESOURCE_FLAGS(d.flags as i32),
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let clear = (d.flags & TARGET_OR_DEPTH != 0)
+        .then_some(clear_value)
+        .flatten()
+        .map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: `heap`, `desc1`, `clear`, and `castable` point to valid initialized data.
+    unsafe {
+        device10.CreateCommittedResource3(
+            heap,
+            heap_flags,
+            &desc1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            clear,
+            None,
+            Some(castable),
+            &mut texture,
+        )?;
+    }
+    texture.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+}
+
 /// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
+/// without the console's layout and flags. Returns `(texture, castable_formats, initial_common)`.
 #[cfg(windows)]
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    bool,
+)> {
     host_texture_as(desc, state, clear, false)
 }
 
@@ -2718,7 +3028,11 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    bool,
+)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -2791,9 +3105,11 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some(t);
+        return Some((t, &[], false));
     }
     let mut texture: Option<ID3D12Resource> = None;
+    let mut castable: &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT] = &[];
+    let mut initial_common = false;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -2810,20 +3126,55 @@ fn host_texture_as(
             )
         }
     } else {
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
+        let wanted_castable = castable_formats_for(&d);
+        if !wanted_castable.is_empty() && relaxed_casting_supported(&host.device) {
+            match create_committed_castable(
+                &host.device,
                 &heap,
                 crate::host::not_resident(),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+                &d,
+                clear_value.as_ref(),
+                wanted_castable,
+            ) {
+                Ok(t) => {
+                    texture = Some(t);
+                    castable = wanted_castable;
+                    initial_common = true;
+                    Ok(())
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, desc = ?d, "CreateCommittedResource3 failed; falling back");
+                    // SAFETY: fallback to committed resource without relaxed casting.
+                    unsafe {
+                        host.device.CreateCommittedResource(
+                            &heap,
+                            crate::host::not_resident(),
+                            (&raw const d).cast(),
+                            D3D12_RESOURCE_STATES(
+                                crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                            ),
+                            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                            &mut texture,
+                        )
+                    }
+                }
+            }
+        } else {
+            // SAFETY: the description has the host layout (checked size, same
+            // fields); the out pointer is ours.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    crate::host::not_resident(),
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(
+                        crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                    ),
+                    // The same layout: format, then color or depth and stencil.
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    &mut texture,
+                )
+            }
         }
     };
     if let Err(e) = &made {
@@ -2843,7 +3194,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture
+    texture.map(|t| (t, castable, initial_common))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -3024,6 +3375,8 @@ impl Drop for Resource {
             crate::texback::released(address);
             crate::texlate::gone(address);
             textures().remove(&address);
+            HOSTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&address);
+            HOSTED_NEW.lock().unwrap_or_else(|e| e.into_inner()).retain(|&a| a != address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;

@@ -57,6 +57,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
 
 use crate::inplace::{Placed, cover, stretch};
+use crate::inplace::sections::{self, SectionPlaceError};
 
 const K64: u64 = 64 << 10;
 
@@ -64,23 +65,61 @@ const K64: u64 = 64 << 10;
 /// 32-bit addresses, which only that heap is.
 const LOW: u64 = 1 << 32;
 
+/// `> 4 GiB` loose-window limit for `PORT_EXPAND=2`: `< 1 MiB` loose ranges
+/// stay zero-copy in place, while `>= 1 MiB` GPU-hot ranges stay in GDDR6.
+const LOOSE_LIMIT: u64 = 1 << 20;
+
+/// Pool-A / `> 4 GiB` buffer threshold for `PORT_EXPAND=2` (`<= 32 MiB`).
+const POOL_A_LIMIT: u64 = 32 << 20;
+
 /// The most bytes of one region: its pages are locked into the PC's memory
 /// while the heap stands.
 const MOST: u64 = 512 << 20;
 
-/// `VESPER_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
-/// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
-/// anything else: off, everything as before.
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VESPER_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+/// `VESPER_PORT_EXPAND`: expanded zero-copy section placement (`2`, default).
+/// - `0`: legacy (< 4 GiB only if `VESPER_PORT_CONSTANTS=1`)
+/// - `1` / `safe`: `< 4 GiB` only
+/// - `2` / `sections`: `SEC_COMMIT` section heaps (`<= 32 MiB` Pool A / `< 1 MiB` loose)
+/// - `3` / `all`: unrestricted section heaps
+pub(crate) fn expand_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VESPER_PORT_EXPAND").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") | Some("safe") => 1,
+        Some("3") | Some("all") => 3,
+        Some("2") | Some("sections") | None => {
+            if crate::inplace::all_on() {
+                3
+            } else {
+                2
+            }
+        }
+        Some(_) => 2,
+    })
 }
 
-/// `VESPER_INPLACE_HOT`: `1` extends renderer port #1 (`VESPER_PORT_CONSTANTS=1`)
-/// to hot CPU<->GPU section-backed (`MEM_MAPPED`, non-alias) buffers above
-/// 4 GiB (`1 MiB..=64 MiB`), capped by [`hot_limit_bytes`].
+/// Hybrid GDDR6 residency (`VESPER_PORT_BUFFERS`, default on): keep large
+/// `> 4 GiB` GPU-hot UAVs in local GDDR6 VRAM while keeping `<= 32 MiB` Pool A
+/// and `< 1 MiB` upload/constant buffers zero-copy in place.
+pub(crate) fn port_buffers() -> bool {
+    crate::toggled!("VESPER_PORT_BUFFERS")
+}
+
+/// `VESPER_PORT_CONSTANTS`: renderer port #1 (`1` or default when
+/// `VESPER_PORT_EXPAND != 0`; `"0"` with `VESPER_PORT_EXPAND=0` disables it).
+pub(crate) fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VESPER_PORT_CONSTANTS")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+            || (expand_mode() > 0 && !std::env::var("VESPER_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "0"))
+    })
+}
+
+/// `VESPER_INPLACE_HOT`: `1` extends renderer port #1 to hot CPU<->GPU
+/// section-backed (`MEM_MAPPED`, non-alias) buffers above 4 GiB (`1..=64 MiB`)
+/// via private view fallback, capped by [`hot_limit_bytes`].
 pub(crate) fn hot_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     on() && *ON.get_or_init(|| std::env::var("VESPER_INPLACE_HOT").is_ok_and(|v| v.trim() == "1"))
@@ -119,11 +158,20 @@ struct Region {
     end: u64,
     heap: ID3D12Heap,
     view: Arc<MappedView>,
+    pinned: u64,
 }
 
 // SAFETY: D3D12 heaps are free-threaded and `MappedView` unmaps after `heap` drops.
 unsafe impl Send for Region {}
 unsafe impl Sync for MappedView {}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        if self.pinned > 0 {
+            crate::inplace::pinned_sub(self.pinned);
+        }
+    }
+}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 static HOT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -196,7 +244,9 @@ fn is_aliased(start: u64, len: u64) -> bool {
 }
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory, or a `> 4 GiB` hot section buffer when [`hot_on`] allows it.
+/// memory, or a `> 4 GiB` section buffer/window permitted by [`expand_mode`]
+/// or [`hot_on`].
+#[allow(dead_code)]
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && wanted_for(at, len, false)
 }
@@ -209,23 +259,59 @@ fn wanted_for(at: u64, len: u64, window: bool) -> bool {
     if end <= LOW {
         return !is_aliased(at, len);
     }
+    if at < LOW || is_aliased(at, len) {
+        return false;
+    }
+    let mode = expand_mode();
+    if window {
+        return (mode >= 2 && len < LOOSE_LIMIT) || mode >= 3;
+    }
+    if mode >= 3 {
+        return true;
+    }
+    if mode >= 2 && (!port_buffers() || len <= POOL_A_LIMIT) {
+        return true;
+    }
     hot_on()
-        && !window
-        && at >= LOW
         && ((1 << 20)..=(64 << 20)).contains(&len)
         && HOT_BYTES.load(Ordering::Relaxed).saturating_add(len) <= hot_limit_bytes()
-        && !is_aliased(at, len)
 }
 
-/// Title memory `[start, start + len)` in place, if [`wanted`] and the
-/// memory is one stretch of a section: a buffer placed in the region's
-/// heap. `None` leaves the caller to do what it did before.
+/// Title memory `[start, start + len)` in place, if [`wanted_for`] allows it:
+/// prefers `SEC_COMMIT` zero-pin section heaps (`inplace::sections`) and falls
+/// back to a mapped `Region` below 4 GiB (or when `hot_on` / `expand_mode>=3`).
+/// `None` leaves the caller to make a copy (or place large GPU-hot UAVs in GDDR6).
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    let ok = if window { on() && wanted_for(start, len, true) } else { wanted(start, len) };
-    if !ok {
+    if !on() || !wanted_for(start, len, window) {
         return None;
     }
     let host = crate::host::host()?;
+    // Try `SEC_COMMIT` section placement first (`OpenExistingHeapFromFileMapping`,
+    // 0 MB OS working-set lock).
+    match sections::place_section_for(&host.device, start, len) {
+        Ok(placed) => {
+            crate::inplace::counted(window, len);
+            let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::info!(
+                    start = format_args!("{start:#x}"),
+                    len,
+                    window,
+                    "renderer port 1: title memory in place via SEC_COMMIT section (0 MB pinned)"
+                );
+            }
+            return Some(placed);
+        }
+        Err(SectionPlaceError::Remapped) => {
+            STATS[3].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Err(SectionPlaceError::NotCommittedRun | SectionPlaceError::Host(_)) => {}
+    }
+    let allow_view_fallback = start.saturating_add(len) <= LOW || hot_on() || expand_mode() >= 3;
+    if !allow_view_fallback {
+        return None;
+    }
     match place_in(&host.device, start, len) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
@@ -274,7 +360,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, backing: Some(region.view.clone()) })
+    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, backing: Some(region.view.clone()), pinned: 0 })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -337,7 +423,11 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             if first >= LOW {
                 HOT_BYTES.fetch_add(bytes, Ordering::Relaxed);
             }
-            Ok(Region { start: first, end: first + bytes, heap, view })
+            let pinned = if first >= LOW { bytes } else { 0 };
+            if pinned > 0 {
+                crate::inplace::pinned_add(pinned);
+            }
+            Ok(Region { start: first, end: first + bytes, heap, view, pinned })
         }
         Err(e) => Err((5, format!("refused by the host: {e} ({:#x})", e.code().0))),
     }
@@ -427,13 +517,20 @@ pub(crate) fn log(frames: f64) {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let sec = sections::stats();
     tracing::info!(
-        "renderer port 1 (VESPER_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
-         (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+        "renderer port 1 (VESPER_PORT_EXPAND={}): {} regions ({} MB), {} sec heaps ({} MB), {} placed ({} MB), {} aborted remaps, {} sec evicted, \
+         {} total buffers/windows placed; per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies touching them ({:.1} KB); \
+         refused: {} not stretch, {} not committed, {} host, {} no buffer; {} regions forgotten",
+        expand_mode(),
         s[0],
         s[1] >> 20,
+        sec[0],
+        sec[1] >> 20,
+        sec[2],
+        sec[3] >> 20,
+        sec[4],
+        sec[5],
         s[2],
         per[0],
         per[1] / 1024.0,
@@ -451,19 +548,35 @@ pub(crate) fn log(frames: f64) {
 mod tests {
     use super::*;
 
-    /// Only the title's 32-bit memory is asked for.
+    /// Below 4 GiB is always wanted when `on()`, and above 4 GiB follows
+    /// the hybrid GDDR6 policy (`<= 32 MiB` Pool A, `< 1 MiB` loose).
     #[test]
     fn only_memory_below_4_gib_is_wanted_with_the_switch() {
-        // The switch is read once from the environment; tests do not set
-        // it, so nothing is wanted.
         if !on() {
             assert!(!wanted(0x3431_0000, 0x1000));
+        } else {
+            assert!(wanted(0x3431_0000, 0x1000));
         }
         let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
         assert!(!low(0xe_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
+    }
+
+    #[test]
+    fn hybrid_gddr6_policy_places_small_above_4_gib_and_excludes_aliases() {
+        assert_eq!(expand_mode(), 2);
+        assert!(port_buffers());
+        assert!(wanted_for(LOW + 0x10_0000, 512 << 10, true));
+        assert!(!wanted_for(LOW + 0x10_0000, 2 << 20, true));
+        assert!(wanted_for(LOW + 0x10_0000, 16 << 20, false));
+        assert!(!wanted_for(LOW + 0x10_0000, 64 << 20, false));
+        // Alias exclusion rejects overlapping ranges and cleans up cleanly.
+        let alias_at = (LOW + 0x4000_0000) as usize;
+        exclude_alias(alias_at, 0x2_0000);
+        assert!(!wanted_for(alias_at as u64, 0x1_0000, false));
+        assert!(wanted_for(alias_at as u64 + 0x4_0000, 0x1_0000, false));
     }
 
     /// A stretch of a reserved section, mapped as `xmem` maps physical

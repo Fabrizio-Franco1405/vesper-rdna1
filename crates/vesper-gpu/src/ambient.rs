@@ -50,6 +50,7 @@
 //! `CS_UpdateHistory` to a part of its constant); here it is before the copy
 //! the transparent materials read, to the frame's own estimate.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -99,6 +100,91 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// that holds a 2D image of their format (the opaque surfaces' resolve has it
 /// at the first, the transparent ones' at the second; a buffer at the first).
 pub(crate) const REFLECTIONS: [(u8, u32); 2] = [(1, 128), (1, 136)];
+/// Where the final reflection pass (`CS_UpdateHistory`) writes reflections
+/// (R9G9B9E5 as 32-bit integers).
+#[allow(dead_code)]
+pub(crate) const REFLECT_HISTORY: (u8, u32) = (1, 40);
+
+/// HDR scene-color / temporal-resolve / TAA2 / bloom / luminance compute
+/// passes whose 2D float UAVs are scrubbed of NaN/Inf and clamped to stop
+/// whiteout blowups (`VESPER_HDR_SCRUB`, `VESPER_HDR_SCRUB_MAX`).
+///
+/// Kept in its own module so `ambient::Role` remains exhaustive for existing
+/// `draw.rs` match arms until Step 3 integration.
+#[allow(dead_code)]
+pub(crate) mod hdr {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Role {
+        /// Scrubs NaN/Inf and hue-preservingly clamps extreme HDR outputs.
+        ScrubHdr,
+    }
+
+    /// Classifies HDR/TAA/Bloom/Volumetric compute programs for UAV scrubbing.
+    pub(crate) fn role(container: &[u8]) -> Option<Role> {
+        let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+        if has(b"CS_ApplyCombinedDeferred")
+            || has(b"CS_SceneColorTemporalResolve")
+            || has(b"CS_TAA2_Resolve")
+            || has(b"CS_BloomDownsampleKaris")
+            || has(b"CS_ComputeLuminanceBilateralGrid")
+            || has(b"CS_TransmissionVolumetrics")
+        {
+            Some(Role::ScrubHdr)
+        } else {
+            None
+        }
+    }
+}
+
+#[allow(unused_imports)]
+pub(crate) use hdr::{Role as HdrRole, role as hdr_role};
+
+/// Whether `container` is the final reflection pass (`CS_UpdateHistory`).
+#[allow(dead_code)]
+pub(crate) fn is_reflect_history(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_UpdateHistory";
+    container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// Element layout of a 2D float UAV scrubbed by [`scrub_2d`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ScrubKind {
+    /// `DXGI_FORMAT_R11G11B10_FLOAT` (26).
+    Float3,
+    /// `DXGI_FORMAT_R16G16B16A16_FLOAT` (10) or `DXGI_FORMAT_R32G32B32A32_FLOAT` (2).
+    Float4,
+    /// `DXGI_FORMAT_R32_FLOAT` (41) or `DXGI_FORMAT_R16_FLOAT` (54).
+    Float1,
+}
+
+/// Whether the HDR/TAA/Bloom UAV NaN/Inf scrubber is active
+/// (`VESPER_HDR_SCRUB=0` disables; default `1`).
+#[allow(dead_code)]
+pub(crate) fn scrub_on() -> bool {
+    crate::toggled!("VESPER_HDR_SCRUB")
+}
+
+/// Maximum HDR channel value kept by [`scrub_2d`] (`VESPER_HDR_SCRUB_MAX`;
+/// default `16.0` preserves lamps/speculars while stopping runaway whiteouts).
+#[allow(dead_code)]
+fn hdr_cap() -> f32 {
+    static CAP: OnceLock<f32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VESPER_HDR_SCRUB_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(16.0)
+    })
+}
+
+/// Whether scene-aware exposure clamping on `PS_CalculateExposure` is active
+/// (`VESPER_EXPOSURE_CLAMP=0` disables; default on).
+#[allow(dead_code)]
+pub(crate) fn exposure_clamp_on() -> bool {
+    crate::toggled!("VESPER_EXPOSURE_CLAMP")
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -573,7 +659,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#if defined(RAISE) || defined(HOLD)
+#if defined(RAISE) || defined(HOLD) || defined(REFLECT_HISTORY)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -586,6 +672,43 @@ uint pack(float3 c) {
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+#endif
+
+#ifdef REFLECT_HISTORY
+// Indoor sky-miss reflection clamp after `CS_UpdateHistory` (`(1, 40)`):
+// caps reflection luminance to `most` times the local/room ambient and shifts
+// strong sky-miss spikes indoors toward the room's tint.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_reflect(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    int2 p = int2(at.xy);
+    float3 c = unpack(light[p]);
+    if (any(isnan(c)) || any(isinf(c))) { light[p] = 0; return; }
+    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) { light[p] = 0; return; }
+    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) { light[p] = 0; return; }
+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 3;
+    float3 local = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 room = cells[CELLS].rgb;
+    float3 around;
+    if (constant > 0.0) {
+        around = float3(1.0, 0.98, 0.94) * constant;
+    } else {
+        float3 base = dot(local, LUMA) > 1e-5 ? lerp(room, local, 0.35) : room;
+        around = base * level;
+    }
+    float around_luma = max(dot(around, LUMA), 1e-4);
+    float cap = around_luma * most;
+    float has = dot(c, LUMA);
+    if (has > cap) {
+        float3 clamped = c * (cap / has);
+        // Strong spikes indoors are unoccluded outdoor sky-miss rays: shift toward the room's tint.
+        float excess = saturate((has / cap - 1.0) / 3.0);
+        float3 room_tint = around * (cap / around_luma);
+        light[p] = pack(lerp(clamped, room_tint, 0.65 * excess));
+    }
 }
 #endif
 
@@ -680,8 +803,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    if (any(isnan(was)) || any(isinf(was))) was = 0.0;
     // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float left = dot(was, LUMA);
     // Compute the upper clamp on `was` BEFORE applying `floor_level` so a
     // dark-interior floor never multiplies by `bound` (4x) to let leaked
@@ -714,6 +842,83 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+#ifdef SCRUB_F3
+RWTexture2D<float3> hdr3 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scrub_f3(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    hdr3.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 c = hdr3[at.xy];
+    if (any(isnan(c)) || any(isinf(c))) { hdr3[at.xy] = 0; return; }
+    c = max(c, 0.0);
+    float top = max(c.r, max(c.g, c.b));
+    if (most > 0.0 && top > most) c *= most / top;
+    hdr3[at.xy] = c;
+}
+#endif
+
+#ifdef SCRUB_F4
+RWTexture2D<float4> hdr4 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scrub_f4(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    hdr4.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float4 c = hdr4[at.xy];
+    float3 rgb = (any(isnan(c.rgb)) || any(isinf(c.rgb))) ? 0.0 : max(c.rgb, 0.0);
+    float a = (isnan(c.a) || isinf(c.a)) ? 0.0 : c.a;
+    float top = max(rgb.r, max(rgb.g, rgb.b));
+    if (most > 0.0 && top > most) rgb *= most / top;
+    hdr4[at.xy] = float4(rgb, a);
+}
+#endif
+
+#ifdef SCRUB_F1
+RWTexture2D<float> hdr1 : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void scrub_f1(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    hdr1.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float v = hdr1[at.xy];
+    if (isnan(v) || isinf(v) || v < 0.0) { hdr1[at.xy] = 0.0; return; }
+    if (most > 0.0 && v > most) hdr1[at.xy] = most;
+}
+#endif
+
+#ifdef CLAMP_EXP
+// Automatic scene-aware EV ceiling clamp + relative EV bias on PS_CalculateExposure's
+// 1x1 RGBA32F output (`[multiplier = 2^EV, EV, EV, 1.0]`).
+// Reads `points[CELLS]` (bound to `pass.cells[CELLS]` from `mean()`) to tell
+// dark indoor cutscenes/interiors (~0.01-0.30) apart from bright sunlit outdoor open
+// world (~1.0-3.0): indoor cutscenes stay at `constant` (-4.0 EV), while bright
+// outdoor daylight smoothly ramps to `most` (`max_ev`). Only `.r = exp2(render)`
+// receives `bias_ev` while `.gb = hist` stay unbiased.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void clamp_exp() {
+    float4 e = cells[0];
+    float ev = e.g;
+    bool bad = isnan(ev) || isinf(ev) || isnan(e.r) || isinf(e.r) || !(e.r > 0.0);
+
+    float4 room = points[CELLS];
+    bool room_ok = (fresh > 0.5) && !any(isnan(room.rgb)) && !any(isinf(room.rgb)) && (room.a > 0.0);
+    float room_luma = room_ok ? dot(room.rgb, LUMA) : 0.0;
+
+    float outdoor = smoothstep(0.30, 1.10, room_luma);
+    float eff_most = lerp(constant, most, outdoor);
+    float hist = bad ? eff_most : clamp(ev, -14.0, eff_most);
+    float render = clamp(hist + level * outdoor, -14.0, eff_most);
+    if (bad || hist != ev || render != ev) {
+        cells[0] = float4(exp2(render), hist, hist, 1.0);
+    }
+}
+#endif
 "#;
 
 /// Bytes of the cells' buffer and of the points'.
@@ -723,6 +928,7 @@ const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
+#[allow(dead_code)] // Step 3 fields (`reflect_history`, `scrub_*`, `clamp_exp`, `exp_buf`) wired in `draw.rs`.
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
@@ -732,9 +938,15 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     hold: ID3D12PipelineState,
+    reflect_history: ID3D12PipelineState,
+    scrub_f3: ID3D12PipelineState,
+    scrub_f4: ID3D12PipelineState,
+    scrub_f1: ID3D12PipelineState,
+    clamp_exp: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
+    exp_buf: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -765,6 +977,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let hold = pipeline("HOLD", s!("hold"))?;
+    let reflect_history = pipeline("REFLECT_HISTORY", s!("hold_reflect"))?;
+    let scrub_f3 = pipeline("SCRUB_F3", s!("scrub_f3"))?;
+    let scrub_f4 = pipeline("SCRUB_F4", s!("scrub_f4"))?;
+    let scrub_f1 = pipeline("SCRUB_F1", s!("scrub_f1"))?;
+    let clamp_exp = pipeline("CLAMP_EXP", s!("clamp_exp"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -775,9 +992,15 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         hold,
+        reflect_history,
+        scrub_f3,
+        scrub_f4,
+        scrub_f1,
+        clamp_exp,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
+        exp_buf: made(256)?,
     })
 }
 
@@ -928,6 +1151,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
+                LAST_RADIANCE_MS.store(crate::host::now_ms(), Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflect => {
@@ -942,6 +1166,217 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
+    }
+    true
+}
+
+static LAST_RADIANCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Clamps the final reflection pass (`CS_UpdateHistory` at `(1, 40)`) against
+/// indoor sky-miss spikes using [`reflect`] (`VESPER_AMBIENT_REFLECT`) and
+/// shifts strong spikes toward the room's tint.
+#[allow(dead_code)]
+pub(crate) fn after_reflect_history(
+    list: &HostList,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+) -> bool {
+    if !on() || reflect() == 0.0 || size[0] == 0 || size[1] == 0 {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    let (level, constant) = match set() {
+        Set::Off => return false,
+        Set::Estimate(level) => (level, 0.0f32),
+        Set::Constant(level) => (0.0, level),
+    };
+    if constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    list.keep(&pass.stats);
+    let mut words = [0u32; 17];
+    words[0] = level.to_bits();
+    words[1] = constant.to_bits();
+    words[6] = size[0];
+    words[7] = size[1];
+    words[9] = reflect().to_bits();
+    let l = &list.list;
+    // SAFETY: an open list with the view heap bound and `image` already in
+    // UNORDERED_ACCESS state from `CS_UpdateHistory`.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(2, image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        l.SetPipelineState(&pass.reflect_history);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    true
+}
+
+/// Scrubs NaN/Inf/negative values and hue-preservingly clamps extreme HDR
+/// blowups on a 2D float UAV just written by a deferred/TAA/bloom/luminance
+/// compute pass.
+#[allow(dead_code)]
+pub(crate) fn scrub_2d(
+    list: &HostList,
+    kind: ScrubKind,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+) -> bool {
+    if !scrub_on() || size[0] == 0 || size[1] == 0 {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    list.keep(&pass.stats);
+    let mut words = [0u32; 17];
+    words[6] = size[0];
+    words[7] = size[1];
+    words[9] = hdr_cap().to_bits();
+    let pso = match kind {
+        ScrubKind::Float3 => &pass.scrub_f3,
+        ScrubKind::Float4 => &pass.scrub_f4,
+        ScrubKind::Float1 => &pass.scrub_f1,
+    };
+    let l = &list.list;
+    // SAFETY: an open list with the view heap bound and `image` already in
+    // UNORDERED_ACCESS state from the compute pass that just ran.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(2, image);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        l.SetPipelineState(pso);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(l);
+    }
+    true
+}
+
+/// Scene-aware EV ceiling clamp and relative `bias_ev` on
+/// `PS_CalculateExposure`'s 1x1 `RGBA32F` render target (`[2^EV, EV, EV, 1.0]`).
+/// Uses `pass.cells[CELLS]` (`2304`, mean radiance from
+/// `CS_CacheScreenSpaceRadiance`) so indoor cutscenes stay at `-4.0` EV while
+/// bright sunlit scenes ramp to `max_ev`, applying `bias_ev` only to `.r = exp2(render)`
+/// while keeping `.gb = hist` unbiased.
+#[allow(dead_code)]
+pub(crate) fn clamp_exposure_1x1(
+    list: &HostList,
+    target: &ID3D12Resource,
+    max_ev: f32,
+    bias_ev: f32,
+) -> bool {
+    if !exposure_clamp_on() {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    list.keep(&pass.exp_buf);
+    list.keep(&pass.cells);
+    list.keep(&pass.stats);
+    let indoor_most = max_ev.max(-4.0);
+    let room_fresh = if KEPT.load(Ordering::Relaxed)
+        && crate::host::now_ms().saturating_sub(LAST_RADIANCE_MS.load(Ordering::Relaxed)) < 2000
+    {
+        1.0f32
+    } else {
+        0.0f32
+    };
+    let mut words = [0u32; 17];
+    words[0] = bias_ev.to_bits();
+    words[1] = indoor_most.to_bits();
+    words[9] = max_ev.to_bits();
+    words[13] = room_fresh.to_bits();
+    let tex_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(target.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let buf_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::ManuallyDrop::new(Some(pass.exp_buf.clone())),
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Width: 1,
+                    Height: 1,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            },
+        },
+    };
+    let barrier = |res: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    let l = &list.list;
+    // SAFETY: `target` is a 1x1 RGBA32F RTV currently in RENDER_TARGET state;
+    // `pass.exp_buf` is a 256-byte default-heap UAV buffer in COMMON state.
+    unsafe {
+        let b1 = [
+            barrier(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+        ];
+        l.ResourceBarrier(&b1);
+        l.CopyTextureRegion(&buf_loc, 0, 0, 0, &tex_loc, None);
+        let b2 = [
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ];
+        l.ResourceBarrier(&b2);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRootUnorderedAccessView(3, pass.exp_buf.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        l.SetPipelineState(&pass.clamp_exp);
+        l.Dispatch(1, 1, 1);
+        let b3 = [
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            barrier(target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+        ];
+        l.ResourceBarrier(&b3);
+        l.CopyTextureRegion(&tex_loc, 0, 0, 0, &buf_loc, None);
+        let b4 = [
+            barrier(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            barrier(&pass.exp_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+        ];
+        l.ResourceBarrier(&b4);
+        for mut b in b1.into_iter().chain(b2).chain(b3).chain(b4) {
+            let t = &mut *b.Anonymous.Transition;
+            std::mem::ManuallyDrop::drop(&mut t.pResource);
+            std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition);
+        }
+        let mut tex_loc = tex_loc;
+        let mut buf_loc = buf_loc;
+        std::mem::ManuallyDrop::drop(&mut tex_loc.pResource);
+        std::mem::ManuallyDrop::drop(&mut buf_loc.pResource);
     }
     true
 }
@@ -995,6 +1430,23 @@ mod tests {
         assert_eq!(role(opaque), Some(Role::Reflect));
         assert_eq!(role(b"CS_TemporalResolve1_Alpha_68979fba"), Some(Role::Reflect));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+        assert!(is_reflect_history(b"..CS_UpdateHistory_3c1d.."));
+        assert!(!is_reflect_history(b"..CS_TemporalResolve.."));
+    }
+
+    #[test]
+    fn scrub_hdr_roles_by_name() {
+        use hdr::Role;
+        assert_eq!(hdr::role(b"..CS_ApplyCombinedDeferred_1e5750b4.."), Some(Role::ScrubHdr));
+        assert_eq!(hdr::role(b"..CS_SceneColorTemporalResolve_abcd1234.."), Some(Role::ScrubHdr));
+        assert_eq!(hdr::role(b"..CS_TAA2_Resolve_12345678.."), Some(Role::ScrubHdr));
+        assert_eq!(hdr::role(b"..CS_BloomDownsampleKaris_d9c717d8.."), Some(Role::ScrubHdr));
+        assert_eq!(hdr::role(b"..CS_ComputeLuminanceBilateralGrid_00112233.."), Some(Role::ScrubHdr));
+        assert_eq!(hdr::role(b"..CS_TransmissionVolumetrics_Tiled_5dc3b259.."), Some(Role::ScrubHdr));
+        assert_eq!(hdr::role(b"CS_TemporalResolve"), None);
+        assert!(scrub_on());
+        assert_eq!(hdr_cap(), 16.0);
+        assert!(exposure_clamp_on());
     }
 
     /// The passes compile with the system's compiler and the host takes them.
