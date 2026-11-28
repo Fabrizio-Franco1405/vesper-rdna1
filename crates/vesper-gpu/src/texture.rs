@@ -1469,7 +1469,8 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if (unwritten || guarded_dirty_mask == Some(0)) && !turn && !hot {
+            let baking = BAKING.get();
+            if !baking && (unwritten || guarded_dirty_mask == Some(0)) && !turn && !hot {
                 return 0;
             }
             blind = unwritten || guarded_dirty_mask == Some(0);

@@ -7174,9 +7174,16 @@ mod track2_tests {
 
     #[test]
     fn made_aside_drops_buffers_lock_during_build_and_handles_unregister() {
+        let insert_plain = |res: usize, start: u64, len: u64| {
+            let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                (start, res),
+                Entry { end: start + len, shadow: None, making: false },
+            );
+        };
         let res = 0x9999_0001usize;
         let start = 0x6_0000_0000u64;
-        register(res, start, 0x1_0000);
+        insert_plain(res, start, 0x1_0000);
         let built = made_aside((start, res), |len| {
             assert_eq!(len, 0x1_0000);
             // `BUFFERS` write lock must be dropped so concurrent readers never block!
@@ -7189,7 +7196,7 @@ mod track2_tests {
         // Concurrent unregister while building discards cleanly without panicking.
         let res2 = 0x9999_0002usize;
         let start2 = 0x6_0010_0000u64;
-        register(res2, start2, 0x1_0000);
+        insert_plain(res2, start2, 0x1_0000);
         let raced = made_aside((start2, res2), |len| {
             unregister(res2, start2);
             Some(Shadow::unbacked(start2, std::ptr::null_mut(), len, false))

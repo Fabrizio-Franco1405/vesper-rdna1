@@ -2828,15 +2828,12 @@ impl HostHeap {
         }
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
-        if let Some((_, _, data)) = &self.strides
-            && index < vesper_shader::emit::SLOT_STRIDES_COUNT
-        {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
-            write_view_address(*data, index, view);
-            write_view_count(*data, index, view);
-        }
+        self.write_slot_meta_raw(
+            index,
+            stride.unwrap_or(0) | kind,
+            view.and_then(view_address).unwrap_or(0),
+            view.map_or(0, view_count),
+        );
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -2875,6 +2872,39 @@ impl HostHeap {
         }
     }
 
+    /// Updates the GPU-visible per-slot metadata table (`SLOT_STRIDES`,
+    /// `VIEW_ADDRESSES`, `VIEW_COUNTS`) for either title or dynamic slot `index`.
+    /// Dynamic descriptor tables (`index >= self.count`) must keep this in sync
+    /// because shaders querying table buffer sizes via `SLOT_TABLE_STRIDES`
+    /// (`t251`) or addresses via `SLOT_STRIDES` index by the host slot.
+    fn write_slot_meta_raw(&self, index: u32, stride_kind: u32, address: u64, count: u32) {
+        use vesper_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_COUNTS};
+        if let Some((_, _, data)) = &self.strides
+            && index < SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside `SLOT_STRIDES_ALL_BYTES`; title slots are updated
+            // word-by-word, and dynamic slots are exclusive until `tables_done`.
+            unsafe {
+                (*data as *mut u32).add(index as usize).write_volatile(stride_kind);
+                let addr_at = (*data + VIEW_ADDRESSES as usize) as *mut u32;
+                addr_at.add(2 * index as usize).write_volatile(address as u32);
+                addr_at.add(2 * index as usize + 1).write_volatile((address >> 32) as u32);
+                let cnt_at = (*data + VIEW_COUNTS as usize) as *mut u32;
+                cnt_at.add(index as usize).write_volatile(count);
+            }
+        }
+    }
+
+    fn write_slot_meta(&self, index: u32, view: Option<&View>) {
+        if self.strides.is_none() || index >= vesper_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        let stride_kind = view.map_or(0, |v| view_stride(v).unwrap_or(0) | view_kind(v));
+        let address = view.and_then(view_address).unwrap_or(0);
+        let count = view.map_or(0, view_count);
+        self.write_slot_meta_raw(index, stride_kind, address, count);
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -2893,8 +2923,10 @@ impl HostHeap {
             } else {
                 self.put_null_for(index, view);
             }
+            self.write_slot_meta_raw(index, 0, 0, 0);
         } else {
             self.finish_slot(index, staged.map(|p| p[0]));
+            self.write_slot_meta(index, Some(view));
         }
         self.twin_made_staged(index, kept.is_some() && twinned(view), staged.map(|p| p[1]));
         self.keep(index, kept.flatten());
@@ -2938,12 +2970,19 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
+                let stride_kind = view_stride(&view).unwrap_or(0) | view_kind(&view);
+                let address = view_address(&view).unwrap_or(0);
+                let count = view_count(&view);
+                views.made.insert(
+                    words,
+                    ListView { view, at, twin, kept, listed, stride_kind, address, count },
+                );
             }
             let (start, step) = (views.start, views.step);
             let slot_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
             let made = views.made.get_mut(&words).expect("inserted above");
             self.copy_from(index, slot_at(made.at));
+            self.write_slot_meta_raw(index, made.stride_kind, made.address, made.count);
             if made.twin && twins {
                 self.copy_from(self.raw + index, slot_at(made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3048,6 +3087,7 @@ impl HostHeap {
             }
         } else {
             self.put_null_view(index);
+            self.write_slot_meta_raw(index, 0, 0, 0);
         }
         self.clear_twin(index);
         self.keep_ref(index, None);
@@ -3321,6 +3361,7 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin_at) };
         }
         self.twin_made_staged(index, has_twin, staged.map(|p| p[1]));
+        self.write_slot_meta_raw(index, 0, 0, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
@@ -3376,6 +3417,7 @@ impl HostHeap {
             host.device.CreateShaderResourceView(buffer, Some(&raw), twin_at);
         }
         self.twin_made_staged(index, true, staged.map(|p| p[1]));
+        self.write_slot_meta_raw(index, 0, 0, 0);
         self.keep_ref(index, Some(buffer));
         true
     }
@@ -4033,17 +4075,7 @@ fn view_count(view: &View) -> u32 {
     }
 }
 
-fn write_view_count(data: usize, index: u32, view: Option<&View>) {
-    use vesper_shader::emit::{SLOT_STRIDES_COUNT, VIEW_COUNTS};
-    if index >= SLOT_STRIDES_COUNT {
-        return;
-    }
-    let count = view.map_or(0, view_count);
-    let at = (data + VIEW_COUNTS as usize) as *mut u32;
-    // SAFETY: inside `SLOT_STRIDES_ALL_BYTES` (`VIEW_COUNTS`); shaders read it while we write.
-    unsafe { at.add(index as usize).write_volatile(count) };
-}
-
+#[cfg(test)]
 fn write_view_address(data: usize, index: u32, view: Option<&View>) {
     use vesper_shader::emit::{SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
     if index >= SLOT_STRIDES_COUNT {
@@ -7001,6 +7033,9 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    stride_kind: u32,
+    address: u64,
+    count: u32,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -7287,5 +7322,55 @@ mod track3_descriptor_tests {
             std::mem::transmute(*vtbl.add(2))
         };
         assert_eq!(release(src), 0);
+    }
+
+    #[test]
+    fn dynamic_slot_meta_populates_strides_addresses_and_counts() {
+        use vesper_shader::emit::{SLOT_STRIDES_ALL_BYTES, VIEW_ADDRESSES, VIEW_COUNTS};
+        let Some(heap) = HostHeap::new(false, 64) else {
+            return;
+        };
+        let Some((_, _, data)) = heap.strides else {
+            panic!("view heap must allocate strides/addresses/counts table");
+        };
+        let dyn_slot = heap.dynamic(2).expect("allocate 2 dynamic slots");
+        assert!(dyn_slot >= heap.count);
+
+        // Structured placed buffer view: 128 elements * 16-byte stride at 0x1_2345_0000.
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // BUFFER
+        resource[4] = 128 * 16;
+        let mut desc = [0u32; 16];
+        desc[0] = 0; // UNKNOWN (structured)
+        desc[1] = 1; // BUFFER
+        desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        // `D3D12_BUFFER_SRV` begins at byte offset 16 (`desc[4]`): FirstElement (u64),
+        // NumElements (`desc[6]`), StructureByteStride (`desc[7]`).
+        desc[6] = 128; // NumElements
+        desc[7] = 16; // StructureByteStride
+        desc[10] = 0x2345_0000;
+        desc[11] = 0x1;
+        let view = View::Placed(false, resource, desc);
+
+        heap.write_slot_meta(dyn_slot, Some(&view));
+        let read_meta = |slot: u32| -> (u32, u64, u32) {
+            assert!((VIEW_COUNTS as usize) + (slot as usize + 1) * 4 <= SLOT_STRIDES_ALL_BYTES as usize);
+            // SAFETY: inside `SLOT_STRIDES_ALL_BYTES`.
+            unsafe {
+                let stride_kind = *(data as *const u32).add(slot as usize);
+                let addr_at = (data + VIEW_ADDRESSES as usize) as *const u32;
+                let lo = *addr_at.add(2 * slot as usize);
+                let hi = *addr_at.add(2 * slot as usize + 1);
+                let cnt = *((data + VIEW_COUNTS as usize) as *const u32).add(slot as usize);
+                (stride_kind, u64::from(lo) | (u64::from(hi) << 32), cnt)
+            }
+        };
+
+        assert_eq!(read_meta(dyn_slot), (16, 0x1_2345_0000, 128 * 16));
+
+        // Making the dynamic slot null clears its metadata back to zeros.
+        heap.make_null(dyn_slot);
+        assert_eq!(read_meta(dyn_slot), (0, 0, 0));
+        heap.release(dyn_slot, 2);
     }
 }

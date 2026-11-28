@@ -145,6 +145,12 @@ fn build() -> [u8; 32] {
         if vesper_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VESPER_PORT_CBV=1");
         }
+        if !vesper_shader::emit::rdna_opt_on() {
+            bytes.extend_from_slice(b"VESPER_RDNA_OPT=0");
+        }
+        if !vesper_shader::emit::mesh_alloc_counts_on() {
+            bytes.extend_from_slice(b"VESPER_MESH_ALLOC_COUNTS=0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

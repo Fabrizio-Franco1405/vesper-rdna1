@@ -174,6 +174,34 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
 }
 
+/// Waits until all queued/in-flight `VESPER_UPLOAD_AHEAD` texture copies have
+/// finished on the copy queue and flipped their host descriptor slots.
+/// Called before decoration bakes (`PS_BakeDecorations`) so a bake never
+/// samples a texture whose async upload is still in flight.
+pub(crate) fn wait_all() {
+    if !on() {
+        return;
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    if way.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while !way.is_empty() {
+        if started.elapsed().as_secs() >= 2 {
+            tracing::warn!(
+                remaining = way.len(),
+                "bake waited 2 s for ahead texture uploads; continuing"
+            );
+            return;
+        }
+        way = LANDED
+            .wait_timeout(way, std::time::Duration::from_millis(20))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
     /// Free-threaded.
@@ -309,11 +337,6 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
-    {
-        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
-        LANDED.notify_all();
-    }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
         let n = STATS[0].fetch_add(1, Relaxed) + 1;
@@ -336,6 +359,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        LANDED.notify_all();
+    }
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what

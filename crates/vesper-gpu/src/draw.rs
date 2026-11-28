@@ -212,10 +212,11 @@ fn recheck_soon() -> bool {
 }
 
 /// Frames ahead the pass before a bake takes slots from that are due only
-/// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
-/// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
-/// look reads 48 KiB, and a frame bakes up to sixteen times).
-const BAKE_AHEAD: [u64; 2] = [12, 2];
+/// then ([`bake_exact`]): cover every tier of [`RECHECK_FRAMES`] (`[4, 12,
+/// 40, 120, 400]`) so textures whose aliased pages were filled silently after
+/// initial upload (`blocks_shown_elsewhere > 0`) are always fingerprinted
+/// before `PS_BakeDecorations` permanently bakes character skin.
+const BAKE_AHEAD: [u64; 2] = [512, 512];
 
 /// What [`crate::descriptor::host::HostHeap::texture_news`] said when the
 /// pass before a bake last served all there was, plus one (0: it did not):
@@ -2628,12 +2629,17 @@ impl State {
             return;
         };
         let bake = bake && left > 0;
-        if bake && !first && bake_exact() {
-            let (writes, noted) = host.texture_news();
-            if !noted && BAKE_SERVED.load(Ordering::Relaxed) == writes + 1 {
-                return;
-            }
+        if bake && bake_exact() {
+            // Ensure any async ahead-uploads (`VESPER_UPLOAD_AHEAD=1`) have
+            // finished and flipped their host slots before `PS_BakeDecorations`
+            // samples character skin/decoration inputs.
+            crate::texture::ahead::wait_all();
         }
+        // Note: do NOT skip subsequent bakes in the same frame via `BAKE_SERVED`
+        // alone, because aliased virtual-address writes (`blocks_shown_elsewhere`)
+        // can overwrite skin/decoration source bytes between bake draws without
+        // bumping `texture_news().writes` or firing watch notices.
+        let _ = BAKE_SERVED.load(Ordering::Relaxed);
         let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
         if bake && n.is_power_of_two() {
             let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -2901,11 +2907,12 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        for (index, write) in due {
+        for (pos, (index, write)) in due.into_iter().enumerate() {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
             }
+            let early_bake_look = baking && pos >= on_time;
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -2934,11 +2941,17 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    // When a bake pulls a recheck slot ahead of its scheduled
+                    // due frame and it has not changed yet, preserve its
+                    // existing schedule/look count so multi-bake frames never
+                    // prematurely exhaust `RECHECK_FRAMES`.
+                    if !early_bake_look {
+                        match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+                            Some(wait) => {
+                                host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                            }
+                            None => host.texture_slot_done(index, write, None),
                         }
-                        None => host.texture_slot_done(index, write, None),
                     }
                     continue;
                 }
