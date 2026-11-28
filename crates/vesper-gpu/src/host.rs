@@ -1153,7 +1153,66 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Returns the full path of the loaded `D3D12Core.dll` module in this process,
+/// so logs confirm whether Agility SDK 1.614.1 or inbox System32 D3D12 is bound.
+pub(crate) fn loaded_d3d12_core_path() -> String {
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    // SAFETY: NUL-terminated UTF-16 module name and fixed-size stack buffer.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(windows::core::w!("D3D12Core.dll")) else {
+            return "<not loaded>".to_owned();
+        };
+        let mut buf = [0u16; 1024];
+        let len = GetModuleFileNameW(Some(module), &mut buf) as usize;
+        if len == 0 {
+            "<unknown>".to_owned()
+        } else {
+            String::from_utf16_lossy(&buf[..len.min(buf.len())])
+        }
+    }
+}
+
+/// In `cargo test` binaries (which lack `apps/vesper/src/main.rs`'s PE exports
+/// `D3D12SDKVersion=614` / `D3D12SDKPath`), bind Agility SDK 1.614.1 before
+/// creating any D3D12 interface so tests exercise enhanced barriers and
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD`.
+#[cfg(test)]
+fn configure_test_agility_sdk() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(dir) = exe.parent() else {
+            return;
+        };
+        const CANDIDATES: &[(&str, &std::ffi::CStr)] = &[
+            (".\\D3D12\\", c".\\D3D12\\"),
+            ("..\\D3D12\\", c"..\\D3D12\\"),
+            ("..\\..\\release\\D3D12\\", c"..\\..\\release\\D3D12\\"),
+            ("..\\..\\diag\\D3D12\\", c"..\\..\\diag\\D3D12\\"),
+        ];
+        let Some((_, rel_cstr)) = CANDIDATES
+            .iter()
+            .find(|(rel, _)| dir.join(rel).join("D3D12Core.dll").is_file())
+        else {
+            return;
+        };
+        // SAFETY: called before any D3D12 device/debug interface is created.
+        unsafe {
+            let mut cfg: Option<ID3D12SDKConfiguration> = None;
+            if D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut cfg).is_ok()
+                && let Some(cfg) = cfg
+            {
+                let _ = cfg.SetSDKVersion(614, windows::core::PCSTR(rel_cstr.as_ptr().cast()));
+            }
+        }
+    });
+}
+
 fn create() -> windows::core::Result<Host> {
+    #[cfg(test)]
+    configure_test_agility_sdk();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -11303,17 +11362,25 @@ impl Host {
         *THERE.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS16,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
+            let res = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
             };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
-            tracing::info!(supported, "card memory the CPU maps");
+            let hr = match &res {
+                Ok(()) => 0u32,
+                Err(e) => e.code().0 as u32,
+            };
+            let supported = res.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            let d3d12_core = loaded_d3d12_core_path();
+            tracing::info!(
+                supported,
+                hr = format_args!("{hr:#010x}"),
+                d3d12_core = %d3d12_core,
+                "card memory the CPU maps"
+            );
             supported
         })
     }

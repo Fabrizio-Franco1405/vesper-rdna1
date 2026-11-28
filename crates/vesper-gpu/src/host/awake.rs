@@ -217,9 +217,20 @@ mod tests {
         };
         let awake = start(&host.device, || true);
         assert!(awake.is_some());
-        let Some((buffer, data)) = host.mapped_card_buffer(4096, true) else {
+        let supported = host.mapped_card_memory();
+        let d3d12_core = crate::host::loaded_d3d12_core_path();
+        eprintln!(
+            "mapped_card_memory_test: enhanced_barriers={} gpu_upload_heap={} d3d12_core={}",
+            host.enhanced_barriers(),
+            supported,
+            d3d12_core
+        );
+        if !supported {
             return;
-        };
+        }
+        let (buffer, data) = host
+            .mapped_card_buffer(4096, true)
+            .expect("mapped_card_buffer must succeed when GPUUploadHeapSupported is true");
         let (seen, back) = host.shared_buffer(4096).unwrap();
         // SAFETY: mappings of 4096 bytes; a list, a queue and a fence of the
         // test's own, and nothing is read before the copy has run.
@@ -247,6 +258,7 @@ mod tests {
             std::slice::from_raw_parts(back, 4096).to_vec()
         };
         assert!(read.iter().enumerate().all(|(i, &b)| b == (i * 7 + i / 251) as u8));
+        eprintln!("mapped_card_memory_test: verified 4096/4096 bytes via D3D12_HEAP_TYPE_GPU_UPLOAD");
         drop(awake);
     }
 }
