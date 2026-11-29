@@ -2968,11 +2968,13 @@ struct Deferred {
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
-    /// Textures read back (texture to buffer copies), done once the list
-    /// has run: the host buffer the list copies the texels into, the title
-    /// memory they go to, the bytes of a row, the rows, the title's row
-    /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    /// Textures and small GPU-written buffers read back, done once the list
+    /// has run: the host readback buffer, byte offset within it, the title
+    /// memory address they go to, and `[row_bytes, rows, title_row_pitch]`.
+    backs: Vec<(ID3D12Resource, usize, usize, [usize; 3])>,
+    /// Reusable 64 KiB readback slabs sub-allocated by [`HostList::readback_slab`]
+    /// for same-list GPU->CPU small buffer copies (e.g. BVH compacted sizes).
+    readback_slabs: Vec<(ID3D12Resource, usize)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3034,6 +3036,7 @@ impl Deferred {
         self.textures.clear();
         self.writes.clear();
         self.backs.clear();
+        self.readback_slabs.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.budget_zeroed = false;
@@ -3861,7 +3864,7 @@ pub(crate) fn join_written(lists: &[&HostList], out: &mut Vec<(usize, usize)>) {
             }
         }
         raw.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        raw.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+        raw.extend(deferred.backs.iter().map(|&(_, _, at, [row, rows, pitch])| {
             (at, at + rows.saturating_sub(1) * pitch + row)
         }));
     }
@@ -4683,7 +4686,7 @@ fn read_backs(list: &HostList) {
 }
 
 fn read_back_buffers(list: &HostList) {
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    for (buffer, src_offset, at, [row, rows, pitch]) in &list.deferred().backs {
         let Some(total) = rows
             .checked_sub(1)
             .and_then(|r| r.checked_mul(*pitch))
@@ -4693,9 +4696,10 @@ fn read_back_buffers(list: &HostList) {
             continue;
         };
         let row_stride = row.next_multiple_of(256);
+        let read_end = src_offset + (*rows - 1) * row_stride + *row;
         let read_range = D3D12_RANGE {
-            Begin: 0,
-            End: (*rows - 1) * row_stride + *row,
+            Begin: *src_offset,
+            End: read_end,
         };
         let empty_write = D3D12_RANGE { Begin: 0, End: 0 };
         let mut data = std::ptr::null_mut();
@@ -4703,7 +4707,7 @@ fn read_back_buffers(list: &HostList) {
         // run; `crate::watch::landing` opens guard pages before `write_mapped`.
         unsafe {
             if buffer.Map(0, Some(&read_range), Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
+                let from = data.cast::<u8>().add(*src_offset).cast_const();
                 crate::watch::landing(*at, total);
                 if *pitch == *row {
                     write_mapped(*at as *mut u8, from, *rows * *row);
@@ -6916,7 +6920,7 @@ impl Host {
             for list in runs {
                 let d = list.deferred();
                 texture_back_ranges.extend(d.texture_backs.iter().map(crate::texback::Back::range));
-                for (_, at, [row, rows, pitch]) in &d.backs {
+                for (_, _, at, [row, rows, pitch]) in &d.backs {
                     if let Some(span) = rows
                         .checked_sub(1)
                         .and_then(|r| r.checked_mul(*pitch))
@@ -8297,7 +8301,41 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+        self.deferred().backs.push((buffer, 0, dst as usize, [row, rows, pitch]));
+    }
+
+    /// Like [`HostList::defer_read_back`], reading starting at `src_offset`
+    /// inside `buffer` (used for sub-allocated readback slabs).
+    pub(crate) fn defer_read_back_at(
+        &self,
+        buffer: ID3D12Resource,
+        src_offset: usize,
+        dst: *mut u8,
+        [row, rows, pitch]: [usize; 3],
+    ) {
+        self.deferred().backs.push((buffer, src_offset, dst as usize, [row, rows, pitch]));
+    }
+
+    /// Sub-allocates `len` bytes (16-byte aligned) from a per-list 64 KiB
+    /// readback slab, avoiding per-copy `CreateCommittedResource` overhead for
+    /// small GPU->CPU copies (e.g. batched BVH compacted-size readbacks).
+    pub(crate) fn readback_slab(&self, host: &Host, len: usize) -> Option<(ID3D12Resource, usize)> {
+        const SLAB: usize = 64 << 10;
+        let need = len.max(1).next_multiple_of(16);
+        let mut deferred = self.deferred();
+        if let Some((buf, used)) = deferred.readback_slabs.last_mut()
+            && *used + need <= SLAB
+        {
+            let off = *used;
+            *used += need;
+            return Some((buf.clone(), off));
+        }
+        drop(deferred);
+        let size = SLAB.max(need);
+        let buf = host.read_back_buffer(size as u64)?;
+        let mut deferred = self.deferred();
+        deferred.readback_slabs.push((buf.clone(), need));
+        Some((buf, 0))
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

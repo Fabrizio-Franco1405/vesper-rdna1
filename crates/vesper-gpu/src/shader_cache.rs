@@ -151,6 +151,12 @@ fn build() -> [u8; 32] {
         if !vesper_shader::emit::mesh_alloc_counts_on() {
             bytes.extend_from_slice(b"VESPER_MESH_ALLOC_COUNTS=0");
         }
+        if vesper_shader::emit::rt_miss() {
+            bytes.extend_from_slice(b"VESPER_BVH_NO_HIT=1");
+        }
+        if !vesper_shader::emit::fast_bvh_on() {
+            bytes.extend_from_slice(b"VESPER_FAST_BVH=0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

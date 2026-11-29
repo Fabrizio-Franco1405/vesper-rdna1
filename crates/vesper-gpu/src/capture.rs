@@ -160,17 +160,26 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
+/// Whether captured PNGs stay at full native resolution (`VESPER_CAPTURE_FULL=1`).
+fn full_res() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_CAPTURE_FULL").is_some_and(|v| v == "1"))
+}
+
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png` (half size unless `VESPER_CAPTURE_FULL=1`).
+/// Encoding and disk I/O run on a bounded background thread so `VESPER_CAPTURE_FULL=1`
+/// does not stall `vesper-submit` for 150-240 ms per captured frame.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    let step = if full_res() { 1usize } else { 2usize };
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
+    // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -178,11 +187,31 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let png = encode(w, h, &raw);
     let path = folder.join(format!("{name}.png"));
-    match std::fs::write(&path, png) {
-        Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
-        Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::SyncSender<(PathBuf, u32, u32, Vec<u8>)>> =
+        std::sync::OnceLock::new();
+    let tx = WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(PathBuf, u32, u32, Vec<u8>)>(8);
+        let _ = std::thread::Builder::new()
+            .name("vesper-capture".into())
+            .spawn(move || {
+                while let Ok((path, w, h, raw)) = rx.recv() {
+                    let png = encode(w, h, &raw);
+                    match std::fs::write(&path, png) {
+                        Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
+                        Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
+                    }
+                }
+            });
+        tx
+    });
+    if let Err(std::sync::mpsc::TrySendError::Full((path, w, h, raw))) = tx.try_send((path, w, h, raw)) {
+        // Fallback to inline save if disk is way behind so no requested frame is lost.
+        let png = encode(w, h, &raw);
+        match std::fs::write(&path, png) {
+            Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
+        }
     }
 }
 
@@ -223,12 +252,21 @@ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg());
+            }
+            *slot = c;
+        }
+        t
+    });
     let mut crc = !0u32;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-        }
+        crc = table[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }

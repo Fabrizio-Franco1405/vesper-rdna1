@@ -139,6 +139,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use lower::intersect::{fast_bvh_on, rt_miss};
 pub use sampler::StaticSampler;
 pub use lower::{
     host_hw_bvh_active, host_hw_bvh_opcode, host_native16, host_settings, hw_bvh_switch,

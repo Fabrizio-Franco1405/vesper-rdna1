@@ -1055,9 +1055,14 @@ impl<'a> Lower<'a> {
                     if let Some(rec) = record.as_deref_mut() {
                         rec.insert((b, i), st);
                     }
-                    let smem_only_lgkm = (st & BIT_SMEM_WRITTEN) != 0;
-                    if full_sync_block && (!(has_waitcnt && inst_wait(inst) == wait::LGKM) || smem_only_lgkm) {
-                        st = 0;
+                    if full_sync_block {
+                        if has_waitcnt && inst_wait(inst) == wait::LGKM {
+                            // `lgkmcnt` only drains scalar/LDS stores; preserve any
+                            // pending VMEM UAV write bits for the next VMEM barrier.
+                            st &= !(BIT_SMEM_WRITTEN | BIT_SMEM_WAITED);
+                        } else {
+                            st = 0;
+                        }
                     }
                 }
                 if is_uav_write(inst) {

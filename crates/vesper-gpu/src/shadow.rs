@@ -365,6 +365,9 @@ pub(crate) struct Shadow {
     /// Lock-free mirror of [`Shadow::gpu_only`] promotion: when true, GPU writes
     /// skip compare, fetch, and merge until a CPU read demotes it.
     gpu_only_skip: std::sync::atomic::AtomicBool,
+    /// Pinned for CPU readback (e.g., BVH compacted-size scratch buffers);
+    /// never promoted to `gpu_only_skip`.
+    readback_pinned: std::sync::atomic::AtomicBool,
     /// Cached [`XMEM_GEN`] for [`Shadow::xmem_pool`].
     xmem_gen: AtomicU64,
     /// Cached GDKX pool classification bits (`XMEM_BIT_*`) for `self.start`.
@@ -2939,7 +2942,7 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
-fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+pub(crate) fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
@@ -4017,6 +4020,7 @@ impl Shadow {
             weak: std::sync::OnceLock::new(),
             gpu_only: Mutex::default(),
             gpu_only_skip: Default::default(),
+            readback_pinned: Default::default(),
             xmem_gen: AtomicU64::new(0),
             xmem_pool: AtomicU8::new(0),
         }
@@ -4056,7 +4060,18 @@ impl Shadow {
 
     /// Whether GPU writes to this buffer currently skip compare/fetch/merge.
     pub(crate) fn gpu_only_skip(&self) -> bool {
-        self.gpu_only_skip.load(Ordering::Acquire) && !self.is_coherent_gpu_pool()
+        self.gpu_only_skip.load(Ordering::Acquire)
+            && !self.is_coherent_gpu_pool()
+            && !self.readback_pinned.load(Ordering::Acquire)
+    }
+
+    /// Pins this buffer so `VESPER_GPU_ONLY_COPYBACK` can never suppress
+    /// copyback (used for BVH compacted-size scratch buffers).
+    pub(crate) fn pin_readback(&self) {
+        if !self.readback_pinned.swap(true, Ordering::AcqRel) {
+            self.gpu_only_skip.store(false, Ordering::Release);
+            self.gpu_only.lock().unwrap_or_else(|e| e.into_inner()).demote();
+        }
     }
 
     /// Demotes a promoted `GPU_ONLY_COPYBACK` buffer if `[at, at + len)`
@@ -4149,6 +4164,7 @@ impl Shadow {
             drop(pending);
             if gpu_only::on()
                 && !self.is_coherent_gpu_pool()
+                && !self.readback_pinned.load(Ordering::Acquire)
                 && self.watched.load(Ordering::Relaxed) != NOT_WATCHED
             {
                 let off = (address as u64).saturating_sub(self.start) as usize;
@@ -4235,6 +4251,7 @@ impl Shadow {
         if gpu_only::mode() >= 2
             && self.is_wc_noncoherent_gpu_pool()
             && !self.is_coherent_gpu_pool()
+            && !self.readback_pinned.load(Ordering::Acquire)
             && self.watched.load(Ordering::Relaxed) != NOT_WATCHED
         {
             let off = (address as u64).saturating_sub(self.start) as usize;
@@ -5233,7 +5250,7 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -5288,9 +5305,34 @@ impl Shadow {
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
+    /// The CPU-accessible staging pointer (or host-backed shared buffer) of this copy.
+    pub(crate) fn data_ptr(&self) -> *mut u8 {
+        self.data
+    }
+
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);
+    }
+
+    /// Multiple byte ranges `[from, to)` go up from the CPU's side to the card.
+    pub(crate) fn resend_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        self.card_changed_runs(runs);
+    }
+
+    /// Like [`Shadow::resend`], aligned outward to `align` (power of two) so
+    /// scattered tiny updates in SRV-only tables coalesce into fewer GPU copies.
+    pub(crate) fn resend_aligned(&self, from: usize, to: usize, align: usize) {
+        debug_assert!(align.is_power_of_two());
+        if from >= to {
+            return;
+        }
+        let mask = align - 1;
+        let lo = from & !mask;
+        let hi = (to.saturating_add(mask) & !mask).min(self.len as usize);
+        if lo < hi {
+            self.card_changed(lo, hi);
+        }
     }
 
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
@@ -6835,6 +6877,74 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
     let map = buffers_read();
     map.range((address.saturating_sub(most), 0)..(address + len, 0))
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
+}
+
+/// A copy of Vesper-owned by-address memory (`directory`, `vas`, or an arena of
+/// [`crate::memory`]): backed directly by `Card::staging` (or the shared host
+/// buffer when card budget is full) with zero duplicate `VirtualAlloc2` /
+/// `MEM_WRITE_WATCH` allocation. Callers write straight into [`Shadow::data_ptr`]
+/// and report changed byte ranges with [`Shadow::resend`] / [`Shadow::resend_runs`] /
+/// [`Shadow::resend_aligned`].
+pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
+    let host = host()?;
+    if !cards() || !host.card_ready() {
+        return None;
+    }
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let mb = std::env::var("VESPER_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    });
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let (staging, data) = host.shared_buffer(len)?;
+    // Zero CPU staging to match freshly zero-initialized D3D12 DEFAULT heap memory.
+    // SAFETY: `data` is a live mapping of `len` bytes just created by `shared_buffer`.
+    unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+    let start = data as u64;
+    let on_card = if room && BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed) + len <= most {
+        host.uav_buffer(len).or_else(|| {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+            None
+        })
+    } else {
+        if room {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        None
+    };
+    match on_card {
+        Some(buffer) => {
+            crate::host::name(&staging, || format!("{label}, the CPU's side"));
+            crate::host::name(&buffer, || label.to_owned());
+            WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+            shadow.window = true;
+            shadow.changes_only.store(true, Ordering::Relaxed);
+            shadow.card = Some(Card {
+                staging: Some(staging),
+                plain: None,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                size: len,
+            });
+            let shadow = wrap_shadow(shadow);
+            register_carded(&shadow);
+            Some(shadow)
+        }
+        None => {
+            crate::host::name(&staging, || format!("{label} (host)"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { staging.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(staging, data, gpu, start, len);
+            shadow.window = true;
+            shadow.changes_only.store(true, Ordering::Relaxed);
+            Some(wrap_shadow(shadow))
+        }
+    }
 }
 
 /// A copy of the memory `[start, start + len)` (an arena of

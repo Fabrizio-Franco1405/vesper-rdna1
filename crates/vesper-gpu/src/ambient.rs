@@ -167,7 +167,7 @@ pub(crate) fn scrub_on() -> bool {
 }
 
 /// Maximum HDR channel value kept by [`scrub_2d`] (`VESPER_HDR_SCRUB_MAX`;
-/// default `16.0` preserves lamps/speculars while stopping runaway whiteouts).
+/// default `256.0` preserves sunlit clouds/water glints while stopping runaway whiteouts).
 #[allow(dead_code)]
 fn hdr_cap() -> f32 {
     static CAP: OnceLock<f32> = OnceLock::new();
@@ -176,7 +176,7 @@ fn hdr_cap() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(16.0)
+            .unwrap_or(256.0)
     })
 }
 
@@ -649,14 +649,17 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
+    float room_luma = dot(cells[CELLS].rgb, LUMA);
+    float indoor = 1.0 - smoothstep(0.25, 0.70, room_luma);
+    if (indoor <= 0.01) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(room_luma, dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) scattered[at] = lerp(c, c * (cap / has), indoor);
 }
 #endif
 
@@ -728,6 +731,9 @@ void hold(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     light.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
+    float room_luma = dot(cells[CELLS].rgb, LUMA);
+    float indoor = 1.0 - smoothstep(0.25, 0.70, room_luma);
+    if (indoor <= 0.01) return;
     float3 around = float3(1.0, 0.98, 0.94) * constant;
     if (constant <= 0.0) {
         float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
@@ -745,7 +751,7 @@ void hold(uint3 at : SV_DispatchThreadID) {
     float top = most * dot(around, LUMA);
     float3 c = unpack(light[at.xy]);
     float has = dot(c, LUMA);
-    if (has > top) light[at.xy] = pack(c * (top / has));
+    if (has > top) light[at.xy] = pack(lerp(c, c * (top / has), indoor));
 }
 #endif
 
@@ -856,10 +862,8 @@ void scrub_f3(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     float3 c = hdr3[at.xy];
     if (any(isnan(c)) || any(isinf(c))) { hdr3[at.xy] = 0; return; }
-    c = max(c, 0.0);
     float top = max(c.r, max(c.g, c.b));
-    if (most > 0.0 && top > most) c *= most / top;
-    hdr3[at.xy] = c;
+    if (most > 0.0 && top > most) hdr3[at.xy] = c * (most / top);
 }
 #endif
 
@@ -872,11 +876,10 @@ void scrub_f4(uint3 at : SV_DispatchThreadID) {
     hdr4.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float4 c = hdr4[at.xy];
-    float3 rgb = (any(isnan(c.rgb)) || any(isinf(c.rgb))) ? 0.0 : max(c.rgb, 0.0);
-    float a = (isnan(c.a) || isinf(c.a)) ? 0.0 : c.a;
-    float top = max(rgb.r, max(rgb.g, rgb.b));
-    if (most > 0.0 && top > most) rgb *= most / top;
-    hdr4[at.xy] = float4(rgb, a);
+    bool bad_rgb = any(isnan(c.rgb)) || any(isinf(c.rgb));
+    bool bad_a = isnan(c.a) || isinf(c.a);
+    if (!bad_rgb && !bad_a) return;
+    hdr4[at.xy] = float4(bad_rgb ? float3(0, 0, 0) : c.rgb, bad_a ? 0.0 : c.a);
 }
 #endif
 
@@ -889,8 +892,7 @@ void scrub_f1(uint3 at : SV_DispatchThreadID) {
     hdr1.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float v = hdr1[at.xy];
-    if (isnan(v) || isinf(v) || v < 0.0) { hdr1[at.xy] = 0.0; return; }
-    if (most > 0.0 && v > most) hdr1[at.xy] = most;
+    if (isnan(v) || isinf(v)) hdr1[at.xy] = 0.0;
 }
 #endif
 
@@ -1448,7 +1450,7 @@ mod tests {
         assert_eq!(hdr::role(b"..CS_TransmissionVolumetrics_Tiled_5dc3b259.."), Some(Role::ScrubHdr));
         assert_eq!(hdr::role(b"CS_TemporalResolve"), None);
         assert!(!scrub_on());
-        assert_eq!(hdr_cap(), 16.0);
+        assert_eq!(hdr_cap(), 256.0);
         assert!(exposure_clamp_on());
     }
 

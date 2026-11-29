@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Vesper v0.5.0 - Windows x64 DX12 Runtime Launcher
+title Vesper v0.6.0-console-visuals - Windows x64 DX12 Runtime Launcher
 
 rem Run as your normal Windows user (not Administrator) so GPU shader caches stay consistent.
 
@@ -39,14 +39,14 @@ if not exist "%AGILITY_DLL%" (
 
 echo.
 echo ============================================================================
-echo   Vesper v0.5.0 Runtime Launcher (RX 9070 XT / 32 GB RAM Tuned Presets)
-echo   MSVC Native + Agility SDK 1.614.1 + ReBAR Staging + GDKX Fast Paths
+echo   Vesper v0.6.0-console-visuals (RX 9070 XT / 32 GB RAM Console-Parity)
+echo   100%% Native Res + RDNA 4 HW BVH4 RT + Agility SDK 1.614.1 + ReBAR Staging
 echo ============================================================================
-echo   [1] Native 1440p Series X - NO FSR (Borderless) : 30.0 Med / 28.5 Avg [Default]
-echo   [2] Native 1080p Series X - NO FSR (Borderless) : 30.0 Med / Max Headroom
-echo   [3] Series S Native - NO FSR (Borderless)       : Lowest RAM Footprint
-echo   [4] 1080p Series X + FSR 4.1.2 Quality          : Optional FidelityFX Upscale
-echo   [5] 1440p Series X + RDNA 4 HW RT               : Experimental HW BVH4 DXR
+echo   [1] Console 1440p + RX 9070 XT HW RT (Borderless): 100%% Native, Zero Cuts [Default]
+echo   [2] Console 1080p + RX 9070 XT HW RT (Borderless): 100%% Native + Full HW RT
+echo   [3] Native 1440p Series X - Non-RT Fast Mode     : 100%% Native, Clean Outdoor Lighting
+echo   [4] Series S Native (Borderless)                 : Lowest RAM Footprint, Zero Clamps
+echo   [5] 1080p Series X + FSR 4.1.2 Quality           : Optional FidelityFX Upscale
 echo.
 echo   TIP: Enable Windows Developer Mode on Win11 23H2 (auto on 24H2+) for ReBAR GPU Upload Heaps.
 echo   HOTKEYS: ~ Vesper Menu  ^|  F3 Cycle HUD (Basic / Advanced / Off)  ^|  F2 Toggle Mouse Look
@@ -107,7 +107,7 @@ set "VESPER_TEXTURE_STAGE_MB=48"
 set "VESPER_EARLY_TEXTURES_MS=4"
 set "VESPER_BAKE_TEXTURES_MS=48"
 set "VESPER_TEXTURE_CATCHUP=1"
-set "VESPER_TEXTURE_MAX=2048"
+set "VESPER_TEXTURE_MAX=0"
 set "VESPER_KEEP_FREED=0"
 set "VESPER_DEFER_FREE_FRAMES=2"
 set "VESPER_WINDOW_BUDGET_MB=1024"
@@ -143,23 +143,24 @@ set "VESPER_GPU_DETILE=1"
 set "VESPER_PARTIAL_DETILE=1"
 set "VESPER_TEXBACK_FREE=1"
 
-rem --- RDNA 4 shader optimization & calibrated interior lighting ---
+rem --- RDNA 4 shader optimization & console-faithful SDR visuals (zero destructive clamps) ---
 set "VESPER_RDNA_WAVE32=2"
 set "VESPER_LEGACY_MUL_PLAIN=0"
 set "VESPER_NARROW_BARRIER=1"
 set "VESPER_LDS_INIT_HOIST=1"
 set "VESPER_FAST_RCP=1"
 set "VESPER_SHADER_OPT=3007"
+set "VESPER_RENDER_SCALE=1.0"
 set "VESPER_BVH_INPUT_SKIP=0"
-set "VESPER_BVH_NO_HIT=1"
+set "VESPER_BVH_NO_HIT=0"
 set "VESPER_EXPOSURE_CLAMP=0"
-set "VESPER_HDR_SCRUB=1"
-set "VESPER_AMBIENT=0.8"
-set "VESPER_AMBIENT_AIR=0.10"
-set "VESPER_AMBIENT_SHADE=1.35,1.1"
-set "VESPER_AMBIENT_REFLECT=1.0"
+set "VESPER_HDR_SCRUB=0"
+set "VESPER_AMBIENT=0"
+set "VESPER_AMBIENT_AIR=0"
+set "VESPER_AMBIENT_SHADE=0,0"
+set "VESPER_AMBIENT_REFLECT=0"
 set "VESPER_AMBIENT_SETTLE=250,3,2.0"
-set "VESPER_AMBIENT_FLOOR=0.01"
+set "VESPER_AMBIENT_FLOOR=0.0"
 
 rem Vesper HUD + interactive ~ Control Center Menu + PC keyboard & mouse mapping
 set "VESPER_PANEL=1"
@@ -169,28 +170,51 @@ if "%MODE%"=="1" (
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=2560x1440"
     set "VESPER_BORDERLESS=1"
+    set "VESPER_BVH_BUILDER=1"
+    set "VESPER_HW_BVH=1"
+    set "VESPER_BVH_NO_HIT=0"
 ) else if "%MODE%"=="2" (
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=1920x1080"
     set "VESPER_BORDERLESS=1"
+    set "VESPER_BVH_BUILDER=1"
+    set "VESPER_HW_BVH=1"
+    set "VESPER_BVH_NO_HIT=0"
 ) else if "%MODE%"=="3" (
+    set "CONSOLE=series-x"
+    set "VESPER_OUTPUT=2560x1440"
+    set "VESPER_BORDERLESS=1"
+    set "VESPER_BVH_BUILDER=0"
+    set "VESPER_HW_BVH=0"
+    set "VESPER_BVH_NO_HIT=1"
+    set "VESPER_AMBIENT=0.8"
+    set "VESPER_AMBIENT_AIR=0.10"
+    set "VESPER_AMBIENT_REFLECT=1.0"
+    set "VESPER_AMBIENT_FLOOR=0.01"
+) else if "%MODE%"=="4" (
     set "CONSOLE=series-s"
     set "VESPER_OUTPUT="
     set "VESPER_FSR_4K="
     set "VESPER_BORDERLESS=1"
-) else if "%MODE%"=="4" (
+    set "VESPER_BVH_BUILDER=0"
+    set "VESPER_HW_BVH=0"
+    set "VESPER_BVH_NO_HIT=1"
+    set "VESPER_AMBIENT=0.8"
+    set "VESPER_AMBIENT_AIR=0.10"
+    set "VESPER_AMBIENT_REFLECT=1.0"
+    set "VESPER_AMBIENT_FLOOR=0.01"
+) else if "%MODE%"=="5" (
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=1920x1080"
     set "VESPER_FSR_4K=quality"
     set "VESPER_BORDERLESS=1"
-) else if "%MODE%"=="5" (
-    set "CONSOLE=series-x"
-    set "VESPER_OUTPUT=2560x1440"
-    set "VESPER_BORDERLESS=1"
-    set "VESPER_BVH_BUILDER=1"
-    set "VESPER_HW_BVH=1"
-    set "VESPER_BVH_FENCES=0"
-    set "VESPER_AMBIENT_RT=0.7,1.5"
+    set "VESPER_BVH_BUILDER=0"
+    set "VESPER_HW_BVH=0"
+    set "VESPER_BVH_NO_HIT=1"
+    set "VESPER_AMBIENT=0.8"
+    set "VESPER_AMBIENT_AIR=0.10"
+    set "VESPER_AMBIENT_REFLECT=1.0"
+    set "VESPER_AMBIENT_FLOOR=0.01"
 )
 
 echo.

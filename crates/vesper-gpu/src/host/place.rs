@@ -224,7 +224,9 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// GPU: reading directly from it preserves GPU shader writes and avoids CPU
 /// scratch staging overhead.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() || s.in_place())
+    crate::shadow::peek(src as u64, len as u64)
+        .filter(|s| s.written() || s.in_place())
+        .or_else(|| crate::memory::copy_source(src as u64, len as u64))
 }
 
 impl HostList {
@@ -293,6 +295,43 @@ impl HostList {
         }));
         deferred.title_written();
         self.changed_something();
+        true
+    }
+
+    /// Same-list GPU->CPU readback copy when `dst` has no host [`Shadow`] (e.g.
+    /// a CPU readback buffer receiving dynamic BVH compacted sizes from a
+    /// builder-written scratch buffer) while `src` holds live GPU shader writes.
+    ///
+    /// Copies on the GPU into a per-list 64 KiB readback slab after a UAV
+    /// barrier; `read_back_buffers` lands the exact bytes into title memory at
+    /// `dst` once the submission completes and before its fence signals.
+    pub(crate) fn place_readback_copy(&self, dst: usize, src: usize, len: usize) -> bool {
+        const MAX_READBACK_COPY: usize = 64 << 10;
+        if !on() || len == 0 || len > MAX_READBACK_COPY {
+            return false;
+        }
+        let Some(host) = host() else {
+            return false;
+        };
+        let Some(from) = shaders_own(src, len) else {
+            return false;
+        };
+        let Some((slab, slab_off)) = self.readback_slab(host, len) else {
+            return false;
+        };
+        from.refresh(self, src as u64, len as u64);
+        let src_off = from.offset(src as u64);
+        // SAFETY: open command list; live GPU source buffer and readback slab
+        // held until list reset; offsets and length verified inside both.
+        unsafe {
+            wait_for_all(host, &self.list);
+            self.list.CopyBufferRegion(&slab, slab_off as u64, &from.buffer, src_off, len as u64);
+        }
+        self.defer_read_back_at(slab, slab_off, dst as *mut u8, [len, 1, len]);
+        self.deferred().title_written();
+        self.changed_something();
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         true
     }
 
