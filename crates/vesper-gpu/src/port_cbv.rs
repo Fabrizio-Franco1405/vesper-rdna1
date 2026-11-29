@@ -28,6 +28,7 @@
 //! taken then whatever the title wrote after. The title writes its constants
 //! into a ring it waits on its fences for.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Whether renderer port #5 is on: the shaders' side
@@ -51,21 +52,97 @@ pub(crate) fn in_place_on() -> bool {
 /// slots' constant buffers whose twin is a raw view.
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+struct LocalStats {
+    pending: u32,
+    counts: [u64; 5],
+}
+
+impl LocalStats {
+    const FLUSH_EVERY: u32 = 256;
+    const FLUSH_BYTES: u64 = 1 << 20;
+
+    fn flush(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        for (dst, src) in STATS.iter().zip(&mut self.counts) {
+            if *src != 0 {
+                dst.fetch_add(*src, Relaxed);
+                *src = 0;
+            }
+        }
+        self.pending = 0;
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) {
+        self.pending += 1;
+        if self.pending >= Self::FLUSH_EVERY || self.counts[1] >= Self::FLUSH_BYTES {
+            self.flush();
+        }
+    }
+}
+
+impl Drop for LocalStats {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static LOCAL_STATS: RefCell<LocalStats> = const {
+        RefCell::new(LocalStats {
+            pending: 0,
+            counts: [0; 5],
+        })
+    };
+}
+
 /// A table's constant buffer of `size` bytes was given in place.
 pub(crate) fn in_place(size: u32) {
-    STATS[0].fetch_add(1, Relaxed);
-    STATS[1].fetch_add(u64::from(size), Relaxed);
+    let bytes = u64::from(size);
+    if LOCAL_STATS
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            s.counts[0] += 1;
+            s.counts[1] += bytes;
+            s.maybe_flush();
+        })
+        .is_err()
+    {
+        STATS[0].fetch_add(1, Relaxed);
+        STATS[1].fetch_add(bytes, Relaxed);
+    }
 }
 
 /// A table's constant buffer was copied as before: `aligned` false when it
 /// is in place but not on 16 bytes.
 pub(crate) fn copied(aligned: bool) {
-    STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
+    let idx = if aligned { 2 } else { 3 };
+    if LOCAL_STATS
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            s.counts[idx] += 1;
+            s.maybe_flush();
+        })
+        .is_err()
+    {
+        STATS[idx].fetch_add(1, Relaxed);
+    }
 }
 
 /// A title slot's constant buffer view got a raw twin.
 pub(crate) fn twinned() {
-    STATS[4].fetch_add(1, Relaxed);
+    if LOCAL_STATS
+        .try_with(|s| {
+            let mut s = s.borrow_mut();
+            s.counts[4] += 1;
+            s.maybe_flush();
+        })
+        .is_err()
+    {
+        STATS[4].fetch_add(1, Relaxed);
+    }
 }
 
 /// Whether a constant buffer at host address `gpu` can be a raw view of
@@ -79,6 +156,7 @@ pub(crate) fn log(frames: f64) {
     if !on() {
         return;
     }
+    let _ = LOCAL_STATS.try_with(|s| s.borrow_mut().flush());
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames.max(1e-9)).collect();
     tracing::info!(
         "renderer port 5 (VESPER_PORT_CBV=1) per frame: {:.0} tables' constant buffers read by the card in place ({:.1} KB not copied, \

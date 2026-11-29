@@ -93,6 +93,8 @@ thread_local! {
     pub(super) static TEST_RDNA_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Test hook for [`super::super::legacy_mul_plain_on`], for its thread only.
     pub(super) static TEST_LEGACY_MUL_PLAIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test hook for [`super::super::memory_srv_on`], for its thread only.
+    pub(in crate::emit) static TEST_MEMORY_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -146,6 +148,11 @@ pub(in crate::emit) fn test_rdna_opt() -> Option<bool> {
 #[cfg(test)]
 pub(in crate::emit) fn test_legacy_mul_plain() -> Option<bool> {
     TEST_LEGACY_MUL_PLAIN.get()
+}
+
+#[cfg(test)]
+pub(in crate::emit) fn test_memory_srv() -> Option<bool> {
+    TEST_MEMORY_SRV.get()
 }
 
 /// Whether constant identity LDS accumulator inits are hoisted to entry
@@ -2322,10 +2329,12 @@ mod tests {
         let prev_mode = TEST_RDNA_WAVE32.replace(Some(0));
 
         assert_eq!(lower_cs(&plain, vec![], vec![], true, [64, 1, 1], 0).unwrap().wave_size, None);
+        assert_eq!(lower_cs(&plain, vec![], vec![], false, [64, 1, 1], 0).unwrap().wave_size, None);
         assert_eq!(lower_cs(&swizzle, vec![], vec![], true, [64, 1, 1], 0).unwrap().wave_size, Some(64));
 
         TEST_RDNA_WAVE32.set(Some(1));
         assert_eq!(lower_cs(&plain, vec![], vec![], true, [64, 1, 1], 0).unwrap().wave_size, Some(32));
+        assert_eq!(lower_cs(&plain, vec![], vec![], false, [64, 1, 1], 0).unwrap().wave_size, Some(32));
         assert_eq!(lower_cs(&swizzle, vec![], vec![], true, [64, 1, 1], 0).unwrap().wave_size, Some(32));
         assert_eq!(
             with_local_waves(|| lower_cs(&mbcnt, vec![], vec![], true, [64, 1, 1], 0).unwrap()).wave_size,
@@ -2677,5 +2686,472 @@ mod tests {
         rtn_atomic.extend_from_slice(&ds_read);
         rtn_atomic.push(S_ENDPGM);
         assert!(!check(&rtn_atomic, 64));
+    }
+
+    #[test]
+    fn memory_page_cse_srv_annotation_and_wide_flat_loads() {
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        let pre: [u32; 4] = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+        ];
+        // Build a 64-byte aligned 40-bit pointer in v[2:3]: v2 = (v0 << 6), v3 = 1 (page 0x10000).
+        let align64_ptr: [u32; 2] = [
+            0x3404_0086, // v_lshlrev_b32 v2, 6, v0
+            0x7E06_0281, // v_mov_b32 v3, 1
+        ];
+        let gld4 = |vdst: u32, off: u32| -> [u32; 2] {
+            [0xDC38_8000 | (off & 0xFFF), (vdst << 24) | (0x7D << 16) | 2]
+        };
+        let mut four_aligned = Vec::new();
+        four_aligned.extend_from_slice(&pre);
+        four_aligned.extend_from_slice(&align64_ptr);
+        four_aligned.extend_from_slice(&gld4(4, 0));
+        four_aligned.extend_from_slice(&gld4(8, 16));
+        four_aligned.push(0x4A08_1104); // v_add_u32 v4, v4, v8
+        four_aligned.extend_from_slice(&gld4(8, 32));
+        four_aligned.push(0x4A08_1104); // v_add_u32 v4, v4, v8
+        four_aligned.extend_from_slice(&gld4(8, 48));
+        four_aligned.extend_from_slice(&[
+            0x4A08_1104, // v_add_u32 v4, v4, v8
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0401, // buffer_store_dword v4, v1, s[8:11], 0 offen
+            S_ENDPGM,
+        ]);
+
+        let prev_rdna = TEST_RDNA.replace(Some(super::super::super::rdna::ALL));
+        let prev_srv = TEST_MEMORY_SRV.replace(None);
+        // Default on RDNA: raw UAV `(11 | 0x1000)` (no `globallycoherent` `0x4000`)
+        // so random BVH/TLAS reads do not thrash L0 vector cache.
+        let l_rdna_default =
+            lower_cs(&four_aligned, layout.clone(), used.clone(), false, [32, 1, 1], 1 << 1)
+                .expect("aligned 4x global_load_dwordx4 lowers (default UAV)");
+        assert_eq!(
+            l_rdna_default.memory_lookups, 1,
+            "4 aligned loads in same 64B block share 1 SLOT_MEMORY lookup"
+        );
+        assert_eq!(l_rdna_default.memory_cache_hits, 3, "3 subsequent loads hit per-block page cache");
+        assert_eq!(
+            l_rdna_default.memory_props,
+            vec![11 | 0x1000],
+            "RDNA read-only non-spilled shader defaults to raw UAV (11 | 0x1000)"
+        );
+
+        // Opt-in `VESPER_MEMORY_SRV=1`: annotates read-only non-spilled shader as plain SRV `(11)`.
+        TEST_MEMORY_SRV.set(Some(true));
+        let l_rdna = lower_cs(&four_aligned, layout.clone(), used.clone(), false, [32, 1, 1], 1 << 1)
+            .expect("aligned 4x global_load_dwordx4 lowers (opt-in SRV)");
+        assert_eq!(l_rdna.memory_lookups, 1);
+        assert_eq!(l_rdna.memory_cache_hits, 3);
+        assert_eq!(
+            l_rdna.memory_props,
+            vec![11],
+            "RDNA read-only non-spilled shader annotates as plain SRV (11) when VESPER_MEMORY_SRV=1"
+        );
+        // Cache keys (`host_settings` and `translation_fingerprint`) distinguish `VESPER_MEMORY_SRV`.
+        let hs_srv = super::host_settings();
+        let fp_srv = super::super::super::translation_fingerprint();
+        TEST_MEMORY_SRV.set(Some(false));
+        assert_ne!(super::host_settings(), hs_srv, "host_settings must key on VESPER_MEMORY_SRV");
+        assert_ne!(
+            super::super::super::translation_fingerprint(),
+            fp_srv,
+            "translation_fingerprint must key on VESPER_MEMORY_SRV"
+        );
+        TEST_MEMORY_SRV.set(Some(true));
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::super::validator::Validator::load(
+            super::super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut dxil_uav = l_rdna_default.dxil.clone();
+            v.validate(&mut dxil_uav).expect("RDNA default UAV page-CSE DXIL validates");
+            let mut dxil = l_rdna.dxil.clone();
+            v.validate(&mut dxil).expect("RDNA SRV-annotated page-CSE DXIL validates");
+        }
+
+        // Non-RDNA keeps UAV annotation (11 | 0x1000) even with VESPER_MEMORY_SRV=1.
+        TEST_RDNA.set(Some(0));
+        let l_non_rdna = lower_cs(&four_aligned, layout.clone(), used.clone(), false, [32, 1, 1], 1 << 1)
+            .expect("non-RDNA lowers");
+        assert_eq!(l_non_rdna.memory_lookups, 1);
+        assert_eq!(l_non_rdna.memory_cache_hits, 3);
+        assert_eq!(l_non_rdna.memory_props, vec![11 | 0x1000]);
+
+        // Negative CSE test: +64 on a 64-byte aligned pointer may cross a 64 KiB page boundary.
+        TEST_RDNA.set(Some(super::super::super::rdna::ALL));
+        TEST_MEMORY_SRV.set(None);
+        let mut straddle = Vec::new();
+        straddle.extend_from_slice(&pre);
+        straddle.extend_from_slice(&align64_ptr);
+        straddle.extend_from_slice(&gld4(4, 0));
+        straddle.extend_from_slice(&gld4(8, 64));
+        straddle.extend_from_slice(&[
+            0x4A08_1104, // v_add_u32 v4, v4, v8
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0401,
+            S_ENDPGM,
+        ]);
+        let l_straddle = lower_cs(&straddle, layout.clone(), used.clone(), false, [32, 1, 1], 1 << 1)
+            .expect("straddle lowers");
+        assert_eq!(l_straddle.memory_lookups, 2, "+64 on 64B-aligned ptr must not CSE");
+        assert_eq!(l_straddle.memory_cache_hits, 0);
+
+        // Shader that also writes guest memory must NOT annotate loads as SRV (11).
+        let mut with_store = Vec::new();
+        with_store.extend_from_slice(&pre);
+        with_store.extend_from_slice(&align64_ptr);
+        with_store.extend_from_slice(&gld4(4, 0));
+        with_store.extend_from_slice(&[
+            0xDC70_8000,
+            0x007D_0402, // global_store_dword v[2:3], v4, off
+            S_ENDPGM,
+        ]);
+        let l_rw = lower_cs(&with_store, layout.clone(), used.clone(), false, [32, 1, 1], 1 << 1)
+            .expect("rw memory shader lowers");
+        assert!(
+            l_rw.memory_props.iter().all(|&p| p == (11 | 0x1000)),
+            "rw non-spilled memory shader keeps UAV annotation: {:?}",
+            l_rw.memory_props
+        );
+
+        // Live RDNA hardware check: reading a View::RawUav heap slot through the
+        // SRV-annotated `(11, 0)` handle returns the exact expected dwords.
+        #[cfg(windows)]
+        {
+            use super::super::super::host::{Dispatch, Host, Root, View};
+            let _one = super::super::super::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Ok(host) = Host::new(false)
+                && host.translation_caps().is_some_and(|(_, rdna)| rdna)
+            {
+                let cs = super::super::super::HostShader {
+                    stage: HwStage::Cs,
+                    dxil: l_rdna.dxil.clone(),
+                    user_data: l_rdna.user_data.clone(),
+                    samplers: Vec::new(),
+                    static_samplers: Vec::new(),
+                    root_cbvs: l_rdna.root_cbvs.clone(),
+                    root_srvs: l_rdna.root_srvs.clone(),
+                    root_uavs: l_rdna.root_uavs.clone(),
+                    root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                };
+                let (rs, pso) = host.compute_pipeline(&cs).expect("RDNA SRV memory PSO");
+                let mut ud = vec![0u32; cs.user_data_dwords().max(2) as usize];
+                for u in &cs.user_data {
+                    ud[u.index as usize] = match u.root {
+                        RootType::Table => 0,
+                        RootType::Other(k) if k == super::super::super::USER_MEMORY_BASE => 1,
+                        _ => 0,
+                    };
+                }
+                // Directory: page 0x10000 -> copy 1, start byte 0.
+                let mut dir = vec![0u32; (0x10000 + 2) * 2];
+                dir[0x10000 * 2] = 1;
+                dir[0x10000 * 2 + 1] = 0;
+                // Copy 1 buffer (raw UAV): 32 threads * 16 dwords (64 bytes each).
+                let copy_dwords: Vec<u32> = (0..(32 * 16)).map(|k| (k as u32 + 1) * 7).collect();
+                let out = host
+                    .dispatch(
+                        &rs,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(ud.clone())),
+                                (1, Root::Uav(super::super::super::MEMORY_FAULTS)),
+                                (2, Root::View { srv: true, data: dir.clone() }),
+                            ],
+                            views: &[
+                                View::RawUav(32),
+                                View::RawUav(1), // slot 1 = null copy 0
+                                View::Buffer {
+                                    data: &copy_dwords,
+                                    stride: super::super::super::host::Stride::Raw,
+                                },
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .expect("dispatch RDNA SRV memory shader");
+                for t in 0..32usize {
+                    let base = t * 16;
+                    let want = copy_dwords[base]
+                        .wrapping_add(copy_dwords[base + 4])
+                        .wrapping_add(copy_dwords[base + 8])
+                        .wrapping_add(copy_dwords[base + 12]);
+                    assert_eq!(out[0][t], want, "thread {t} mismatch");
+                }
+                // Also verify a raw UAV descriptor at `USER_MEMORY_BASE + 1` (the
+                // descriptor type `vesper-gpu/src/memory.rs` binds) reads cleanly
+                // through the SRV-annotated `(11, 0)` handle on RDNA hardware.
+                let out_uav = host
+                    .dispatch(
+                        &rs,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(ud.clone())),
+                                (1, Root::Uav(super::super::super::MEMORY_FAULTS)),
+                                (2, Root::View { srv: true, data: dir.clone() }),
+                            ],
+                            views: &[
+                                View::RawUav(32),
+                                View::RawUav(1),
+                                View::RawUav(32 * 16),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .expect("dispatch RDNA SRV memory shader on RawUav");
+                assert!(out_uav[0].iter().all(|&w| w == 0));
+            }
+        }
+
+        // `flat()` multi-dword `raw_dwords` vectorization under `WIDE`.
+        let flat_layout = vec![
+            crate::native::RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+            crate::native::RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 6,
+                slot: 2,
+            },
+        ];
+        let flat_used = vec![
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 1,
+                dwords: 4,
+                user_data: 6,
+                slot: 2,
+            },
+        ];
+        let flat_code = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0x3404_0084, // v_lshlrev_b32 v2, 4, v0
+            0xDC38_8000,
+            0x0406_0002, // global_load_dwordx4 v[4:7], v2, s[6:7]
+            0xE078_1000,
+            0x8002_0402, // buffer_store_dwordx4 v[4:7], v2, s[8:11], 0 offen
+            S_ENDPGM,
+        ];
+        let prev_opt = super::super::super::TEST_SHADER_OPT.replace(Some(super::super::super::bitcode::opt::DEFAULT));
+        let l_narrow = lower_cs(&flat_code, flat_layout.clone(), flat_used.clone(), false, [32, 1, 1], 8 << 1)
+            .expect("flat narrow lowers");
+        super::super::super::TEST_SHADER_OPT.set(Some(
+            super::super::super::bitcode::opt::DEFAULT | super::super::super::bitcode::opt::WIDE,
+        ));
+        let l_wide = lower_cs(&flat_code, flat_layout, flat_used, false, [32, 1, 1], 8 << 1)
+            .expect("flat wide lowers");
+        super::super::super::TEST_SHADER_OPT.set(prev_opt);
+        assert_eq!(l_narrow.raw_dwords_calls, 0);
+        assert_eq!(l_wide.raw_dwords_calls, 1, "flat global_load_dwordx4 uses raw_dwords under WIDE");
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::super::validator::Validator::load(
+            super::super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut dxil = l_wide.dxil.clone();
+            v.validate(&mut dxil).expect("wide flat DXIL validates");
+        }
+
+        TEST_MEMORY_SRV.set(prev_srv);
+        TEST_RDNA.set(prev_rdna);
+    }
+
+    #[test]
+    fn chunk_aligned_add_offset_collapses_eight_loads_to_one_memory_lookup() {
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }];
+        let gld1 = |vdst: u32, off: u32| -> [u32; 2] {
+            [0xDC30_8000 | (off & 0xFFF), (vdst << 24) | (0x7D << 16) | 2]
+        };
+        // Compute 64-byte-aligned address via 64-bit `v_lshlrev_b64` + 256-byte-aligned base
+        // (matching `f22a76fc` / `6d7fe774`):
+        //   v1 = 0; v[2:3] = v[0:1] << 6;
+        //   v4 = 0xFFFF_FF (so v4 << 8 = 0xFFFF_FF00, putting thread 3 at 0xFFFF_FFC0
+        //   where +64 carries across the 4 GiB 32-bit boundary into page 0x10000!);
+        //   v5 = 0; v[6:7] = v[4:5] << 8;
+        //   v2 = v2 + v6; v3 = 0;
+        // Wait: thread 0 -> base = 0xFFFF_FF00 -> +64 = 0xFFFF_FF40 (page 0xFFFF);
+        //       thread 3 -> base = 0xFFFF_FFC0 -> +64 = 0x1_0000_0000 (page 0x10000, carry!).
+        // Better: compute 64-bit `v[2:3] = (v0 << 6) + (v4 << 8)` with carry into v3,
+        // and issue 8 `global_load_dword`s at +64, +76, +80, +84, +88, +92, +100, +104.
+        let mut code = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD6FF_0002,
+            0x0002_0086, // v_lshlrev_b64 v[2:3], 6, v[0:1]
+            0x7E08_02FF,
+            0x00FF_FFFF, // v_mov_b32 v4, 0x00FF_FFFF
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0xD6FF_0006,
+            0x0002_0888, // v_lshlrev_b64 v[6:7], 8, v[4:5] -> v6 = 0xFFFF_FF00, v7 = 0
+            0x4A04_0D02, // v_add_nc_u32 v2, v2, v6
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E10_0280, // v_mov_b32 v8, 0 (accumulator)
+        ];
+        for off in [64u32, 76, 80, 84, 88, 92, 100, 104] {
+            code.extend_from_slice(&gld1(9, off));
+            code.push(0x4A10_1308); // v_add_nc_u32 v8, v8, v9
+        }
+        code.extend_from_slice(&[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0801, // buffer_store_dword v8, v1, s[8:11], 0 offen
+            S_ENDPGM,
+        ]);
+
+        let lowered = lower_cs(&code, layout, used, false, [32, 1, 1], 1 << 1)
+            .expect("8 chunk-aligned global loads lower");
+        assert_eq!(
+            lowered.memory_lookups, 1,
+            "8 loads at +64..+104 off 64B-aligned 64-bit-shifted base must share 1 SLOT_MEMORY lookup"
+        );
+        assert_eq!(
+            lowered.memory_cache_hits, 7,
+            "7 subsequent loads in [64, 128) must hit per-block mem_cache"
+        );
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::super::validator::Validator::load(
+            super::super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut dxil = lowered.dxil.clone();
+            v.validate(&mut dxil).expect("chunk-aligned CSE DXIL validates");
+        }
+
+        // Live GPU/WARP verification across the 32-bit 4 GiB carry boundary:
+        // thread 3 has base 0x0_FFFF_FFC0 -> +64 wraps to 0x1_0000_0000 (page 0x10000),
+        // threads 0..2 stay on page 0xFFFF (offsets 0xFF40, 0xFF80, 0xFFC0).
+        #[cfg(windows)]
+        {
+            use super::super::super::host::{Dispatch, Host, Root, View};
+            let _one = super::super::super::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Ok(host) = Host::new(false).or_else(|_| Host::new(true)) {
+                let cs = super::super::super::HostShader {
+                    stage: HwStage::Cs,
+                    dxil: lowered.dxil.clone(),
+                    user_data: lowered.user_data.clone(),
+                    samplers: Vec::new(),
+                    static_samplers: Vec::new(),
+                    root_cbvs: lowered.root_cbvs.clone(),
+                    root_srvs: lowered.root_srvs.clone(),
+                    root_uavs: lowered.root_uavs.clone(),
+                    root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                };
+                let (rs, pso) = host.compute_pipeline(&cs).expect("chunk-aligned CSE PSO");
+                let mut ud = vec![0u32; cs.user_data_dwords().max(2) as usize];
+                for u in &cs.user_data {
+                    ud[u.index as usize] = match u.root {
+                        RootType::Table => 0,
+                        RootType::Other(k) if k == super::super::super::USER_MEMORY_BASE => 1,
+                        _ => 0,
+                    };
+                }
+                // Map page 0xFFFF -> copy 1 @ byte 0, page 0x10000 -> copy 1 @ byte 0x10000.
+                let mut dir = vec![0u32; (0x10000 + 2) * 2];
+                dir[0xFFFF * 2] = 1;
+                dir[0xFFFF * 2 + 1] = 0;
+                dir[0x10000 * 2] = 1;
+                dir[0x10000 * 2 + 1] = 0x10000;
+                let copy_dwords: Vec<u32> = (0..(0x20000 / 4)).map(|k| (k as u32).wrapping_mul(2654435761) ^ 0xA5A5_5A5A).collect();
+                let out = host
+                    .dispatch(
+                        &rs,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(ud)),
+                                (1, Root::Uav(super::super::super::MEMORY_FAULTS)),
+                                (2, Root::View { srv: true, data: dir }),
+                            ],
+                            views: &[
+                                View::RawUav(32),
+                                View::RawUav(1),
+                                View::Buffer {
+                                    data: &copy_dwords,
+                                    stride: super::super::super::host::Stride::Raw,
+                                },
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .expect("dispatch chunk-aligned CSE shader");
+                let offs = [64u64, 76, 80, 84, 88, 92, 100, 104];
+                for t in 0..8u64 {
+                    // `v2 = (0xFFFF_FF00 + t * 64) mod 2^32`, `v3 = 0`.
+                    let lo = 0xFFFF_FF00u32.wrapping_add((t as u32) * 64);
+                    let mut want = 0u32;
+                    for &off in &offs {
+                        let full = u64::from(lo) + off;
+                        let page = (full >> 16) as usize;
+                        let within = (full & 0xFFFF) as usize;
+                        let val = match page {
+                            0xFFFF => copy_dwords[within / 4],
+                            0x10000 => copy_dwords[(0x10000 + within) / 4],
+                            _ => 0,
+                        };
+                        want = want.wrapping_add(val);
+                    }
+                    assert_eq!(out[0][t as usize], want, "thread {t} mismatch (lo={lo:#010x})");
+                }
+            }
+        }
     }
 }

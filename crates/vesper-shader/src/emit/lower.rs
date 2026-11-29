@@ -45,8 +45,8 @@ pub(super) use lower_opts::{
 };
 #[cfg(test)]
 pub(super) use lower_opts::{
-    test_fast_rcp, test_legacy_mul_plain, test_loop_limit_enabled, test_mesh_alloc_counts,
-    test_narrow_barrier, test_rdna_opt, test_rdna_wave32,
+    test_fast_rcp, test_legacy_mul_plain, test_loop_limit_enabled, test_memory_srv,
+    test_mesh_alloc_counts, test_narrow_barrier, test_rdna_opt, test_rdna_wave32,
 };
 
 type Why = &'static str;
@@ -118,6 +118,30 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Number of software `ftz()` sequences emitted.
+    #[cfg(test)]
+    pub ftz_emitted: u32,
+    /// Number of `dx.op.tertiary.f32(46)` (`FMad`) calls emitted.
+    #[cfg(test)]
+    pub fmad_emitted: u32,
+    /// Number of `SLOT_MEMORY` page lookups emitted (cache misses).
+    #[cfg(test)]
+    pub memory_lookups: u32,
+    /// Number of `Lower::memory` per-block page-translation cache hits.
+    #[cfg(test)]
+    pub memory_cache_hits: u32,
+    /// Resource property annotations (`props0`) emitted by `Lower::memory`.
+    #[cfg(test)]
+    pub memory_props: Vec<u32>,
+    /// Number of `raw_dwords` calls emitted.
+    #[cfg(test)]
+    pub raw_dwords_calls: u32,
+    /// Number of `Bin::UDiv` instructions in the lowered module (before opt).
+    #[cfg(test)]
+    pub udiv_emitted: u32,
+    /// Whether the module created the `@bvh_va_cache` private global.
+    #[cfg(test)]
+    pub has_bvh_va_cache: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -315,6 +339,16 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Cached page translation from [`Lower::memory`] valid in the current
+/// straight-line DXIL block chain (`Lower::mem_cache_block`).
+#[derive(Clone, Copy)]
+struct CachedMemoryPage {
+    handle: V,
+    start: V,
+    page_there: V,
+    guard: Option<V>,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -344,6 +378,19 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// Per-block page-translation cache for [`Lower::memory`], keyed by
+    /// `(page_base(lo), hi, store, uniform)`. Every cached entry's defining
+    /// block dominates `mem_cache_block`.
+    mem_cache: HashMap<(V, V, bool, bool), CachedMemoryPage>,
+    /// Per-block cache of chunk-aligned `(lo + chunk, hi + carry)` pairs for
+    /// [`Lower::address_plus`]. Every cached entry's defining block dominates
+    /// `mem_cache_block`.
+    offset_chunk_cache: HashMap<(V, V, u32), (V, V)>,
+    /// DXIL block dominated by all entries currently in `mem_cache` and
+    /// `offset_chunk_cache`.
+    mem_cache_block: usize,
+    /// Whether this program performs any guest-memory store or atomic.
+    has_memory_writes: bool,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -390,6 +437,18 @@ struct Lower<'a> {
     fast_rcp_collapsed: u32,
     #[cfg(test)]
     collapsed_fdivs: u32,
+    #[cfg(test)]
+    ftz_emitted: u32,
+    #[cfg(test)]
+    fmad_emitted: u32,
+    #[cfg(test)]
+    memory_lookups: u32,
+    #[cfg(test)]
+    memory_cache_hits: u32,
+    #[cfg(test)]
+    memory_props: Vec<u32>,
+    #[cfg(test)]
+    raw_dwords_calls: u32,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -1321,7 +1380,9 @@ pub fn host_settings() -> [u32; 5] {
         | (u32::from(super::rdna_opt_on()) << 3)
         | (u32::from(super::legacy_mul_plain_on()) << 4)
         | (u32::from(super::rdna_wave32()) << 5)
-        | (u32::from(lds_init_hoist_on()) << 8);
+        | (u32::from(lds_init_hoist_on()) << 8)
+        | (u32::from(super::memory_srv_on()) << 9)
+        | (u32::from(!intersect::bvh_va_cache_on()) << 10);
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
@@ -1723,6 +1784,15 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        let is_spilled = crate::spill::is_spilled(x.native);
+        let has_memory_writes = insts().any(|i| {
+            let n = i.name();
+            n.starts_with("global_store_")
+                || n.starts_with("global_atomic_")
+                || (is_spilled
+                    && matches!(i.fields, Fields::Buffer { .. })
+                    && (n.contains("store") || n.contains("atomic")))
+        });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -1878,10 +1948,7 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             } else if rdna_compute_wave32
-                || (!x.native.wave64
-                    && host_rdna() != 0
-                    && rdna_mode != 0
-                    && !x.res.bvh.is_empty())
+                || (!x.native.wave64 && host_rdna() != 0 && rdna_mode != 0)
             {
                 s.wave_size = Some(32);
             }
@@ -1985,6 +2052,10 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            mem_cache: HashMap::new(),
+            offset_chunk_cache: HashMap::new(),
+            mem_cache_block: usize::MAX,
+            has_memory_writes,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2040,6 +2111,18 @@ impl<'a> Lower<'a> {
             fast_rcp_collapsed: 0,
             #[cfg(test)]
             collapsed_fdivs: 0,
+            #[cfg(test)]
+            ftz_emitted: 0,
+            #[cfg(test)]
+            fmad_emitted: 0,
+            #[cfg(test)]
+            memory_lookups: 0,
+            #[cfg(test)]
+            memory_cache_hits: 0,
+            #[cfg(test)]
+            memory_props: Vec::new(),
+            #[cfg(test)]
+            raw_dwords_calls: 0,
             src0: None,
             console_lanes,
             split_lds,
@@ -2218,6 +2301,12 @@ impl<'a> Lower<'a> {
             }
         };
         let c = self.cur;
+        if sub.is_none() && n > 1 && Self::wide_loads() && let Some(h) = h {
+            for (k, x) in self.raw_dwords(h, off, n).into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
                 None => l.code_dword(byte),
@@ -2895,6 +2984,22 @@ impl<'a> Lower<'a> {
             uses_int64,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            ftz_emitted: self.ftz_emitted,
+            #[cfg(test)]
+            fmad_emitted: self.fmad_emitted,
+            #[cfg(test)]
+            memory_lookups: self.memory_lookups,
+            #[cfg(test)]
+            memory_cache_hits: self.memory_cache_hits,
+            #[cfg(test)]
+            memory_props: self.memory_props,
+            #[cfg(test)]
+            raw_dwords_calls: self.raw_dwords_calls,
+            #[cfg(test)]
+            udiv_emitted: self.s.m.count_bin(Bin::UDiv),
+            #[cfg(test)]
+            has_bvh_va_cache: self.s.has_bvh_va_cache(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3567,6 +3672,15 @@ impl<'a> Lower<'a> {
         Ok(Some((words[0], words[1])))
     }
 
+    /// Keeps `mem_cache` and `offset_chunk_cache` aligned with the current DXIL block.
+    fn sync_mem_cache_block(&mut self, c: usize) {
+        if self.mem_cache_block != c {
+            self.mem_cache.clear();
+            self.offset_chunk_cache.clear();
+            self.mem_cache_block = c;
+        }
+    }
+
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
@@ -3574,6 +3688,53 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
+        if off > 0 {
+            let off_u = off as u32;
+            let tz_full = self.s.m.known_low_zeros(lo, 8);
+            let tz = tz_full.min(16);
+            if tz > 0 {
+                let align = 1u32 << tz;
+                // When `lo` is provably aligned to a power of two strictly
+                // larger than `off_u`, `lo + off_u` cannot carry out of 32 bits
+                // or cross a 64 KiB page.
+                if off_u < align {
+                    let k = self.s.m.i32(off_u);
+                    return (self.s.m.bin(c, Bin::Add, lo, k), hi);
+                }
+                // Split `off_u = chunk + rem` where `chunk` is a multiple of
+                // `align` and `rem < align`. Carry depends only on `lo + chunk`,
+                // and `chunk_lo + rem` never carries or crosses a 64 KiB page,
+                // so all loads in `[chunk, chunk + align)` share one `mem_cache`
+                // entry keyed on `(chunk_lo, chunk_hi)`.
+                if tz >= 4 {
+                    let chunk = off_u & !(align - 1);
+                    let rem = off_u & (align - 1);
+                    self.sync_mem_cache_block(c);
+                    let (chunk_lo, chunk_hi) =
+                        if let Some(&cached) = self.offset_chunk_cache.get(&(lo, hi, chunk)) {
+                            cached
+                        } else {
+                            let ck = self.s.m.i32(chunk);
+                            let sum = self.s.m.bin(c, Bin::Add, lo, ck);
+                            let next_hi = if chunk < (1u32 << tz_full.min(31)) {
+                                hi
+                            } else {
+                                let wrapped = self.s.m.cmp(c, pred::IULT, sum, lo);
+                                let one = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+                                self.s.m.bin(c, Bin::Add, hi, one)
+                            };
+                            let pair = (sum, next_hi);
+                            self.offset_chunk_cache.insert((lo, hi, chunk), pair);
+                            pair
+                        };
+                    if rem == 0 {
+                        return (chunk_lo, chunk_hi);
+                    }
+                    let rk = self.s.m.i32(rem);
+                    return (self.s.m.bin(c, Bin::Add, chunk_lo, rk), chunk_hi);
+                }
+            }
+        }
         let k = self.s.m.i32(off as u32);
         let sum = self.s.m.bin(c, Bin::Add, lo, k);
         // Up: a carry when the sum wrapped below `lo`. Down: a borrow when
@@ -3599,6 +3760,31 @@ impl<'a> Lower<'a> {
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, uniform: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
+        self.sync_mem_cache_block(c);
+        let base_lo = self.s.m.page_base(lo, 8);
+        let key = (base_lo, hi, store, uniform);
+        let cached = self
+            .mem_cache
+            .get(&key)
+            .or_else(|| (!uniform).then(|| self.mem_cache.get(&(base_lo, hi, store, true))).flatten())
+            .copied();
+        if let Some(hit) = cached
+            && (hit.guard.is_none() || hit.guard == guard)
+        {
+            #[cfg(test)]
+            {
+                self.memory_cache_hits += 1;
+            }
+            self.page_there = Some(hit.page_there);
+            let k64k = self.s.m.i32(0xFFFF);
+            let within = self.s.m.bin(c, Bin::And, lo, k64k);
+            let byte = self.s.m.bin(c, Bin::Add, hit.start, within);
+            return (hit.handle, byte);
+        }
+        #[cfg(test)]
+        {
+            self.memory_lookups += 1;
+        }
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
@@ -3660,7 +3846,8 @@ impl<'a> Lower<'a> {
         );
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let page_there = self.s.m.cmp(c, pred::NE, copy, zero);
+        self.page_there = Some(page_there);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -3669,10 +3856,35 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        // The builder's threads read what others of the dispatch wrote (a
-        // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, !uniform, (11 | 0x1000 | coherent, 0));
+        // Default to raw UAV `(11 | 0x1000 | coherent, 0)` so random BVH/TLAS
+        // reads do not thrash RDNA L0 vector cache (`coherent = 0` for non-writing
+        // shaders still omits `globallycoherent` `0x4000`). Opt-in
+        // `VESPER_MEMORY_SRV=1` annotates read-only non-spilled shaders as SRV `(11, 0)`.
+        let is_spilled = crate::spill::is_spilled(self.x.native);
+        let props = if !store
+            && !is_spilled
+            && !self.has_memory_writes
+            && host_rdna() != 0
+            && super::memory_srv_on()
+        {
+            (11, 0)
+        } else {
+            let coherent = if is_spilled && self.has_memory_writes { 0x4000 } else { 0 };
+            (11 | 0x1000 | coherent, 0)
+        };
+        let h = self.s.heap_handle(c, slot, false, !uniform, props);
+        #[cfg(test)]
+        self.memory_props.push(props.0);
+        self.mem_cache.insert(
+            key,
+            CachedMemoryPage {
+                handle: h,
+                start,
+                page_there,
+                guard,
+            },
+        );
+        self.mem_cache_block = c;
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4408,6 +4620,10 @@ impl<'a> Lower<'a> {
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
+        #[cfg(test)]
+        {
+            self.fmad_emitted += 1;
+        }
         self.s.op(
             self.cur,
             "tertiary.f32",
@@ -4629,6 +4845,10 @@ impl<'a> Lower<'a> {
     /// Flushes f32 subnormals to signed zero, keeping all other values and
     /// the sign of zero intact.
     fn ftz(&mut self, x: V) -> V {
+        #[cfg(test)]
+        {
+            self.ftz_emitted += 1;
+        }
         let c = self.cur;
         let bits = self.as_int(x);
         let exp_mask = self.s.m.i32(0x7F80_0000);
@@ -4649,7 +4869,15 @@ impl<'a> Lower<'a> {
         if host_rdna() != 0 && super::legacy_mul_plain_on() {
             return self.fmad(a, b, c);
         }
-        let (a, b, c) = (self.ftz(a), self.ftz(b), self.ftz(c));
+        // On AMD RDNA, SM 6.6 FP32 `v_fma_f32` / `v_cmp_eq_f32` / `v_add_f32`
+        // already flush denormals to zero in hardware. Skipping software `ftz`
+        // also preserves the original SSA values so `bounded()` / `float_k()`
+        // can recognize finite/constant operands and emit a single `FMad`.
+        let (a, b, c) = if host_rdna() != 0 {
+            (a, b, c)
+        } else {
+            (self.ftz(a), self.ftz(b), self.ftz(c))
+        };
         let cur = self.cur;
         let fused = self.fmad(a, b, c);
         let zero = self.s.m.f32(0);
@@ -4658,7 +4886,7 @@ impl<'a> Lower<'a> {
                 self.s.m.bounded(a, 12).is_some(),
                 self.s.m.bounded(b, 12).is_some(),
             );
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(f32::is_normal);
             if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
                 return fused;
             }
@@ -5272,6 +5500,13 @@ impl<'a> Lower<'a> {
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        if self.mem_cache_block == head {
+            self.mem_cache_block = join;
+        } else {
+            self.mem_cache.clear();
+            self.offset_chunk_cache.clear();
+            self.mem_cache_block = join;
+        }
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -6870,6 +7105,10 @@ impl<'a> Lower<'a> {
     /// `x = 0` are one dword out of the view and its first one, where one
     /// call from `x - 4` on would read both out of it.
     fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
+        #[cfg(test)]
+        {
+            self.raw_dwords_calls += 1;
+        }
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::with_capacity(count as usize);
@@ -7868,141 +8107,34 @@ impl<'a> Lower<'a> {
     }
 
     /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
+    /// `0 <= a <= d` and `1 <= w <= 16`: what the console's buffer unit gives
+    /// for a normalized code. The host's division is not exact (the RX 6700 XT
     /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
     /// and titles truncate `x * d` back to the code (a material index in a
     /// vertex colour's alpha), which a quotient one ulp low turns into the
     /// code below.
     ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16), which take
-    /// [`Self::exact_norm`]. The host's conversion of a larger integer is
-    /// not relied on: WARP rounds those above 2^31 otherwise.
+    /// Computed with a bit-exact compensated FMA (`f = a as f32`, `lo = f * k_lo`,
+    /// `q = fma(f, k_hi, lo)` where `k_hi = (1.0f64 / d) as f32` and
+    /// `k_lo = (1.0f64 / d - k_hi as f64) as f32`), verified exhaustively to
+    /// match `(a as f64 / d as f64) as f32` bit-for-bit across every `w` in
+    /// `1..=16` and every `a` in `0..=d`.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if matches!(w, 11 | 12) {
-            return self.exact_norm(a, w);
-        }
         let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-        }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
-    }
-
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
-    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
-    /// formats near 0), then rounded to 24 bits to nearest even with the
-    /// remainder as sticky bit, and assembled as float bits.
-    fn exact_norm(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
-        let kv = k(self, kk);
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        let mut rem = a;
-        if r != 1 {
-            let rv = k(self, r);
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-            rem = self.s.m.bin(c, Bin::URem, t, dv);
-        }
-        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
-        // shift below is added.
-        let mut bias = k(self, 127 + 23 - 32);
-        if kk < 1 << 24 {
-            // Fewer than 25 bits for the smallest codes: 8 more.
-            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            let rest = self.s.m.bin(c, Bin::URem, t, dv);
-            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
-            let wide = self.s.m.bin(c, Bin::Or, wide, more);
-            let limit = k(self, 1 << 24);
-            let small = self.s.m.cmp(c, pred::IULT, q, limit);
-            q = self.s.m.select(c, small, wide, q);
-            rem = self.s.m.select(c, small, rest, rem);
-            let b40 = k(self, 127 + 23 - 40);
-            bias = self.s.m.select(c, small, b40, bias);
-        }
-        // Bits to drop: the bit length less 24, 1 to 8.
-        let mut shift = one;
-        for bit in 25..32 {
-            let at = k(self, 1 << bit);
-            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
-            let add = self.s.m.select(c, ge, one, zero);
-            shift = self.s.m.bin(c, Bin::Add, shift, add);
-        }
-        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
-        let below = self.s.m.bin(c, Bin::Sub, shift, one);
-        let half = self.s.m.bin(c, Bin::LShr, q, below);
-        let half = self.s.m.bin(c, Bin::And, half, one);
-        let low = self.s.m.bin(c, Bin::Shl, one, below);
-        let low = self.s.m.bin(c, Bin::Sub, low, one);
-        let low = self.s.m.bin(c, Bin::And, q, low);
-        let rest = self.s.m.bin(c, Bin::Or, low, rem);
-        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
-        let odd = self.s.m.bin(c, Bin::And, mant, one);
-        let tie = self.s.m.select(c, sticky, one, odd);
-        let up = self.s.m.bin(c, Bin::And, half, tie);
-        let mant = self.s.m.bin(c, Bin::Add, mant, up);
-        // Rounding up to 2^24 moves to the next exponent.
-        let k24 = k(self, 24);
-        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
-        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
-        let e = self.s.m.bin(c, Bin::Add, bias, shift);
-        let e = self.s.m.bin(c, Bin::Add, e, carry);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::Shl, e, k23);
-        let fraction = k(self, 0x7F_FFFF);
-        let m = self.s.m.bin(c, Bin::And, mant, fraction);
-        let bits = self.s.m.bin(c, Bin::Or, e, m);
-        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
-        self.s.m.select(c, is_zero, zero, bits)
+        let d = ((1u32 << w) - 1) as f64;
+        let inv = 1.0f64 / d;
+        let k_hi = inv as f32;
+        let k_lo = (inv - f64::from(k_hi)) as f32;
+        let f = self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32);
+        let k_hi_v = self.s.m.f32(k_hi.to_bits());
+        let q = if k_lo == 0.0 {
+            self.s.m.bin(c, Bin::Mul, f, k_hi_v)
+        } else {
+            let k_lo_v = self.s.m.f32(k_lo.to_bits());
+            let lo = self.s.m.bin(c, Bin::Mul, f, k_lo_v);
+            self.fmad(f, k_hi_v, lo)
+        };
+        self.as_int(q)
     }
 
     /// Channels of buffer format `format`, as [`Self::format_load`] gives
@@ -12737,6 +12869,12 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            if raw.is_some() && count > 1 && Self::wide_loads() {
+                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);

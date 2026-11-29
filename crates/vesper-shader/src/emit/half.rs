@@ -106,9 +106,14 @@ impl Lower<'_> {
     }
 
     /// The clamp of an f16 result (bits, the high half zero) to [0, 1]: +0
-    /// for NaN and for -0, decided on the bits, where the host's saturate
-    /// may keep a -0.
+    /// for NaN and for -0, decided on the bits, where a non-RDNA host's
+    /// saturate may keep a -0. On AMD RDNA (`host_rdna() != 0`), native
+    /// `dx.op.unary.f16(7)` (`saturate`) folds into the hardware `.clamp`
+    /// modifier and maps both NaN and -0 to +0.
     pub(super) fn clamp16(&mut self, x: V) -> V {
+        if host_rdna() != 0 {
+            return self.half_op("unary.f16", 7, &[x]);
+        }
         let c = self.cur;
         // Unsigned, every negative half (-0 and negative NaNs included)
         // and every positive NaN lies above +infinity.

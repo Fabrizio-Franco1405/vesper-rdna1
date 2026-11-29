@@ -372,6 +372,20 @@ impl Host {
         }
     }
 
+    /// Driver-compiled cached pipeline blob (AMD PAL ELF on RDNA), if exposed.
+    pub fn cached_blob(pso: &ID3D12PipelineState) -> Option<Vec<u8>> {
+        // SAFETY: plain COM query on a live pipeline state object.
+        let blob = unsafe { pso.GetCachedBlob() }.ok()?;
+        // SAFETY: `blob` stays alive for the slice copy.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            )
+        };
+        Some(bytes.to_vec())
+    }
+
     /// The name of the adapter that actually created the device.
     pub fn adapter_name(&self) -> Option<String> {
         let desc = adapter_desc(&self.device).ok()?;

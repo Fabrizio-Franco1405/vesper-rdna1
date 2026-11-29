@@ -329,6 +329,22 @@ struct Builder {
 }
 
 #[cfg(windows)]
+const BUILDER_OFF: u8 = 0;
+#[cfg(windows)]
+const BUILDER_PENDING: u8 = 1;
+#[cfg(windows)]
+const BUILDER_WHOLE: u8 = 2;
+
+/// Lock-free mirror of [`BUILDER`]'s build state (`BUILDER_OFF`, `BUILDER_PENDING`,
+/// `BUILDER_WHOLE`), updated under [`BUILDER`] on every state transition.
+#[cfg(windows)]
+static BUILDER_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BUILDER_OFF);
+
+/// Lock-free mirror of [`Builder::rests`], updated under [`BUILDER`].
+#[cfg(windows)]
+static BUILDER_RESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
 static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     pipelines: Vec::new(),
     whole: false,
@@ -417,7 +433,7 @@ pub(crate) fn bvh_input(hash: &str) -> bool {
 /// it off; also a live switch of `VESPER_AB`.
 #[cfg(windows)]
 pub(crate) fn bvh_input_skipped(this: This) -> bool {
-    if this.is_null() || builder_runs() || !crate::toggled!("VESPER_BVH_INPUT_SKIP") {
+    if this.is_null() || !crate::toggled!("VESPER_BVH_INPUT_SKIP") || builder_runs() {
         return false;
     }
     pipeline(this).shaders.iter().any(|s| s.bvh_input)
@@ -495,7 +511,7 @@ pub(crate) fn ray_only_skipped(this: This) -> bool {
     if this.is_null() {
         return false;
     }
-    let skip_ray_work = || !builder_runs() && crate::toggled!("VESPER_BVH_INPUT_SKIP");
+    let skip_ray_work = || crate::toggled!("VESPER_BVH_INPUT_SKIP") && !builder_runs();
     match pipeline(this).rt_only {
         RayOnly::No => false,
         RayOnly::Skin => skip_ray_work() && !*SKIN.get_or_init(|| env_on("VESPER_RT_SKIN")),
@@ -577,7 +593,9 @@ pub(crate) fn is_builder(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn builder_rests(why: &'static str) {
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    b.rests = crate::frame::current() + 2;
+    let rests = crate::frame::current() + 2;
+    b.rests = rests;
+    BUILDER_RESTS.store(rests, std::sync::atomic::Ordering::Release);
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
         tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
@@ -592,6 +610,17 @@ pub(crate) fn builder_runs() -> bool {
     if !*ALLOWED.get_or_init(|| std::env::var_os("VESPER_BVH_BUILDER").is_some_and(|v| v == "1")) {
         return false;
     }
+    let state = BUILDER_STATE.load(std::sync::atomic::Ordering::Acquire);
+    if state == BUILDER_OFF {
+        return false;
+    }
+    let rests = BUILDER_RESTS.load(std::sync::atomic::Ordering::Acquire);
+    if rests != 0 && crate::frame::current() < rests {
+        return false;
+    }
+    if state == BUILDER_WHOLE {
+        return true;
+    }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
         return false;
@@ -602,6 +631,7 @@ pub(crate) fn builder_runs() -> bool {
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
     if !missing.is_empty() {
         b.off = b.pipelines.len();
+        BUILDER_STATE.store(BUILDER_OFF, std::sync::atomic::Ordering::Release);
         tracing::warn!(
             missing = missing.len(),
             of = b.pipelines.len(),
@@ -616,6 +646,7 @@ pub(crate) fn builder_runs() -> bool {
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
     b.whole = true;
+    BUILDER_STATE.store(BUILDER_WHOLE, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -842,6 +873,7 @@ fn hand_out(
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
         b.whole = false;
+        BUILDER_STATE.store(BUILDER_PENDING, std::sync::atomic::Ordering::Release);
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),

@@ -2944,6 +2944,8 @@ fn native_f16_zeros_nans_and_clamp_are_the_consoles() {
         .map(|(name, op, want)| (name, build_native_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3))), want))
         .collect();
         let median = build_native_cs(&vop3(0x357, 0, vgpr(1), vgpr(2), vgpr(3)));
+        // v_add_f16 v0, v1, v2 clamp
+        let clamped = build_native_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, true));
         lower::TEST_RDNA.set(None);
         for (name, shader, want) in &built {
             run_native_cases(shader, &zeros, |backend, _, inp, got| {
@@ -2955,21 +2957,21 @@ fn native_f16_zeros_nans_and_clamp_are_the_consoles() {
             Some(want) => assert_eq!(got as u16, want, "{backend}, rdna {bits}: v_med3_f16 {inp:x?}"),
             None => assert!(is_f16_nan(got as u16), "{backend}: v_med3_f16 of NaNs = {got:#x}"),
         });
+        let clamp: &[([u32; 4], u16)] = &[
+            ([nz, nz, 0, 0], 0),
+            ([nan, h1, 0, 0], 0),
+            ([0xFE00, h1, 0, 0], 0),
+            ([h1, h1, 0, 0], 0x3C00),
+            ([0x3800, 0, 0, 0], 0x3800),
+            ([hn2, h1, 0, 0], 0),
+            ([0x0001, 0, 0, 0], 0x0001), // positive f16 subnormal preserved
+            ([0x8001, 0, 0, 0], 0),      // negative f16 subnormal -> +0
+        ];
+        let cinputs: Vec<[u32; 4]> = clamp.iter().map(|c| c.0).collect();
+        run_native_cases(&clamped, &cinputs, |backend, i, inp, got| {
+            assert_eq!(got as u16, clamp[i].1, "{backend}, rdna {bits}: v_add_f16 clamp {inp:x?}");
+        });
     }
-    // v_add_f16 v0, v1, v2 clamp
-    let shader = build_native_cs(&vop3_mod(0x132, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, true));
-    let clamp: &[([u32; 4], u16)] = &[
-        ([nz, nz, 0, 0], 0),
-        ([nan, h1, 0, 0], 0),
-        ([0xFE00, h1, 0, 0], 0),
-        ([h1, h1, 0, 0], 0x3C00),
-        ([0x3800, 0, 0, 0], 0x3800),
-        ([hn2, h1, 0, 0], 0),
-    ];
-    let inputs: Vec<[u32; 4]> = clamp.iter().map(|c| c.0).collect();
-    run_native_cases(&shader, &inputs, |backend, i, inp, got| {
-        assert_eq!(got as u16, clamp[i].1, "{backend}: v_add_f16 clamp {inp:x?}");
-    });
 }
 
 /// The SFI0 native 16-bit bit (and the 16-bit data layout, which the
@@ -3010,4 +3012,194 @@ fn hosts_that_round_f16_fmad_twice_keep_the_f32_path() {
             hardware.rounds_f16_fmad_once(),
         );
     }
+}
+
+fn valu_native(body: &[u32]) -> NativeProgram {
+    let mut words = Vec::new();
+    words.push(s_mov_b32(5, 0x80));
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    for i in 0..4u8 {
+        words.push(vop1(0x001, i + 1, sgpr(i)));
+    }
+    words.extend_from_slice(body);
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+/// Exhaustive bit-for-bit proof that compensated FMA (`f.mul_add(k_hi, f * k_lo)`)
+/// produces the exact IEEE 754 `f32` bits of `(a as f64 / d as f64) as f32` for
+/// every normalized bit width `w in 1..=16` and every code `a in 0..=(2^w - 1)`,
+/// and that `2_10_10_10_UNORM` and `16_16_SNORM` unpack emits zero `UDiv`.
+#[test]
+fn compensated_fma_norm_quotient_is_bit_exact_for_all_widths_1_to_16() {
+    for w in 1u32..=16 {
+        let d_u32 = (1u32 << w) - 1;
+        let d = f64::from(d_u32);
+        let inv = 1.0f64 / d;
+        let k_hi = inv as f32;
+        let k_lo = (inv - f64::from(k_hi)) as f32;
+        for a in 0..=d_u32 {
+            let want = (f64::from(a) / d) as f32;
+            let f = a as f32;
+            let got = if k_lo == 0.0 {
+                f * k_hi
+            } else {
+                f.mul_add(k_hi, f * k_lo)
+            };
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "w={w} a={a}/{d_u32}: got {:#010x}, want {:#010x}",
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+    // Verify 2_10_10_10_UNORM (format 37 = xyzw) and 16_16_SNORM (format 18 = xy)
+    // emit zero `Bin::UDiv` instructions in the lowered module.
+    for (name, format) in [("2_10_10_10_UNORM", 37u8), ("16_16_SNORM", 18u8)] {
+        let mut body = buffer_store_dword(1, 8, 0).to_vec();
+        body.extend(mtbuf(0, 0, 8, format));
+        let native = valu_native(&body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            native16: false,
+        })
+        .expect("lower");
+        assert_eq!(lowered.udiv_emitted, 0, "{name} format_load emitted UDiv");
+    }
+}
+
+/// Under `host_rdna() != 0`, `legacy_fmad` skips software `ftz()` so `bounded()`
+/// and `float_k()` see constant/bounded operands directly and emit a single
+/// `FMad`, while dynamic unbounded operands still preserve `0.0 * Inf = 0.0`.
+#[test]
+fn legacy_fmad_rdna_skips_ftz_and_keeps_dynamic_zero_times_inf() {
+    const TWO: u16 = 244; // inline 2.0f32
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let lower_with_rdna = |body: &[u32], rdna_bits: u32| {
+        let prev = lower::TEST_RDNA.replace(Some(rdna_bits));
+        let native = valu_native(body);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            native16: false,
+        })
+        .expect("lower");
+        lower::TEST_RDNA.set(prev);
+        lowered
+    };
+
+    // Constant non-zero factor: `v_mad_legacy_f32 v0, v1, 2.0, v3` -> 1 FMad, 0 ftz.
+    let const_body = vop3(0x140, 0, a, TWO, c);
+    let r_const = lower_with_rdna(&const_body, super::rdna::ALL);
+    let nr_const = lower_with_rdna(&const_body, 0);
+    assert_eq!(r_const.ftz_emitted, 0, "RDNA legacy_fmad must skip software ftz");
+    assert_eq!(r_const.fmad_emitted, 1, "constant-factor legacy_fmad emits 1 FMad");
+    assert_eq!(nr_const.ftz_emitted, 3, "non-RDNA legacy_fmad keeps software ftz");
+    assert!(
+        r_const.dxil.len() < nr_const.dxil.len(),
+        "RDNA constant legacy_fmad ({}) must be smaller than non-RDNA ({})",
+        r_const.dxil.len(),
+        nr_const.dxil.len()
+    );
+
+    // Bounded factors: sat(v1) * sat(v2) + v3 -> 1 FMad, 0 ftz, smaller than dynamic.
+    let mut bounded_body = Vec::new();
+    bounded_body.extend_from_slice(&vop3_mod(0x110, 5, a, a, 0, 0, 0, 0, true));
+    bounded_body.extend_from_slice(&vop3_mod(0x110, 6, b, b, 0, 0, 0, 0, true));
+    bounded_body.extend_from_slice(&vop3(0x140, 0, vgpr(5), vgpr(6), c));
+    let r_bounded = lower_with_rdna(&bounded_body, super::rdna::ALL);
+    assert_eq!(r_bounded.ftz_emitted, 0, "bounded RDNA legacy_fmad must skip ftz");
+    assert_eq!(r_bounded.fmad_emitted, 1, "bounded RDNA legacy_fmad emits 1 FMad");
+
+    // Dynamic unbounded operands: 0 ftz under RDNA, and 0.0 * Inf/NaN + c == +0 + c.
+    let dyn_body = vop3(0x140, 0, a, b, c);
+    let r_dyn = lower_with_rdna(&dyn_body, super::rdna::ALL);
+    assert_eq!(r_dyn.ftz_emitted, 0, "dynamic RDNA legacy_fmad skips software ftz");
+    assert_eq!(r_dyn.fmad_emitted, 1);
+
+    let prev = lower::TEST_RDNA.replace(Some(super::rdna::ALL));
+    let shader = build_valu_cs(&dyn_body);
+    lower::TEST_RDNA.set(prev);
+    let cases = [
+        [0.0f32.to_bits(), f32::INFINITY.to_bits(), 5.0f32.to_bits(), 0],
+        [f32::INFINITY.to_bits(), 0.0f32.to_bits(), 5.0f32.to_bits(), 0],
+        [0.0f32.to_bits(), f32::NAN.to_bits(), 5.0f32.to_bits(), 0],
+        [(-0.0f32).to_bits(), f32::NEG_INFINITY.to_bits(), (-0.0f32).to_bits(), 0],
+        [2.0f32.to_bits(), 3.0f32.to_bits(), 1.0f32.to_bits(), 0],
+    ];
+    let expected = [5.0f32, 5.0, 5.0, 0.0, 7.0];
+    run_cases(&shader, &cases, |backend, i, _, got| {
+        let g = f32::from_bits(got);
+        let w = expected[i];
+        // `rdna::LEGACY` allows either sign of zero (module docs `rdna::LEGACY`).
+        let ok = if w == 0.0 { g == 0.0 } else { got == w.to_bits() };
+        assert!(
+            ok,
+            "{backend}: dynamic RDNA legacy_fmad case {i}: got {g} ({got:#010x}), want {w} ({:#010x})",
+            w.to_bits()
+        );
+    });
 }

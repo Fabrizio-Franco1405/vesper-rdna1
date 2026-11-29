@@ -1012,14 +1012,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
 
 #[cfg_attr(test, allow(dead_code))]
 fn translate_inner(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
-    let (mut i, mut calls, mut closed) = (0, 0, false);
+    let (mut i, mut calls, mut closed) = (0, 0u64, false);
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
-        if calls % 64 == 0 {
+        if calls.is_multiple_of(64) {
             skip = left();
         }
         if op == UPLOAD {
@@ -1245,7 +1245,7 @@ mod tests {
     /// [`super::translate`] in the tests: no list is made, the calls are
     /// written into [`LOG`].
     pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
-        let (mut i, mut calls, mut closed) = (0, 0, false);
+        let (mut i, mut calls, mut closed) = (0, 0u64, false);
         while i < stream.len() {
             let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
             let w = &stream[i + 1..i + 1 + len];

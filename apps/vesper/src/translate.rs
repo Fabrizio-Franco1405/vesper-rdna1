@@ -151,7 +151,7 @@ struct Checks {
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
     validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    host: Option<(Host, emit::HostShader, Option<host::AmdExtGuard>)>,
 }
 
 /// Worker threads for `--jobs`: every logical core when it is not given, as
@@ -255,15 +255,24 @@ pub fn run(
         vesper_core::ensure_outside_repo(Path::new(&dir))?;
     }
     let paths = crate::default_paths(paths)?;
-    let (host_caps, native16) = if pipelines {
+    let (host_caps, native16, hw_bvh_op) = if pipelines {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         if let Some(name) = host.adapter_name() {
             println!("pipeline adapter: {name}");
         }
-        (host.translation_caps(), host.native16())
+        let op = if vesper_shader::emit::hw_bvh_switch() {
+            host::enable_amd_bvh(&host.device).map_or(0, |g| g.opcode)
+        } else {
+            0
+        };
+        (host.translation_caps(), host.native16(), op)
     } else {
-        (None, false)
+        (None, false, 0)
     };
+    if hw_bvh_op != 0 {
+        vesper_shader::emit::set_host_hw_bvh(hw_bvh_op);
+        println!("hw bvh       opcode {hw_bvh_op:#04x}");
+    }
     // Without VESPER_HOST_WAVE / VESPER_HOST_MAX_WAVE (`wave`, set per
     // worker), translate as for the adapter the pipelines are made on.
     if wave.is_none()
@@ -327,7 +336,14 @@ pub fn run(
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
                             host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                                .then(|| {
+                                    Host::new(false).ok().map(|h| {
+                                        let ext = (hw_bvh_op != 0)
+                                            .then(|| host::enable_amd_bvh(&h.device))
+                                            .flatten();
+                                        (h, host::stub_ps(), ext)
+                                    })
+                                })
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -764,16 +780,30 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    if let Some((h, stub_ps, _)) = &checks.host {
         let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+            HwStage::Vs => h.pipeline(&shader, stub_ps).map(|(_, p)| p),
+            HwStage::Cs => h.compute_pipeline(&shader).map(|(_, p)| p),
+            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(|(_, p)| p),
+            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(|(_, p)| p)),
         };
         match made {
-            Ok(()) => {
+            Ok(pso) => {
                 *counter(t, shader.stage, 3) += 1;
+                if t.list
+                    && std::env::var_os("VESPER_DUMP_PSO").is_some_and(|v| v == "1")
+                    && let Ok(dir) = std::env::var("VESPER_EMIT_DUMP")
+                    && let Some(blob) = Host::cached_blob(&pso)
+                {
+                    let name: String = label()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    let _ = std::fs::write(
+                        format!("{dir}/{}.pso", &name[name.len().saturating_sub(100)..]),
+                        blob,
+                    );
+                }
                 if t.list {
                     t.lines.push(format!("{}  pipeline created", label()));
                 }

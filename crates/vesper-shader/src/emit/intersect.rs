@@ -25,7 +25,7 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
-use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Tag, Term, V, Why, flags, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Tag, Term, V, Why, pred};
 use crate::bvh;
 use crate::resource::BvhNodes;
 
@@ -42,6 +42,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Override for [`fast_bvh_on`] in unit tests.
     pub(in crate::emit) static TEST_FAST_BVH: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Override for [`bvh_va_cache_on`] in unit tests.
+    pub(in crate::emit) static TEST_BVH_VA_CACHE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -85,6 +88,17 @@ pub fn fast_bvh_on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_FAST_BVH").is_none_or(|v| v != "0"))
+}
+
+/// Whether hardware BVH intersection (`bvh_hw`) uses the per-lane 1-entry
+/// 64 KiB page-VA cache (`VESPER_BVH_VA_CACHE=0` disables; on by default).
+pub fn bvh_va_cache_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BVH_VA_CACHE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_BVH_VA_CACHE").is_none_or(|v| v != "0"))
 }
 
 /// Where the instruction's node is.
@@ -339,9 +353,6 @@ impl<'a> Lower<'a> {
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
         let is_valid = self.s.m.cmp(head, pred::IULT, kind, k6);
         let lookup_block = self.s.m.new_block();
-        let cache_hit_block = self.s.m.new_block();
-        let cache_miss_block = self.s.m.new_block();
-        let check_block = self.s.m.new_block();
         let hw_block = self.s.m.new_block();
         let slow_block = self.s.m.new_block();
         let fault_block = self.s.m.new_block();
@@ -352,7 +363,7 @@ impl<'a> Lower<'a> {
             .terminate(head, Term::CondBr(is_valid, lookup_block, join));
 
         // Look up the 64-bit host GPU VA for this 64 KiB guest page, checking
-        // the per-lane 1-entry cache first to avoid redundant SRV loads.
+        // the per-lane 1-entry cache first when `bvh_va_cache_on()` is enabled.
         self.cur = lookup_block;
         let lc = lookup_block;
         let (k16, k8) = (self.s.m.i32(16), self.s.m.i32(0xFF));
@@ -365,62 +376,85 @@ impl<'a> Lower<'a> {
             .s
             .op(lc, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
-
-        let cache = self.s.bvh_va_cache();
-        let p_page = self.s.m.element(lc, cache, zero);
-        let cached_page = self.s.m.load(lc, p_page);
-        let cache_hit = self.s.m.cmp(lc, pred::EQ, page, cached_page);
-        self.s
-            .m
-            .terminate(lc, Term::CondBr(cache_hit, cache_hit_block, cache_miss_block));
-
-        // Cache hit: reuse `(cached_va_lo, cached_va_hi)` without touching `SLOT_MEMORY_VAS`.
-        self.cur = cache_hit_block;
-        let hit_p_lo = self.s.m.element(cache_hit_block, cache, one);
-        let hit_p_hi = self.s.m.element(cache_hit_block, cache, two);
-        let hit_va_lo = self.s.m.load(cache_hit_block, hit_p_lo);
-        let hit_va_hi = self.s.m.load(cache_hit_block, hit_p_hi);
-        self.s.m.terminate(cache_hit_block, Term::Br(check_block));
-
-        // Cache miss: load from `SLOT_MEMORY_VAS` and populate the per-lane cache.
-        self.cur = cache_miss_block;
-        let vas = self.s.root_srv_handle(SLOT_MEMORY_VAS);
         let (iu, both, align) = (
             self.s.m.undef(i32t),
             self.s.m.i8(3),
             self.s.m.i32(4),
         );
-        let va_off = self.s.m.bin(cache_miss_block, Bin::Shl, page, k3);
-        let loaded = self.s.op(
-            cache_miss_block,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[vas, va_off, iu, both, align],
-        );
-        let f_lo = self.s.m.extract(cache_miss_block, loaded, 0);
-        let miss_va_lo = self.as_int(f_lo);
-        let f_hi = self.s.m.extract(cache_miss_block, loaded, 1);
-        let miss_va_hi = self.as_int(f_hi);
-        let miss_p_page = self.s.m.element(cache_miss_block, cache, zero);
-        self.s.m.store(cache_miss_block, miss_p_page, page);
-        let miss_p_lo = self.s.m.element(cache_miss_block, cache, one);
-        self.s.m.store(cache_miss_block, miss_p_lo, miss_va_lo);
-        let miss_p_hi = self.s.m.element(cache_miss_block, cache, two);
-        self.s.m.store(cache_miss_block, miss_p_hi, miss_va_hi);
-        self.s.m.terminate(cache_miss_block, Term::Br(check_block));
 
-        self.cur = check_block;
-        let cc = check_block;
-        let va_lo = self.s.m.phi(cc, i32t);
-        self.s
-            .m
-            .set_phi(va_lo, vec![(hit_va_lo, cache_hit_block), (miss_va_lo, cache_miss_block)]);
-        let va_hi = self.s.m.phi(cc, i32t);
-        self.s
-            .m
-            .set_phi(va_hi, vec![(hit_va_hi, cache_hit_block), (miss_va_hi, cache_miss_block)]);
+        let (cc, va_lo, va_hi) = if bvh_va_cache_on() {
+            let cache_hit_block = self.s.m.new_block();
+            let cache_miss_block = self.s.m.new_block();
+            let check_block = self.s.m.new_block();
+            let cache = self.s.bvh_va_cache();
+            let p_page = self.s.m.element(lc, cache, zero);
+            let cached_page = self.s.m.load(lc, p_page);
+            let cache_hit = self.s.m.cmp(lc, pred::EQ, page, cached_page);
+            self.s
+                .m
+                .terminate(lc, Term::CondBr(cache_hit, cache_hit_block, cache_miss_block));
+
+            // Cache hit: reuse `(cached_va_lo, cached_va_hi)` without touching `SLOT_MEMORY_VAS`.
+            self.cur = cache_hit_block;
+            let hit_p_lo = self.s.m.element(cache_hit_block, cache, one);
+            let hit_p_hi = self.s.m.element(cache_hit_block, cache, two);
+            let hit_va_lo = self.s.m.load(cache_hit_block, hit_p_lo);
+            let hit_va_hi = self.s.m.load(cache_hit_block, hit_p_hi);
+            self.s.m.terminate(cache_hit_block, Term::Br(check_block));
+
+            // Cache miss: load from `SLOT_MEMORY_VAS` and populate the per-lane cache.
+            self.cur = cache_miss_block;
+            let vas = self.s.root_srv_handle(SLOT_MEMORY_VAS);
+            let va_off = self.s.m.bin(cache_miss_block, Bin::Shl, page, k3);
+            let loaded = self.s.op(
+                cache_miss_block,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[vas, va_off, iu, both, align],
+            );
+            let f_lo = self.s.m.extract(cache_miss_block, loaded, 0);
+            let miss_va_lo = self.as_int(f_lo);
+            let f_hi = self.s.m.extract(cache_miss_block, loaded, 1);
+            let miss_va_hi = self.as_int(f_hi);
+            let miss_p_page = self.s.m.element(cache_miss_block, cache, zero);
+            self.s.m.store(cache_miss_block, miss_p_page, page);
+            let miss_p_lo = self.s.m.element(cache_miss_block, cache, one);
+            self.s.m.store(cache_miss_block, miss_p_lo, miss_va_lo);
+            let miss_p_hi = self.s.m.element(cache_miss_block, cache, two);
+            self.s.m.store(cache_miss_block, miss_p_hi, miss_va_hi);
+            self.s.m.terminate(cache_miss_block, Term::Br(check_block));
+
+            self.cur = check_block;
+            let va_lo = self.s.m.phi(check_block, i32t);
+            self.s.m.set_phi(
+                va_lo,
+                vec![(hit_va_lo, cache_hit_block), (miss_va_lo, cache_miss_block)],
+            );
+            let va_hi = self.s.m.phi(check_block, i32t);
+            self.s.m.set_phi(
+                va_hi,
+                vec![(hit_va_hi, cache_hit_block), (miss_va_hi, cache_miss_block)],
+            );
+            (check_block, va_lo, va_hi)
+        } else {
+            let vas = self.s.root_srv_handle(SLOT_MEMORY_VAS);
+            let va_off = self.s.m.bin(lc, Bin::Shl, page, k3);
+            let loaded = self.s.op(
+                lc,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[vas, va_off, iu, both, align],
+            );
+            let f_lo = self.s.m.extract(lc, loaded, 0);
+            let va_lo = self.as_int(f_lo);
+            let f_hi = self.s.m.extract(lc, loaded, 1);
+            let va_hi = self.as_int(f_hi);
+            (lc, va_lo, va_hi)
+        };
 
         let mask16 = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(cc, Bin::And, low, mask16);
@@ -671,22 +705,36 @@ impl<'a> Lower<'a> {
 
     /// The node's title address, [`bvh::node_address`]: the descriptor's
     /// base (dword 0 and the low byte of dword 1, in 256-byte units) plus
-    /// `(pointer >> 3) << 6`.
+    /// `(pointer >> 3) << 6`. Computed in pure 32-bit arithmetic so RT
+    /// shaders avoid `flags::INT64` and 64-bit register pairs.
     fn bvh_address(&mut self, word0: V, word1: V, pointer: V, pointer_high: Option<V>) -> (V, V) {
         let c = self.cur;
-        let i64t = self.s.m.int(64);
-        let (zero, byte) = (self.s.m.i32(0), self.s.m.i32(0xff));
-        let base_high = self.s.m.bin(c, Bin::And, word1, byte);
-        let base = self.join64(word0, base_high);
-        let k8 = self.s.m.int_const(i64t, 8);
-        let base = self.s.m.bin(c, Bin::Shl, base, k8);
-        let p = self.join64(pointer, pointer_high.unwrap_or(zero));
-        let (mask, k3) = (self.s.m.int_const(i64t, !7i64), self.s.m.int_const(i64t, 3));
-        let p = self.s.m.bin(c, Bin::And, p, mask);
-        let p = self.s.m.bin(c, Bin::Shl, p, k3);
-        let a = self.s.m.bin(c, Bin::Add, base, p);
-        self.s.flags |= flags::INT64;
-        self.split64(a)
+        let i32t = self.s.t.i32;
+        let (k8, k24, byte) = (self.s.m.i32(8), self.s.m.i32(24), self.s.m.i32(0xff));
+        let base_lo = self.s.m.bin(c, Bin::Shl, word0, k8);
+        let word1_lo = self.s.m.bin(c, Bin::And, word1, byte);
+        let word1_shl = self.s.m.bin(c, Bin::Shl, word1_lo, k8);
+        let word0_hi = self.s.m.bin(c, Bin::LShr, word0, k24);
+        let base_hi = self.s.m.bin(c, Bin::Or, word1_shl, word0_hi);
+
+        let (mask, k3, k29) = (self.s.m.i32(!7u32), self.s.m.i32(3), self.s.m.i32(29));
+        let ptr_masked = self.s.m.bin(c, Bin::And, pointer, mask);
+        let p_lo = self.s.m.bin(c, Bin::Shl, ptr_masked, k3);
+        let ptr_top = self.s.m.bin(c, Bin::LShr, pointer, k29);
+        let p_hi = match pointer_high {
+            Some(ph) => {
+                let ph_shl = self.s.m.bin(c, Bin::Shl, ph, k3);
+                self.s.m.bin(c, Bin::Or, ph_shl, ptr_top)
+            }
+            None => ptr_top,
+        };
+
+        let a_lo = self.s.m.bin(c, Bin::Add, base_lo, p_lo);
+        let wrapped = self.s.m.cmp(c, pred::IULT, a_lo, base_lo);
+        let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+        let hi_sum = self.s.m.bin(c, Bin::Add, base_hi, p_hi);
+        let a_hi = self.s.m.bin(c, Bin::Add, hi_sum, carry);
+        (a_lo, a_hi)
     }
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
@@ -1253,11 +1301,29 @@ mod tests {
         let prev_miss = TEST_NO_HIT.replace(Some(false));
         let prev_hw = crate::emit::lower::TEST_HW_BVH.replace(Some(0x22));
         let prev_rdna = crate::emit::lower::TEST_RDNA.replace(Some(crate::emit::rdna::ALL));
+        let prev_cache = TEST_BVH_VA_CACHE.replace(Some(true));
         let mut shader = lower_test_cs(&native);
+        assert!(shader.has_bvh_va_cache, "default bvh_hw creates @bvh_va_cache");
+        let hs_on = crate::emit::host_settings();
+        let fp_on = crate::emit::translation_fingerprint();
+
+        // `VESPER_BVH_VA_CACHE=0`: direct `SLOT_MEMORY_VAS` load, zero `@bvh_va_cache`.
+        TEST_BVH_VA_CACHE.set(Some(false));
+        let mut direct_shader = lower_test_cs(&native);
+        let hs_off = crate::emit::host_settings();
+        let fp_off = crate::emit::translation_fingerprint();
+        TEST_BVH_VA_CACHE.set(prev_cache);
         crate::emit::lower::TEST_RDNA.set(prev_rdna);
         crate::emit::lower::TEST_HW_BVH.set(prev_hw);
         TEST_NO_HIT.set(prev_miss);
 
+        assert_ne!(hs_on, hs_off, "host_settings must key on VESPER_BVH_VA_CACHE");
+        assert_ne!(fp_on, fp_off, "translation_fingerprint must key on VESPER_BVH_VA_CACHE");
+        assert!(!direct_shader.has_bvh_va_cache, "VESPER_BVH_VA_CACHE=0 must not create @bvh_va_cache");
+        assert!(
+            !direct_shader.dxil.windows(b"bvh_va_cache".len()).any(|w| w == b"bvh_va_cache"),
+            "VESPER_BVH_VA_CACHE=0 DXIL must not mention bvh_va_cache"
+        );
         assert_eq!(
             shader.wave_size,
             Some(32),
@@ -1267,10 +1333,14 @@ mod tests {
         assert!(shader.root_uavs.contains(&crate::emit::SLOT_AMD_EXT));
         assert!(shader.root_srvs.contains(&crate::emit::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&crate::emit::SLOT_FAULTS));
+        assert!(direct_shader.root_srvs.contains(&crate::emit::SLOT_MEMORY_VAS));
+        assert!(direct_shader.root_uavs.contains(&crate::emit::SLOT_AMD_EXT));
         let v_path = crate::emit::validator::Validator::default_path();
         if let Ok(mut v) = crate::emit::validator::Validator::load(v_path.as_deref()) {
             v.validate(&mut shader.dxil)
                 .expect("chained bvh_hw with live bvh_va_cache DXIL must validate");
+            v.validate(&mut direct_shader.dxil)
+                .expect("chained bvh_hw with VESPER_BVH_VA_CACHE=0 DXIL must validate");
         } else {
             eprintln!("dxil.dll not found at {v_path:?}");
         }

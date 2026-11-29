@@ -43,30 +43,27 @@ void main() {
         g = uint3(min(asked.x, 65535u), min(asked.y, 1u), min(asked.z, 1u));
         uint cost = g.x * g.y * g.z * 128u;
         // As the clamp charges one record: a record that does not fit whole
-        // runs empty and takes the rest of the budget.
+        // runs empty and takes the rest of the budget. A non-atomic guard stops
+        // unbounded accumulation once the budget is exhausted (avoiding u32
+        // wraparound), while the common path charges in one InterlockedAdd.
         bool fit = true;
         if (cost > 0) {
-            uint before;
-            budget.InterlockedOr(0, 0, before);
-            fit = false;
-            [allow_uav_condition]
-            while (before < BUDGET) {
-                uint next = (BUDGET - before <= cost) ? BUDGET : (before + cost);
-                uint prev;
-                budget.InterlockedCompareExchange(0, before, next, prev);
-                if (prev == before) {
-                    fit = BUDGET - before >= cost;
-                    break;
-                }
-                before = prev;
+            if (budget.Load(0) >= BUDGET) {
+                fit = false;
+            } else {
+                uint before;
+                budget.InterlockedAdd(0, cost, before);
+                fit = (before < BUDGET) && (BUDGET - before >= cost);
             }
         }
         if (!fit) {
             g = uint3(0, 0, 0);
         }
+#ifdef DIAGNOSTICS
         uint was;
         budget.InterlockedMax(4, asked.x, was);
         budget.InterlockedAdd(8, min(asked.x, 1u << 24), was);
+#endif
     }
     payload.unused = 0;
     DispatchMesh(g.x, g.y, g.z, payload);

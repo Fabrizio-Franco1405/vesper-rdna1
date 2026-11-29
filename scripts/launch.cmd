@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Vesper v0.7.5-clean-stutter-fix - Windows x64 DX12 Runtime Launcher
+title Vesper v0.9.0-rdna4-gpu-perf - Windows x64 DX12 Runtime Launcher
 
 rem Run as your normal Windows user (not Administrator) so GPU shader caches stay consistent.
 
@@ -39,7 +39,7 @@ if not exist "%AGILITY_DLL%" (
 
 echo.
 echo ============================================================================
-echo   Vesper v0.7.5-clean-stutter-fix (RX 9070 XT / 32 GB RAM Console-Parity)
+echo   Vesper v0.9.0-rdna4-gpu-perf (RX 9070 XT / 32 GB RAM Console-Parity)
 echo   100%% Native Res + RDNA 4 HW BVH4 RT + Agility SDK 1.614.1 + ReBAR Staging
 echo ============================================================================
 echo   [1] Console 1440p + RX 9070 XT HW RT (Borderless): 100%% Native, Zero Cuts [Default]
@@ -88,7 +88,7 @@ set "VESPER_COPY_QUEUE=0"
 set "VESPER_PIPELINE_WAIT_ONCE=1"
 set "VESPER_PIPELINE_MESH_WAIT_MS=16"
 set "VESPER_LIBRARY_STORE_LATER=1"
-set "VESPER_PIPELINE_WORKERS=4"
+set "VESPER_PIPELINE_WORKERS=6"
 set "VESPER_PIPELINE_LOWEST=1"
 set "VESPER_LIST_THREADS=8"
 set "VESPER_LANE_CORE=0"
@@ -110,7 +110,7 @@ set "VESPER_EARLY_TEXTURES_MS=6"
 set "VESPER_BAKE_TEXTURES_MS=16"
 set "VESPER_TEXTURE_CATCHUP=1"
 set "VESPER_TEXTURE_MAX=0"
-set "VESPER_TEXTURE_ROOM_PERCENT=80"
+set "VESPER_TEXTURE_ROOM_PERCENT=85"
 set "VESPER_KEEP_FREED=0"
 set "VESPER_DEFER_FREE_FRAMES=2"
 set "VESPER_WINDOW_BUDGET_MB=1024"
@@ -156,7 +156,7 @@ set "VESPER_LEGACY_MUL_PLAIN=0"
 set "VESPER_NARROW_BARRIER=1"
 set "VESPER_LDS_INIT_HOIST=1"
 set "VESPER_FAST_RCP=1"
-set "VESPER_SHADER_OPT=4095"
+set "VESPER_SHADER_OPT=3007"
 set "VESPER_RENDER_SCALE=1.0"
 set "VESPER_BVH_INPUT_SKIP=0"
 set "VESPER_BVH_NO_HIT=0"

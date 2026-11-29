@@ -817,17 +817,56 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
-/// Whether [`ask_ahead_held`] bounds merged watch runs to a single
-/// `VirtualAlloc` reservation (`VESPER_WATCH_RESERVATION=1` enables; default off
-/// so `GetWriteWatch` scans do not walk 24 GiB reservations under `Asking::hold_all`).
-fn watch_reservation() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_WATCH_RESERVATION").is_some_and(|v| v == "1"))
+/// Cached `VirtualAlloc` reservation bounds (`base_addr -> end_addr`),
+/// invalidated in [`title_memory_freed`], [`title_memory_unmapping`],
+/// [`title_memory_splitting`], [`title_memory_remapped`], and on refused
+/// `GetWriteWatch` calls.
+static RESERVATIONS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+/// Evicts any cached reservation bounds overlapping `[at, at + len)` (or the
+/// reservation containing `at` when `len == 0`).
+fn invalidate_reservations(at: usize, len: usize) {
+    let end = if len == 0 {
+        at.saturating_add(1)
+    } else {
+        at.saturating_add(len)
+    };
+    let hit = {
+        let map = RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        map.range(..=at).next_back().is_some_and(|(_, &e)| e > at)
+            || map.range(at..end).next().is_some()
+    };
+    if !hit {
+        return;
+    }
+    let mut map = RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+    let prev = map
+        .range(..=at)
+        .next_back()
+        .filter(|&(_, &e)| e > at)
+        .map(|(&b, _)| b);
+    let mut stale: Vec<usize> = prev.into_iter().collect();
+    stale.extend(map.range(at..end).map(|(&b, _)| b));
+    for k in stale {
+        map.remove(&k);
+    }
 }
 
 /// Page bounds `(first_page, last_page)` of the `VirtualAlloc` reservation
-/// containing `at`, or `None` if `at` is unreserved.
+/// containing `at`, or `None` if `at` is unreserved. Results are cached in
+/// [`RESERVATIONS`] and invalidated on free/unmap/split/remap/refusal.
 fn reservation(at: usize) -> Option<(usize, usize)> {
+    {
+        let map = RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((&base, &end)) = map.range(..=at).next_back()
+            && at < end
+        {
+            return Some((base / PAGE, end / PAGE));
+        }
+    }
     use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: valid out pointer of exact size.
@@ -853,6 +892,20 @@ fn reservation(at: usize) -> Option<(usize, usize)> {
             break;
         }
         end = step;
+    }
+    if base < end {
+        let mut map = RESERVATIONS.write().unwrap_or_else(|e| e.into_inner());
+        let prev = map
+            .range(..=base)
+            .next_back()
+            .filter(|&(_, &e)| e > base)
+            .map(|(&b, _)| b);
+        let mut stale: Vec<usize> = prev.into_iter().collect();
+        stale.extend(map.range(base..end).map(|(&b, _)| b));
+        for k in stale {
+            map.remove(&k);
+        }
+        map.insert(base, end);
     }
     Some((base / PAGE, end / PAGE))
 }
@@ -888,22 +941,20 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let run_max = if spread() { (32 << 20) / PAGE } else { AHEAD_MAX };
-    let res_aware = watch_reservation();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
-        let res = if res_aware { reservation(first * PAGE) } else { None };
+        // Never merge ranges across two distinct `VirtualAlloc` reservations
+        // (which causes `GetWriteWatch` to refuse the call), and never widen
+        // any query beyond `[first, last]` of the requested `pieces`.
+        let res = reservation(first * PAGE);
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= run_max
-            && res.is_none_or(|(rb, re)| {
-                pieces[k].0 >= rb
-                    && pieces[k].1 <= re
-                    && reservation(pieces[k].0 * PAGE) == Some((rb, re))
-            })
+            && res.is_some_and(|(rb, re)| last <= re && pieces[k].0 >= rb && pieces[k].1 <= re)
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -1356,6 +1407,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         asked.push((first, last));
         return;
     }
+    invalidate_reservations(first * PAGE, (last - first) * PAGE);
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
@@ -3178,8 +3230,14 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// `[from, to)`'s blocks, and gets those of the other views' blocks it can
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
-    let mut all = true;
-    for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
+    let entries = elsewhere(from * BLOCK, (to - from) * BLOCK);
+    if entries.is_empty() {
+        return true;
+    }
+    let mut todo: Vec<usize> = Vec::new();
+    let mut failed: Vec<usize> = Vec::new();
+    let mut active: Vec<(usize, Vec<usize>)> = Vec::with_capacity(entries.len());
+    for (page, others) in entries {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
             continue; // not there, or not ours to guard
@@ -3187,11 +3245,53 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.aliased.insert(block);
-        let mut covered = true;
+        let mut other_blocks = Vec::with_capacity(others.len());
         for other in others {
-            covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
+            let ob = other / BLOCK;
+            other_blocks.push(ob);
+            if let Some(c) = claims.as_deref_mut()
+                && !c.holds(ob)
+                && !c.try_one(ob)
+            {
+                // Another changes it now (a fault opens it): not covered.
+                failed.push(ob);
+                continue;
+            }
+            g.aliased.insert(ob);
+            if g.protected.contains(ob) {
+                continue;
+            }
+            if g.left_alone(ob) || g.rests(ob, rest()) {
+                failed.push(ob);
+                continue;
+            }
+            todo.push(ob);
         }
-        if !covered {
+        active.push((block, other_blocks));
+    }
+    if !todo.is_empty() {
+        todo.sort_unstable();
+        todo.dedup();
+        let mut idx = 0;
+        while idx < todo.len() {
+            let run_start = todo[idx];
+            let mut run_end = run_start + 1;
+            idx += 1;
+            while idx < todo.len() && todo[idx] == run_end {
+                run_end += 1;
+                idx += 1;
+            }
+            protect_alias_run(g, run_start, run_end, &mut failed);
+        }
+    }
+    if failed.is_empty() {
+        return true;
+    }
+    failed.sort_unstable();
+    failed.dedup();
+    let mut all = true;
+    for (block, other_blocks) in active {
+        if other_blocks.iter().any(|ob| failed.binary_search(ob).is_ok()) {
             all = false;
             g.clean.remove(block);
         }
@@ -3199,28 +3299,73 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
     all
 }
 
-/// Makes `block` read-only: another view of a page a copy is about to take
-/// through its own, so that a write through this one faults too. It is not
-/// noted clean: the copies of title memory at this view have not taken the
-/// page ([`guard`] tells such a block as written, then notes it clean).
-/// One that is clean stays so: had the page been written since its copies
-/// took it, [`open`] would have opened it. Whether it is read-only now.
-fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool {
+/// Coalesces a contiguous run `[run_start, run_end)` of alias blocks into a
+/// single `VirtualProtect` syscall (avoiding per-64 KiB TLB shootdowns),
+/// falling back to [`protect_alias_one`] if the run spans a view boundary or
+/// uncommitted hole.
+fn protect_alias_run(g: &Guards, run_start: usize, run_end: usize, failed: &mut Vec<usize>) {
+    if run_end - run_start <= 1 {
+        if !protect_alias_one(g, run_start) {
+            failed.push(run_start);
+        }
+        return;
+    }
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    if let Some(claims) = claims
-        && !claims.holds(block)
-        && !claims.try_one(block)
+    // Ahead of the protection.
+    (run_start..run_end).for_each(|b| PROTECTED.set(b));
+    let mut old = 0;
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: title view memory; only its protection changes.
+    let done = unsafe {
+        VirtualProtect(
+            (run_start * BLOCK) as *const _,
+            (run_end - run_start) * BLOCK,
+            PAGE_READONLY,
+            &mut old,
+        ) != 0
+    };
+    #[cfg(feature = "diagnostics")]
     {
-        // Another changes it now (a fault opens it): not covered.
-        return false;
+        tally(5, (run_end - run_start) as u64);
+        tally(8, started.elapsed().as_nanos() as u64);
     }
-    g.aliased.insert(block);
-    if g.protected.contains(block) {
-        return true;
+    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        g.protected.insert_all(run_start..run_end);
+        #[cfg(feature = "diagnostics")]
+        for b in run_start..run_end {
+            crate::faultbook::note(crate::faultbook::What::Alias, b, 0, 0);
+        }
+        return;
     }
-    if g.left_alone(block) || g.rests(block, rest()) {
-        return false;
+    if done {
+        // Not for us to guard: restore as it was.
+        // SAFETY: as above.
+        unsafe {
+            VirtualProtect(
+                (run_start * BLOCK) as *const _,
+                (run_end - run_start) * BLOCK,
+                old,
+                &mut old,
+            );
+        }
+        (run_start..run_end).for_each(|b| PROTECTED.clear(b));
+        failed.extend(run_start..run_end);
+        return;
     }
+    // Failed across a view boundary or uncommitted hole: fall back per block.
+    (run_start..run_end).for_each(|b| PROTECTED.clear(b));
+    for b in run_start..run_end {
+        if !protect_alias_one(g, b) {
+            failed.push(b);
+        }
+    }
+}
+
+/// Makes one alias `block` read-only after claims/rest/aliased checks have
+/// already passed in [`cover`]. Whether it is read-only now.
+fn protect_alias_one(g: &Guards, block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
@@ -3701,6 +3846,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    invalidate_reservations(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -3935,6 +4081,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    invalidate_reservations(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3945,6 +4092,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    invalidate_reservations(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3970,6 +4118,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    invalidate_reservations(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -4319,6 +4468,7 @@ mod tests {
             )
             .is_none()
         );
+        title_memory_freed(p, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -4670,6 +4820,7 @@ mod tests {
         let last = journal().notes.range(p / PAGE + 1, p / PAGE + 2).first().map(|n| n.1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
+        title_memory_freed(p, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -5291,6 +5442,7 @@ mod tests {
         assert!(writes(p, p + 4 * PAGE, false).is_some());
         write(2 * PAGE + 9000);
         assert_eq!(tracked.take(p, p + 4 * PAGE), [(p + 2 * PAGE, p + 2 * PAGE + 4096), (p + 2 * PAGE + 8192, p + 2 * PAGE + 12288)]);
+        title_memory_freed(p, 0);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
@@ -6247,6 +6399,7 @@ mod port7_tests {
         });
         assert!(PORT7[P7_SHARED_NOTES].load(Relaxed) > shared_before, "the shared notings ran");
         assert!(PORT7[P7_SKIPPED].load(Relaxed) > skipped_before, "needless takings alone were left out");
+        title_memory_freed(at, 0);
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
@@ -6322,6 +6475,8 @@ mod reservation_tests {
             assert_eq!(rb.1, res_b / PAGE + 2);
             assert_ne!(ra, rb);
 
+            title_memory_freed(res_a, 0);
+            title_memory_freed(res_b, 0);
             VirtualFree(res_a as *mut _, 0, MEM_RELEASE);
             VirtualFree(res_b as *mut _, 0, MEM_RELEASE);
         }
@@ -6403,7 +6558,88 @@ mod reservation_tests {
         // SAFETY: block is now PAGE_READWRITE and owned by this test.
         unsafe {
             (at as *mut u8).write_volatile(0x5a);
+            title_memory_freed(at, 0);
             VirtualFree(at as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn cached_reservation_bounds_and_invalidation_on_title_memory_freed() {
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: test-owned VirtualAlloc reservation released before returning.
+        unsafe {
+            let base = VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(base, 0);
+
+            let bounds = reservation(base).expect("reservation must succeed");
+            assert_eq!(bounds, (base / PAGE, base / PAGE + 4));
+            assert_eq!(
+                RESERVATIONS.read().unwrap().get(&base).copied(),
+                Some(base + 4 * PAGE),
+                "reservation bounds must be cached in RESERVATIONS"
+            );
+            assert_eq!(reservation(base + 2 * PAGE), Some(bounds));
+
+            title_memory_freed(base, 0);
+            assert!(
+                !RESERVATIONS.read().unwrap().contains_key(&base),
+                "title_memory_freed must invalidate cached reservation"
+            );
+
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn protect_alias_coalesces_contiguous_alias_blocks() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        const N: usize = 4;
+        // SAFETY: test-owned file mapping and views cleaned up before returning.
+        unsafe {
+            let section = CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (N * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let v1 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N * BLOCK).Value as usize;
+            let v2 = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, N * BLOCK).Value as usize;
+            assert_ne!(v1, 0);
+            assert_ne!(v2, 0);
+            crate::inplace::title_memory_section(section as usize, (N * BLOCK) as u64, true);
+            title_memory_remapped(v1, N * BLOCK);
+            title_memory_remapped(v2, N * BLOCK);
+            crate::inplace::title_memory_view(v1, N * BLOCK, section as usize, 0);
+            crate::inplace::title_memory_view(v2, N * BLOCK, section as usize, 0);
+
+            {
+                let g = guards();
+                protect(&g, v1 / BLOCK, v1 / BLOCK + N);
+                for k in 0..N {
+                    assert!(g.protected.contains(v1 / BLOCK + k));
+                    assert!(g.protected.contains(v2 / BLOCK + k), "alias block {k} must be protected");
+                    assert!(PROTECTED.any(v2 / BLOCK + k, v2 / BLOCK + k + 1));
+                }
+            }
+
+            title_memory_unmapping(v1, N * BLOCK);
+            title_memory_unmapping(v2, N * BLOCK);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v1 as *mut _ });
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v2 as *mut _ });
+            crate::inplace::title_memory_section_gone(section as usize);
+            CloseHandle(section);
         }
     }
 }

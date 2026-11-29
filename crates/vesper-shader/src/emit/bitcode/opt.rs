@@ -830,6 +830,161 @@ impl Module {
         }
     }
 
+    /// Evaluates a constant integer expression (up to 64 bits) during lowering
+    /// (before `FOLD` runs), such as `ZExt(And(Const(6), Const(63)))`.
+    fn const_u64(&self, v: V, depth: u32) -> Option<u64> {
+        if let Some((bits, k)) = self.int_k(v) {
+            return (bits > 0 && bits <= 64).then_some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let inst = &self.insts[i as usize];
+        let bits = self.int_bits(inst.ty)?;
+        if bits == 0 || bits > 64 {
+            return None;
+        }
+        let m = mask(bits);
+        match &inst.op {
+            Op::Bin(op, a, b) => {
+                let x = self.const_u64(*a, depth)?;
+                let y = self.const_u64(*b, depth)?;
+                let r = match op {
+                    Bin::Add => x.wrapping_add(y),
+                    Bin::Sub => x.wrapping_sub(y),
+                    Bin::Mul => x.wrapping_mul(y),
+                    Bin::And => x & y,
+                    Bin::Or => x | y,
+                    Bin::Xor => x ^ y,
+                    Bin::Shl if y < u64::from(bits) => x << y,
+                    Bin::LShr if y < u64::from(bits) => x >> y,
+                    _ => return None,
+                };
+                Some(r & m)
+            }
+            Op::Cast(Cast::ZExt | Cast::Trunc, a) => Some(self.const_u64(*a, depth)? & m),
+            Op::Cast(Cast::SExt, a) => {
+                let src_bits = self.int_bits(self.type_of(*a))?;
+                let x = self.const_u64(*a, depth)?;
+                Some((signed(src_bits, x) as u64) & m)
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates a 32-bit constant integer expression during lowering (before
+    /// `FOLD` runs), such as `m31(Const(6))` = `And(6, 31)`.
+    fn const_u32(&self, v: V, depth: u32) -> Option<u32> {
+        (self.int_bits(self.type_of(v)) == Some(32))
+            .then(|| self.const_u64(v, depth).map(|k| k as u32))
+            .flatten()
+    }
+
+    /// Lower bound on the number of trailing zero bits of an integer value
+    /// (`0..=bits`). Exact: if this returns `k`, then the low `k` bits of `v`
+    /// are guaranteed zero for every runtime execution.
+    pub(crate) fn known_low_zeros(&self, v: V, depth: u32) -> u32 {
+        let Some(bits) = self.int_bits(self.type_of(v)) else {
+            return 0;
+        };
+        if bits == 0 || bits > 64 {
+            return 0;
+        }
+        if let Some(k) = self.const_u64(v, 4) {
+            return k.trailing_zeros().min(bits);
+        }
+        let V::Inst(i) = v else { return 0 };
+        let Some(depth) = depth.checked_sub(1) else {
+            return 0;
+        };
+        let tz = |x: V| self.known_low_zeros(x, depth);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::Shl, a, b) => match self.const_u64(*b, 4) {
+                Some(s) if s < u64::from(bits) => tz(*a).saturating_add(s as u32).min(bits),
+                _ => 0,
+            },
+            Op::Bin(Bin::And, a, b) => tz(*a).max(tz(*b)).min(bits),
+            Op::Bin(Bin::Or | Bin::Xor | Bin::Add | Bin::Sub, a, b) => {
+                tz(*a).min(tz(*b)).min(bits)
+            }
+            Op::Bin(Bin::Mul, a, b) => tz(*a).saturating_add(tz(*b)).min(bits),
+            Op::Select(_, a, b) => tz(*a).min(tz(*b)).min(bits),
+            Op::Cast(Cast::Trunc, a) => tz(*a).min(bits),
+            Op::Cast(Cast::ZExt | Cast::SExt, a) => {
+                let Some(src_bits) = self.int_bits(self.type_of(*a)) else {
+                    return 0;
+                };
+                let t = tz(*a);
+                if t >= src_bits { bits } else { t }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Canonical base of `lo` guaranteed to lie in the same 64 KiB page
+    /// (`(lo >> 16) == (base >> 16)` unconditionally), peeling constant in-page
+    /// `Or` offsets (`< 0x10000`) and proven-non-carrying aligned `Add` offsets.
+    pub(crate) fn page_base(&self, mut lo: V, depth: u32) -> V {
+        let mut remaining = depth;
+        while remaining > 0 {
+            remaining -= 1;
+            let V::Inst(i) = lo else { break };
+            match &self.insts[i as usize].op {
+                Op::Bin(Bin::Or, a, b) => {
+                    let next = match (self.const_u32(*a, 4), self.const_u32(*b, 4)) {
+                        (Some(k), _) if k < 0x1_0000 => Some(*b),
+                        (_, Some(k)) if k < 0x1_0000 => Some(*a),
+                        _ => None,
+                    };
+                    let Some(base) = next else { break };
+                    lo = base;
+                }
+                Op::Bin(Bin::Add, _, _) => {
+                    // Collect chained constant addends `< 0x10000` and keep the
+                    // deepest prefix whose total cannot carry past that base's
+                    // trailing zeros (so `(base + 64) + 12` on a 64B-aligned
+                    // `base` stops at `base + 64` rather than failing at `base`).
+                    let mut cur = lo;
+                    let mut sum: u64 = 0;
+                    let mut best: Option<V> = None;
+                    let mut steps = 0;
+                    while steps < 8 {
+                        let V::Inst(j) = cur else { break };
+                        let Op::Bin(Bin::Add, a, b) = &self.insts[j as usize].op else {
+                            break;
+                        };
+                        let pair = match (self.const_u32(*a, 4), self.const_u32(*b, 4)) {
+                            (Some(k), _) if k < 0x1_0000 => Some((*b, u64::from(k))),
+                            (_, Some(k)) if k < 0x1_0000 => Some((*a, u64::from(k))),
+                            _ => None,
+                        };
+                        let Some((base, k)) = pair else { break };
+                        sum += k;
+                        cur = base;
+                        steps += 1;
+                        if sum < (1u64 << self.known_low_zeros(cur, 8).min(16)) {
+                            best = Some(cur);
+                        }
+                    }
+                    if let Some(base) = best {
+                        lo = base;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        lo
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_bin(&self, target: Bin) -> u32 {
+        self.insts
+            .iter()
+            .filter(|inst| matches!(inst.op, Op::Bin(op, _, _) if op == target))
+            .count() as u32
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
@@ -1297,6 +1452,22 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
+                if self.int_k(b).is_some_and(|(_, k)| k == 0) {
+                    if p == pred::IULT {
+                        return Some(self.bool(false));
+                    }
+                    if p == pred::IUGE {
+                        return Some(self.bool(true));
+                    }
+                }
+                if self.int_k(a).is_some_and(|(_, k)| k == 0) {
+                    if p == pred::IUGT {
+                        return Some(self.bool(false));
+                    }
+                    if p == pred::IULE {
+                        return Some(self.bool(true));
+                    }
+                }
                 if !ext_fold {
                     // A bit widened and tested again is the bit.
                     if p == pred::NE
@@ -1461,6 +1632,18 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) => {
+                // Constant-fold `dx.op.unary.i32(30, k)` (`Bfrev(k)` -> `k.reverse_bits()`).
+                if self.int_bits(ty) == Some(32)
+                    && args.len() == 2
+                    && self.funcs[f as usize].name == "dx.op.unary.i32"
+                    && self.int_k(args[0]) == Some((32, 30))
+                    && let Some((32, x)) = self.int_k(args[1])
+                {
+                    return Some(self.k(ty, 32, u64::from((x as u32).reverse_bits())));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -1620,10 +1803,10 @@ impl Module {
 
     /// Whether `handle` is an annotated `createHandleFromBinding` for one of
     /// the host's immutable metadata root SRVs (`SLOT_STRIDES`,
-    /// `SLOT_TABLE_STRIDES`, or `SLOT_MEMORY_VAS` in `ROOT_CBV_SPACE`).
+    /// `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`, or `SLOT_MEMORY_VAS` in `ROOT_CBV_SPACE`).
     fn is_pure_metadata_srv_handle(&self, mut handle: V) -> bool {
         use super::super::shader::{
-            ROOT_CBV_SPACE, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_TABLE_STRIDES,
+            ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_TABLE_STRIDES,
         };
         for _ in 0..4 {
             let V::Inst(id) = handle else {
@@ -1663,7 +1846,7 @@ impl Module {
                         && lo == hi
                         && matches!(
                             lo as u8,
-                            SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY_VAS
+                            SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY | SLOT_MEMORY_VAS
                         );
                 }
                 _ => return false,
@@ -4612,7 +4795,7 @@ mod tests {
     #[test]
     fn pure_metadata_srv_raw_buffer_loads_are_reused_and_hoisted() {
         use super::super::super::shader::{
-            ROOT_CBV_SPACE, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_TABLE_STRIDES,
+            ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_TABLE_STRIDES,
         };
         let mut k = kit();
         let (i32t, i8t, f32t) = (k.m.int(32), k.m.int(8), k.m.float());
@@ -4649,6 +4832,7 @@ mod tests {
         };
         let h_strides = make_srv(&mut k.m, k.b, SLOT_STRIDES, ROOT_CBV_SPACE);
         let h_tstrides = make_srv(&mut k.m, k.b, SLOT_TABLE_STRIDES, ROOT_CBV_SPACE);
+        let h_mem = make_srv(&mut k.m, k.b, SLOT_MEMORY, ROOT_CBV_SPACE);
         let h_vas = make_srv(&mut k.m, k.b, SLOT_MEMORY_VAS, ROOT_CBV_SPACE);
         let h_plain = make_srv(&mut k.m, k.b, 0, ROOT_CBV_SPACE);
 
@@ -4657,6 +4841,7 @@ mod tests {
         let idx = k.m.phi(head, i32t);
         let l_s1 = k.m.call(head, rbl, vec![k139, h_strides, k4, iu, m1, k4]);
         let l_ts = k.m.call(head, rbl, vec![k139, h_tstrides, k4, iu, m1, k4]);
+        let l_mem1 = k.m.call(head, rbl, vec![k139, h_mem, k4, iu, m1, k4]);
         let l_va = k.m.call(head, rbl, vec![k139, h_vas, k4, iu, m1, k4]);
         let l_p1 = k.m.call(head, rbl, vec![k139, h_plain, k4, iu, m1, k4]);
         // Intervening write barrier/store blocks reuse of ordinary SRVs, not pure metadata SRVs.
@@ -4664,9 +4849,10 @@ mod tests {
         let e0i = k.m.cast(head, Cast::Bitcast, e0, i32t);
         k.m.call(head, k.writes, vec![idx, e0i]);
         let l_s2 = k.m.call(head, rbl, vec![k139, h_strides, k4, iu, m1, k4]);
+        let l_mem2 = k.m.call(head, rbl, vec![k139, h_mem, k4, iu, m1, k4]);
         let l_p2 = k.m.call(head, rbl, vec![k139, h_plain, k4, iu, m1, k4]);
         let mut acc = idx;
-        for l in [l_s1, l_ts, l_va, l_s2, l_p2] {
+        for l in [l_s1, l_ts, l_mem1, l_va, l_s2, l_mem2, l_p2] {
             let f = k.m.extract(head, l, 0);
             let fi = k.m.cast(head, Cast::Bitcast, f, i32t);
             acc = k.m.bin(head, Bin::Add, acc, fi);
@@ -4685,10 +4871,131 @@ mod tests {
         };
         assert!(k.m.blocks[k.b].body.contains(&id_of(l_s1)), "SLOT_STRIDES load should hoist");
         assert!(k.m.blocks[k.b].body.contains(&id_of(l_ts)), "SLOT_TABLE_STRIDES load should hoist");
+        assert!(k.m.blocks[k.b].body.contains(&id_of(l_mem1)), "SLOT_MEMORY load should hoist");
         assert!(k.m.blocks[k.b].body.contains(&id_of(l_va)), "SLOT_MEMORY_VAS load should hoist");
         assert!(!k.m.blocks[head].body.contains(&id_of(l_s2)), "duplicate SLOT_STRIDES load should CSE across store");
+        assert!(!k.m.blocks[head].body.contains(&id_of(l_mem2)), "duplicate SLOT_MEMORY load should CSE across store");
         assert!(k.m.blocks[head].body.contains(&id_of(l_p1)), "ordinary SRV load must not hoist");
         assert!(k.m.blocks[head].body.contains(&id_of(l_p2)), "ordinary SRV load must not CSE across store");
+        k.m.write();
+    }
+
+    #[test]
+    fn known_low_zeros_and_page_base_are_exact() {
+        let mut k = kit();
+        let k0 = k.m.i32(0);
+        let x = k.m.call(k.b, k.reads, vec![k0]);
+        let k6 = k.m.i32(6);
+        let aligned64 = k.m.bin(k.b, Bin::Shl, x, k6);
+        assert_eq!(k.m.known_low_zeros(aligned64, 8), 6);
+        let k16 = k.m.i32(16);
+        let k32 = k.m.i32(32);
+        let k64 = k.m.i32(64);
+        let p16 = k.m.bin(k.b, Bin::Add, aligned64, k16);
+        let p48 = k.m.bin(k.b, Bin::Add, p16, k32);
+        let p64 = k.m.bin(k.b, Bin::Add, aligned64, k64);
+        let k4 = k.m.i32(4);
+        let k64k = k.m.i32(0x1_0000);
+        let or4 = k.m.bin(k.b, Bin::Or, x, k4);
+        let or_hi = k.m.bin(k.b, Bin::Or, x, k64k);
+        assert_eq!(k.m.page_base(p16, 8), aligned64);
+        assert_eq!(k.m.page_base(p48, 8), aligned64);
+        assert_eq!(k.m.page_base(p64, 8), p64, "+64 on 64-byte aligned ptr may cross 64 KiB page");
+        assert_eq!(k.m.page_base(or4, 8), x);
+        assert_eq!(k.m.page_base(or_hi, 8), or_hi, "Or >= 0x10000 changes page");
+
+        // 64-bit `zext -> shl i64 -> trunc i32 -> add` pattern from GTA 6 RT shaders.
+        let i32t = k.m.int(32);
+        let i64t = k.m.int(64);
+        let y = k.m.call(k.b, k.reads, vec![k4]);
+        let zx = k.m.cast(k.b, Cast::ZExt, x, i64t);
+        let k63 = k.m.i32(63);
+        let sh6_32 = k.m.bin(k.b, Bin::And, k6, k63);
+        let sh6_64 = k.m.cast(k.b, Cast::ZExt, sh6_32, i64t);
+        let shl64 = k.m.bin(k.b, Bin::Shl, zx, sh6_64);
+        assert_eq!(k.m.known_low_zeros(shl64, 8), 6);
+        let trunc64 = k.m.cast(k.b, Cast::Trunc, shl64, i32t);
+        assert_eq!(k.m.known_low_zeros(trunc64, 8), 6);
+
+        let zy = k.m.cast(k.b, Cast::ZExt, y, i64t);
+        let k8_64 = k.m.int_const(i64t, 8);
+        let shl256 = k.m.bin(k.b, Bin::Shl, zy, k8_64);
+        let trunc256 = k.m.cast(k.b, Cast::Trunc, shl256, i32t);
+        assert_eq!(k.m.known_low_zeros(trunc256, 8), 8);
+
+        let sum64 = k.m.bin(k.b, Bin::Add, trunc64, trunc256);
+        assert_eq!(k.m.known_low_zeros(sum64, 8), 6);
+
+        // `SExt` preserves trailing zeros (and maps zero `i32` to 64 trailing zeros).
+        let sx = k.m.cast(k.b, Cast::SExt, aligned64, i64t);
+        assert_eq!(k.m.known_low_zeros(sx, 8), 6);
+        let zero_zext = k.m.cast(k.b, Cast::ZExt, k0, i64t);
+        assert_eq!(k.m.known_low_zeros(zero_zext, 8), 64);
+
+        // `page_base` on `(sum64 + 64) + 12` stops at `chunk_lo = sum64 + 64`.
+        let chunk_lo = k.m.bin(k.b, Bin::Add, sum64, k64);
+        assert_eq!(k.m.known_low_zeros(chunk_lo, 8), 6);
+        let k12 = k.m.i32(12);
+        let plus76 = k.m.bin(k.b, Bin::Add, chunk_lo, k12);
+        assert_eq!(k.m.page_base(plus76, 8), chunk_lo);
+        let plus92 = k.m.bin(k.b, Bin::Add, plus76, k16);
+        assert_eq!(k.m.page_base(plus92, 8), chunk_lo);
+    }
+
+    #[test]
+    fn fold_bfrev_const_and_unsigned_zero_compares() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let uty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let unary_i32 = k.m.function("dx.op.unary.i32", uty, Some(Attr::ReadNone), false);
+        let (k0, k1, k30, k255, k8) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(30),
+            k.m.i32(255),
+            k.m.i32(8),
+        );
+        let x = k.m.call(k.b, k.reads, vec![k0]);
+        let rev1 = k.m.call(k.b, unary_i32, vec![k30, k1]);
+        let masked = k.m.bin(k.b, Bin::And, rev1, k255);
+        let shifted = k.m.bin(k.b, Bin::Shl, masked, k8);
+        let pat = k.m.i32(0x1234_5678);
+        let rev_pat = k.m.call(k.b, unary_i32, vec![k30, pat]);
+
+        let ult0 = k.m.cmp(k.b, pred::IULT, x, k0);
+        let uge0 = k.m.cmp(k.b, pred::IUGE, x, k0);
+        let ugt0 = k.m.cmp(k.b, pred::IUGT, k0, x);
+        let ule0 = k.m.cmp(k.b, pred::IULE, k0, x);
+        let z_ult0 = k.m.cast(k.b, Cast::ZExt, ult0, i32t);
+        let z_uge0 = k.m.cast(k.b, Cast::ZExt, uge0, i32t);
+        let z_ugt0 = k.m.cast(k.b, Cast::ZExt, ugt0, i32t);
+        let z_ule0 = k.m.cast(k.b, Cast::ZExt, ule0, i32t);
+
+        k.m.call(k.b, k.writes, vec![rev1, shifted]);
+        k.m.call(k.b, k.writes, vec![rev_pat, z_ult0]);
+        k.m.call(k.b, k.writes, vec![z_uge0, z_ugt0]);
+        k.m.call(k.b, k.writes, vec![z_ule0, x]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(FOLD | DEAD);
+        let st = stores(&k.m, k.b);
+        assert_eq!(k.m.int_k(st[0][0]), Some((32, 0x8000_0000)));
+        assert_eq!(k.m.int_k(st[0][1]), Some((32, 0)));
+        assert_eq!(
+            k.m.int_k(st[1][0]),
+            Some((32, u64::from(0x1234_5678u32.reverse_bits())))
+        );
+        assert_eq!(k.m.int_k(st[1][1]), Some((32, 0)), "IULT(x, 0) -> false");
+        assert_eq!(k.m.int_k(st[2][0]), Some((32, 1)), "IUGE(x, 0) -> true");
+        assert_eq!(k.m.int_k(st[2][1]), Some((32, 0)), "IUGT(0, x) -> false");
+        assert_eq!(k.m.int_k(st[3][0]), Some((32, 1)), "IULE(0, x) -> true");
+        assert!(
+            !k.m.blocks[k.b]
+                .body
+                .iter()
+                .any(|&id| matches!(k.m.insts[id as usize].op, Op::Call(f, _) if k.m.funcs[f as usize].name == "dx.op.unary.i32")),
+            "constant Bfrev call must be eliminated"
+        );
         k.m.write();
     }
 }

@@ -139,7 +139,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use lower::intersect::{fast_bvh_on, rt_miss};
+pub use lower::intersect::{bvh_va_cache_on, fast_bvh_on, rt_miss};
 pub use sampler::StaticSampler;
 pub use lower::{
     host_hw_bvh_active, host_hw_bvh_opcode, host_native16, host_settings, hw_bvh_switch,
@@ -290,6 +290,22 @@ pub fn legacy_mul_plain_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_LEGACY_MUL_PLAIN").is_some_and(|v| v == "1"))
 }
 
+/// Whether read-only non-spilled `Lower::memory` handles annotate `USER_MEMORY_BASE`
+/// descriptors as SRV `(11, 0)` instead of UAV `(11 | 0x1000, 0)` on AMD RDNA
+/// (`VESPER_MEMORY_SRV=1` enables; default off so random BVH/TLAS reads do not
+/// thrash L0 vector cache).
+pub fn memory_srv_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_memory_srv() {
+        return on;
+    }
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_MEMORY_SRV").is_some_and(|v| v == "1"))
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VESPER_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
@@ -342,6 +358,12 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's override for [`shader_opt`], for its thread only.
+    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -360,6 +382,10 @@ pub fn builder_bounds() -> bool {
 /// Part of the translation: the shader cache keys on it (`vesper-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.get() {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VESPER_SHADER_OPT").ok().as_deref()))
 }
@@ -458,6 +484,12 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(rdna_opt_on()));
     out.push(u8::from(legacy_mul_plain_on()));
     out.push(u8::from(lds_init_hoist_on()));
+    if memory_srv_on() {
+        out.extend_from_slice(b"VESPER_MEMORY_SRV=1");
+    }
+    if !bvh_va_cache_on() {
+        out.extend_from_slice(b"VESPER_BVH_VA_CACHE=0");
+    }
     out.extend_from_slice(&mesh_payload_bytes().to_le_bytes());
     out
 }

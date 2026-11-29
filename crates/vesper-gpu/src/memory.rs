@@ -1112,11 +1112,20 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
-        let mut seen = std::collections::HashSet::new();
+        let mut last_page = u64::MAX;
+        let mut seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
+            std::collections::HashSet::default();
         for &word in words {
-            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
+            // Bit-exact equivalent of `word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word)`.
+            if (word & 0xFFFF_FFE0_0000_00FF) == 0 && word >= (1 << 32) {
                 let page = word / PAGE;
-                self.bring(page, page + 1);
+                if page == last_page {
+                    continue;
+                }
+                last_page = page;
+                if seen.insert(page) && self.map(page) {
+                    self.bring(page, page + 1);
+                }
             }
         }
     }

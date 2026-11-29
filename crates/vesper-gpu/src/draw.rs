@@ -388,10 +388,13 @@ fn in_place_alone() -> bool {
 
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
+#[cfg(feature = "diagnostics")]
 static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
+#[cfg(feature = "diagnostics")]
 fn in_place_indirect(arguments: u64, kind: u32) {
     IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
     IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
@@ -406,6 +409,7 @@ fn in_place_indirect(arguments: u64, kind: u32) {
 
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn in_place_indirect_line(frames: f64) {
     let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
@@ -427,6 +431,9 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         top.join("; ")
     );
 }
+
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn in_place_indirect_line(_frames: f64) {}
 
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VESPER_INDIRECT_BATCH=0`: each on its own,
@@ -502,15 +509,42 @@ struct Batch {
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
 
 /// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
-fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource, bool)> {
+    let first_id = first.id();
     let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
-    *copies = std::iter::once(first)
-        .chain(&live)
-        .take(crate::indirect::batch::SOURCES)
-        .map(std::sync::Arc::downgrade)
-        .collect();
-    live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+    let mut out = Vec::with_capacity(crate::indirect::batch::SOURCES);
+    let mut first_at_front = false;
+    let mut any_dead = false;
+    let mut keep_indices = [0usize; crate::indirect::batch::SOURCES];
+    let mut keep_len = 0usize;
+    for (idx, weak) in copies.iter().enumerate() {
+        match weak.upgrade() {
+            Some(s) => {
+                let id = s.id();
+                if id == first_id {
+                    if idx == 0 {
+                        first_at_front = true;
+                    }
+                } else {
+                    if keep_len + 1 < crate::indirect::batch::SOURCES {
+                        keep_indices[keep_len] = idx;
+                        keep_len += 1;
+                    }
+                    out.push((id, s.buffer.clone(), s.uav_capable()));
+                }
+            }
+            None => any_dead = true,
+        }
+    }
+    if !first_at_front || any_dead {
+        let mut next = Vec::with_capacity(keep_len + 1);
+        next.push(std::sync::Arc::downgrade(first));
+        for &idx in &keep_indices[..keep_len] {
+            next.push(copies[idx].clone());
+        }
+        *copies = next;
+    }
+    out
 }
 
 /// Stack-allocated render target and depth cache for [`State::set_targets`].
@@ -550,14 +584,40 @@ const ROOT_CBV: u8 = 1;
 const ROOT_SRV: u8 = 2;
 const ROOT_UAV: u8 = 3;
 const ROOT_TABLE: u8 = 4;
+const ROOT_CONSTANTS: u8 = 5;
 
-/// Cached bound host root parameters (GPU VAs and descriptor table handles)
-/// per `(compute, param)` to skip redundant `Set*Root*` calls (`VESPER_BIND_CACHE`).
-/// Cleared on root-signature changes, descriptor-heap changes, resets, replays,
-/// and any internal helper pass that mutates root bindings.
+const ROOT_CONST_SLOTS: usize = 4;
+const ROOT_CONST_WORDS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct RootConstSlot {
+    param: u32,
+    offset: u32,
+    len: u32,
+    words: [u32; ROOT_CONST_WORDS],
+}
+
+impl Default for RootConstSlot {
+    fn default() -> Self {
+        Self {
+            param: u32::MAX,
+            offset: 0,
+            len: 0,
+            words: [0; ROOT_CONST_WORDS],
+        }
+    }
+}
+
+/// Cached bound host root parameters (GPU VAs, descriptor table handles, and
+/// root 32-bit constants) per `(compute, param)` to skip redundant `Set*Root*`
+/// calls (`VESPER_BIND_CACHE`). Cleared on root-signature changes,
+/// descriptor-heap changes, resets, replays, and any internal helper pass that
+/// mutates root bindings.
 struct RootBindCache {
     kind: [[u8; 64]; 2],
     val: [[u64; 64]; 2],
+    consts: [[RootConstSlot; ROOT_CONST_SLOTS]; 2],
+    consts_len: [u8; 2],
 }
 
 impl Default for RootBindCache {
@@ -565,6 +625,8 @@ impl Default for RootBindCache {
         Self {
             kind: [[ROOT_NONE; 64]; 2],
             val: [[0; 64]; 2],
+            consts: [[RootConstSlot::default(); ROOT_CONST_SLOTS]; 2],
+            consts_len: [0; 2],
         }
     }
 }
@@ -572,12 +634,34 @@ impl Default for RootBindCache {
 impl RootBindCache {
     #[inline]
     fn clear(&mut self, compute: bool) {
-        self.kind[usize::from(compute)] = [ROOT_NONE; 64];
+        let c = usize::from(compute);
+        self.kind[c] = [ROOT_NONE; 64];
+        self.consts_len[c] = 0;
     }
 
     #[inline]
     fn clear_all(&mut self) {
         self.kind = [[ROOT_NONE; 64]; 2];
+        self.consts_len = [0; 2];
+    }
+
+    #[inline]
+    fn invalidate(&mut self, compute: bool, param: u32) {
+        let p = param as usize;
+        if p < 64 {
+            self.kind[usize::from(compute)][p] = ROOT_NONE;
+        }
+    }
+
+    #[inline]
+    fn invalidate_slots(&mut self, compute: bool, slots: &[u32]) {
+        let kinds = &mut self.kind[usize::from(compute)];
+        for &slot in slots {
+            let p = slot as usize;
+            if p < 64 {
+                kinds[p] = ROOT_NONE;
+            }
+        }
     }
 
     #[inline]
@@ -592,6 +676,50 @@ impl RootBindCache {
         }
         self.kind[c][p] = kind;
         self.val[c][p] = val;
+        true
+    }
+
+    #[inline]
+    fn changed_constants(&mut self, compute: bool, param: u32, offset: u32, values: &[u32]) -> bool {
+        let c = usize::from(compute);
+        let p = param as usize;
+        if !bind_cache() || p >= 64 || values.len() > ROOT_CONST_WORDS {
+            if p < 64 {
+                self.kind[c][p] = ROOT_NONE;
+            }
+            return true;
+        }
+        if self.kind[c][p] == ROOT_CONSTANTS {
+            let slot_idx = self.val[c][p] as usize;
+            let slot = &mut self.consts[c][slot_idx];
+            if slot.offset == offset
+                && slot.len as usize == values.len()
+                && slot.words[..values.len()] == *values
+            {
+                return false;
+            }
+            slot.offset = offset;
+            slot.len = values.len() as u32;
+            slot.words[..values.len()].copy_from_slice(values);
+            return true;
+        }
+        let len = self.consts_len[c] as usize;
+        let slot_idx = if let Some(idx) = self.consts[c][..len].iter().position(|s| s.param == param) {
+            idx
+        } else if len < ROOT_CONST_SLOTS {
+            self.consts_len[c] = (len + 1) as u8;
+            len
+        } else {
+            self.kind[c][p] = ROOT_NONE;
+            return true;
+        };
+        let slot = &mut self.consts[c][slot_idx];
+        slot.param = param;
+        slot.offset = offset;
+        slot.len = values.len() as u32;
+        slot.words[..values.len()].copy_from_slice(values);
+        self.kind[c][p] = ROOT_CONSTANTS;
+        self.val[c][p] = slot_idx as u64;
         true
     }
 }
@@ -611,6 +739,10 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    /// Cached `HostList::epoch()` at which `self.targets` and `self.depth` were
+    /// last ensured in their host states and twin-synced for `targets_depth_state`.
+    targets_states_epoch: u64,
+    targets_depth_state: u32,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1733,6 +1865,29 @@ impl State {
         }
     }
 
+    #[inline]
+    fn set_root_constants(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        param: u32,
+        values: &[u32],
+        offset: u32,
+    ) {
+        if !self.host_root_params.changed_constants(compute, param, offset, values) {
+            return;
+        }
+        let l = list.list.raw_state();
+        // SAFETY: an open list; `values` covers the parameter.
+        unsafe {
+            if compute {
+                l.SetComputeRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), offset);
+            } else {
+                l.SetGraphicsRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), offset);
+            }
+        }
+    }
+
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         for &h in heaps {
@@ -1847,6 +2002,7 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        self.targets_states_epoch = 0;
         self.targets.clear();
         let mut views: Few<(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>), 8> = Few::default();
         let mut keys: Few<TargetKey, 8> = Few::default();
@@ -2064,6 +2220,7 @@ impl State {
             self.set_topology(list, self.topology);
         }
         self.host_targets = None;
+        self.targets_states_epoch = 0;
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
             self.set_targets(list, &handles, self.depth_handle);
@@ -2255,6 +2412,20 @@ impl State {
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches,
     /// using an already-resolved [`HostPipeline`].
     fn prepare_with(&mut self, list: &HostList, p: &HostPipeline, indexed: bool, mesh: bool) -> bool {
+        self.prepare_with_pso(list, p, indexed, mesh, &p.pso)
+    }
+
+    /// As [`State::prepare_with`], binding `pso` (for example `Launch::plain`
+    /// when a direct or clamped mesh dispatch bypasses the amplification stage)
+    /// directly so `self.host_pipeline` does not ping-pong between two PSOs.
+    fn prepare_with_pso(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indexed: bool,
+        mesh: bool,
+        pso: &ID3D12PipelineState,
+    ) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2267,7 +2438,7 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        if !self.bind(list, p, false) {
+        if !self.bind_pso(list, p, false, pso) {
             return false;
         }
         let l = list.list.raw_state();
@@ -2334,19 +2505,13 @@ impl State {
                 self.host_ib_valid = true;
             }
         }
-        const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+        let depth_target_state = if self.depth != 0 {
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
             // put it out of the state those views need, and a move to it
             // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+            if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
                 if read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
@@ -2355,8 +2520,28 @@ impl State {
                 }
             } else {
                 DEPTH_WRITE
-            };
-            crate::list::ensure_state(list, self.depth as This, state);
+            }
+        } else {
+            0
+        };
+        if !(cache
+            && self.targets_states_epoch != 0
+            && self.targets_states_epoch == list.epoch()
+            && self.targets_depth_state == depth_target_state)
+        {
+            const RENDER_TARGET: u32 = 0x4;
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                crate::list::ensure_state(list, self.depth as This, depth_target_state);
+            }
+            if cache {
+                self.targets_states_epoch = list.epoch();
+                self.targets_depth_state = depth_target_state;
+            }
         }
         true
     }
@@ -2369,11 +2554,21 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_pso(list, p, compute, &p.pso)
+    }
+
+    fn bind_pso(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        pso: &ID3D12PipelineState,
+    ) -> bool {
         let l = list.list.raw_state();
         // Textures picked by index, before anything asks for them.
         // Fast-path skips `early_textures` on 99.9% of 12,000 draws with 1 bool +
         // 1 relaxed atomic load (no `lock xchg` cache-line bounce per draw).
-        let pso_raw = p.pso.as_raw() as usize;
+        let pso_raw = pso.as_raw() as usize;
         let has_bake = if !compute {
             let bakes = if pso_raw == self.host_pipeline {
                 self.host_pipeline_bakes
@@ -2471,11 +2666,11 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            unsafe { l.SetPipelineState(pso) };
             self.host_pipeline = pso_raw;
             self.host_pipeline_bakes = has_bake;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -2556,14 +2751,7 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
-                }
+                self.set_root_constants(list, compute, param, values, 0);
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
@@ -3752,6 +3940,7 @@ impl State {
             if let Some((param, word)) = compute_word(p, vesper_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.raw_state().SetComputeRoot32BitConstant(param, threads[0], word) };
+                self.host_root_params.invalidate(true, param);
             }
         }
         // SAFETY: an open list with everything set.
@@ -4258,9 +4447,15 @@ impl State {
         self.trace("mesh", x, 0);
         let p = crate::pipeline::host_pipeline(self.pipeline as This);
         let launch = p.and_then(|p| p.launch.as_ref());
+        // CPU-known mesh dispatches bypass the `[1,1,1]` Amplification Shader
+        // stage by binding `launch.plain()` (same root signature, no AS stage,
+        // no payload ring, no launch root-param writes or cache invalidation).
+        let plain = launch.and_then(|l| l.plain());
+        let direct_pso = p.map(|p| plain.unwrap_or(&p.pso));
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
-            && p.is_some_and(|p| self.prepare_with(list, p, false, true))
+            && p.zip(direct_pso)
+                .is_some_and(|(p, pso)| self.prepare_with_pso(list, p, false, true, pso))
             && match list.list.list6() {
                 Some(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -4276,34 +4471,30 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     let count = x.min(65_535);
-                    match launch {
-                        Some(launch) if crate::indirect::launch::now() => {
-                            crate::indirect::launch::record(
+                    let dispatched = match (launch, plain) {
+                        (None, _) | (Some(_), Some(_)) => {
+                            // SAFETY: an open list with `plain` (or the plain mesh
+                            // pipeline) and everything set by `prepare_with_pso`.
+                            unsafe { l6.DispatchMesh(count, 1, 1) };
+                            true
+                        }
+                        (Some(launch), None) if crate::indirect::launch::now() => {
+                            let ok = crate::indirect::launch::record(
                                 list,
                                 launch.roots,
                                 crate::indirect::launch::Launch::Direct(count),
                             );
-                            self.host_root_params.clear(false);
+                            self.host_root_params.invalidate_slots(false, &launch.roots);
+                            ok
                         }
-                        Some(launch) => {
-                            if let Some(plain) = launch.plain() {
-                                // SAFETY: an open list and a live pipeline of
-                                // the same root signature; everything set.
-                                unsafe {
-                                    list.list.raw_state().SetPipelineState(plain);
-                                    l6.DispatchMesh(count, 1, 1);
-                                }
-                                self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
-                                list.keep(plain);
-                            }
-                        }
-                        // SAFETY: an open list with everything set.
-                        None => unsafe { l6.DispatchMesh(count, 1, 1) },
-                    }
+                        (Some(_), None) => false,
+                    };
                     self.drew(list, p);
                     self.mesh_scissor(list, false);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
+                    if dispatched {
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                    }
+                    dispatched
                 }
                 None => false,
             };
@@ -5095,9 +5286,6 @@ impl State {
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
-        // Wait for any earlier buffer-writing shaders before reusing a batch,
-        // including for indirect dispatches whose argument buffer may have been written.
-        self.synced();
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
@@ -5106,7 +5294,11 @@ impl State {
         }
         self.flush_indirect(list);
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let (mut table, scratch) = crate::indirect::open_batch_cached(
+            list,
+            (id, &args.buffer, args.uav_capable()),
+            &argument_copies(args),
+        )?;
         self.invalidate_compute_state();
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
@@ -5199,13 +5391,6 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
-        };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VESPER_MESH_TEST=skip)");
             return false;
@@ -5225,8 +5410,10 @@ impl State {
             }
             self.flush_indirect(list);
             self.dispatch_runs_close();
-            self.window = None;
-            self.batch = None;
+            if p.stages.iter().any(|stage| stage.translated().stores) {
+                self.window = None;
+                self.batch = None;
+            }
             args.refresh(list, arguments, len);
             if !self.prepare_with(list, p, false, true) {
                 why("prepare failed");
@@ -5244,7 +5431,7 @@ impl State {
                 launch.roots,
                 crate::indirect::launch::Launch::Record(record),
             );
-            self.host_root_params.clear(false);
+            self.host_root_params.invalidate_slots(false, &launch.roots);
             self.drew(list, Some(p));
             self.mesh_scissor(list, false);
             if !launched {
@@ -5254,6 +5441,13 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature(kind, stride))
+            .flatten()
+        else {
+            why("no host signature");
+            return false;
+        };
         if kind != DISPATCH {
             self.dispatch_runs_close();
         }
@@ -5265,8 +5459,8 @@ impl State {
             }
             crate::indirect::sync_bypass_indirect(
                 list,
-                &args.buffer,
-                counter.as_ref().map(|(s, _)| &s.buffer),
+                &args,
+                counter.as_ref().map(|(s, _)| s.as_ref()),
             );
             self.window = None;
             self.batch = None;
@@ -5276,6 +5470,7 @@ impl State {
             // read in place ([`in_place_order`]): clamped alone, right before
             // their execution, after a wait for every earlier shader write.
             let in_place = args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place());
+            #[cfg(feature = "diagnostics")]
             if in_place {
                 in_place_indirect(arguments, kind);
             }
@@ -5303,12 +5498,11 @@ impl State {
                 // compute pass and clobber PSO/root signature & scratch args.
                 self.flush_indirect(list);
                 args.refresh(list, arguments, len);
-                let recent = argument_copies(&args);
                 if let Some((scratch, at, opened)) = crate::indirect::gather_dispatch(
                     list,
                     &mut self.dispatch_run,
-                    (args.id(), &args.buffer),
-                    &recent,
+                    (args.id(), &args.buffer, args.uav_capable()),
+                    || argument_copies(&args),
                     args.offset(arguments),
                     kind,
                 ) {
@@ -5391,13 +5585,13 @@ impl State {
                     // Bounded first: the clamp binds a compute pipeline of its
                     // own and copies clamped active records into a scratch
                     // buffer at offset 0.
-                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    let count_arg = counter.as_ref().map(|(s, at)| (s.as_ref(), s.offset(*at)));
                     // More than the record asked for: a window clamped ahead,
                     // whose unfilled slots must not spend the list's budget.
                     let bounded = if windowed && records > 1 {
-                        crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                        crate::indirect::bound_ahead_shadow(list, (&args, offset), (kind, step, records))
                     } else {
-                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                        crate::indirect::bound_shadow(list, (&args, offset), count_arg, (kind, step, records))
                     };
                     let Some(bounded) = bounded else {
                         self.window = None;
@@ -5420,7 +5614,19 @@ impl State {
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED, false),
-            MESH => self.prepare_with(list, p, false, true),
+            MESH => {
+                let pso = match &p.launch {
+                    Some(launch) => match launch.plain() {
+                        Some(plain) => plain,
+                        None => {
+                            why("no host pipeline without the launch stage");
+                            return false;
+                        }
+                    },
+                    None => &p.pso,
+                };
+                self.prepare_with_pso(list, p, false, true, pso)
+            }
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -5435,16 +5641,6 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
-            if let Some(launch) = &p.launch {
-                let Some(plain) = launch.plain() else {
-                    why("no host pipeline without the launch stage");
-                    return false;
-                };
-                // SAFETY: an open list and a live pipeline of the same root signature.
-                unsafe { list.list.raw_state().SetPipelineState(plain) };
-                self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
-                list.keep(plain);
-            }
             self.mesh_scissor(list, true);
         }
         // Merge consecutive single-record graphics indirect calls (non-mesh,
@@ -5562,37 +5758,57 @@ mod thread_tests {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
 fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+    // Entries in `MADE` live for the process lifetime on the singleton host
+    // device, so a small thread-local cache eliminates global mutex contention.
+    thread_local! {
+        static LOCAL: std::cell::RefCell<Vec<((u32, u32), ID3D12CommandSignature)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(sig) = LOCAL.with(|local| {
+        local
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == (kind, stride))
+            .map(|(_, s)| s.clone())
+    }) {
+        return Some(sig);
+    }
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
-    }
-    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
-        Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
-        ..Default::default()
+    let signature = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+            s.clone()
+        } else {
+            let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: stride,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &argument,
+                NodeMask: 0,
+            };
+            let mut signature: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a description of one argument; no root arguments.
+            let result = unsafe {
+                crate::host::host()?.device.CreateCommandSignature(
+                    &desc,
+                    None::<&ID3D12RootSignature>,
+                    &mut signature,
+                )
+            };
+            if let Err(e) = result {
+                once!(error = %e, kind, stride, "host command signature refused");
+                return None;
+            }
+            let signature = signature?;
+            made.push(((kind, stride), signature.clone()));
+            signature
+        }
     };
-    let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: stride,
-        NumArgumentDescs: 1,
-        pArgumentDescs: &argument,
-        NodeMask: 0,
-    };
-    let mut signature: Option<ID3D12CommandSignature> = None;
-    // SAFETY: a description of one argument; no root arguments.
-    let result = unsafe {
-        crate::host::host()?.device.CreateCommandSignature(
-            &desc,
-            None::<&ID3D12RootSignature>,
-            &mut signature,
-        )
-    };
-    if let Err(e) = result {
-        once!(error = %e, kind, stride, "host command signature refused");
-        return None;
-    }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
+    LOCAL.with(|local| local.borrow_mut().push(((kind, stride), signature.clone())));
     Some(signature)
 }
 

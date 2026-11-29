@@ -59,10 +59,40 @@ pub(crate) fn enhanced_clamp_list(list: &HostList) -> Option<&ID3D12GraphicsComm
         .flatten()
 }
 
+thread_local! {
+    static BATCH_UAV_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BATCH_UAV_HINTS: std::cell::RefCell<[(usize, bool); batch::SOURCES]> =
+        const { std::cell::RefCell::new([(0, false); batch::SOURCES]) };
+}
+
+struct BatchUavGuard;
+
+impl Drop for BatchUavGuard {
+    fn drop(&mut self) {
+        BATCH_UAV_LEN.with(|l| l.set(0));
+    }
+}
+
+fn push_batch_uav_hints(hints: &[(usize, bool); batch::SOURCES], len: usize) -> BatchUavGuard {
+    BATCH_UAV_HINTS.with(|cell| *cell.borrow_mut() = *hints);
+    BATCH_UAV_LEN.with(|l| l.set(len));
+    BatchUavGuard
+}
+
 /// Whether `resource` was created with `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
 /// (required before naming `D3D12_BARRIER_ACCESS_UNORDERED_ACCESS` on it).
 #[inline]
 pub(crate) fn uav_capable(resource: &ID3D12Resource) -> bool {
+    let hint_len = BATCH_UAV_LEN.with(std::cell::Cell::get);
+    if hint_len > 0 {
+        let raw = resource.as_raw() as usize;
+        if let Some(capable) = BATCH_UAV_HINTS.with(|cell| {
+            let hints = cell.borrow();
+            hints[..hint_len].iter().find(|(p, _)| *p == raw).map(|(_, cap)| *cap)
+        }) {
+            return capable;
+        }
+    }
     // SAFETY: a live D3D12 resource.
     unsafe { resource.GetDesc() }
         .Flags
@@ -96,17 +126,17 @@ pub(crate) fn enhanced_buffer_barrier(
 /// when available, otherwise resource-scoped legacy UAV barriers.
 pub(crate) fn sync_bypass_indirect(
     list: &HostList,
-    args: &ID3D12Resource,
-    count: Option<&ID3D12Resource>,
+    args: &crate::shadow::Shadow,
+    count: Option<&crate::shadow::Shadow>,
 ) {
-    let distinct_count = count.filter(|c| c.as_raw() != args.as_raw());
+    let distinct_count = count.filter(|c| c.buffer.as_raw() != args.buffer.as_raw());
     if enhanced_clamp_list(list).is_some() {
         let mut barriers: [D3D12_BUFFER_BARRIER; 2] =
             std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
         let mut len = 0usize;
-        if uav_capable(args) {
+        if args.uav_capable() {
             barriers[len] = enhanced_buffer_barrier(
-                args,
+                &args.buffer,
                 D3D12_BARRIER_SYNC_ALL_SHADING,
                 D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -115,10 +145,10 @@ pub(crate) fn sync_bypass_indirect(
             len += 1;
         }
         if let Some(c) = distinct_count
-            && uav_capable(c)
+            && c.uav_capable()
         {
             barriers[len] = enhanced_buffer_barrier(
-                c,
+                &c.buffer,
                 D3D12_BARRIER_SYNC_ALL_SHADING,
                 D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
@@ -132,10 +162,10 @@ pub(crate) fn sync_bypass_indirect(
         }
         return;
     }
-    let mut barriers = [uav_barrier_for(args), D3D12_RESOURCE_BARRIER::default()];
+    let mut barriers = [uav_barrier_for(&args.buffer), D3D12_RESOURCE_BARRIER::default()];
     let mut len = 1usize;
     if let Some(c) = distinct_count {
-        barriers[len] = uav_barrier_for(c);
+        barriers[len] = uav_barrier_for(&c.buffer);
         len += 1;
     }
     // SAFETY: an open list and live buffers.
@@ -199,8 +229,8 @@ pub(crate) struct DispatchRun {
 pub(crate) fn gather_dispatch(
     list: &HostList,
     run: &mut Option<DispatchRun>,
-    (src_id, src): (u64, &ID3D12Resource),
-    recent: &[(u64, ID3D12Resource)],
+    (src_id, src, src_uav): (u64, &ID3D12Resource, bool),
+    recent: impl FnOnce() -> Vec<(u64, ID3D12Resource, bool)>,
     offset: u64,
     kind: u32,
 ) -> Option<(ID3D12Resource, u64, bool)> {
@@ -212,7 +242,8 @@ pub(crate) fn gather_dispatch(
         return Some((active.scratch.clone(), at, false));
     }
     *run = None;
-    let (mut table, scratch) = open_batch(list, (src_id, src), recent)?;
+    let recent = recent();
+    let (mut table, scratch) = open_batch_cached(list, (src_id, src, src_uav), &recent)?;
     let at = table.place(src_id, offset, kind)?;
     *run = Some(DispatchRun {
         table,
@@ -574,20 +605,32 @@ fn validate_layout(
 /// their own. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). `None` if the clamp or alignment is not
 /// available.
+#[cfg(test)]
 pub(crate) fn bound(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    let done = clamp_into(list, c, &dst, budget, src, count, spec, false);
-    if done {
-        CLAMPS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        CLAMPS[1].fetch_add(u64::from(spec.2), std::sync::atomic::Ordering::Relaxed);
-    }
-    done.then_some(dst)
+    bound_inner(list, src, None, count, None, spec, false)
+}
+
+/// Like [`bound`], using cached `Shadow::uav_capable()` flags to avoid per-clamp `GetDesc()`.
+pub(crate) fn bound_shadow(
+    list: &HostList,
+    (src, src_offset): (&crate::shadow::Shadow, u64),
+    count: Option<(&crate::shadow::Shadow, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<ID3D12Resource> {
+    bound_inner(
+        list,
+        (&src.buffer, src_offset),
+        Some(src.uav_capable()),
+        count.map(|(c, off)| (&c.buffer, off)),
+        count.map(|(c, _)| c.uav_capable()),
+        spec,
+        false,
+    )
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -600,14 +643,44 @@ pub(crate) fn bound(
 /// 4294967295", 43 to 153 such records a frame). Here a record that asks
 /// for more than can run is left empty and charges nothing; a record
 /// clamped alone is clamped and charged as before.
+#[cfg(test)]
 pub(crate) fn bound_ahead(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, None)?;
+    bound_inner(list, src, None, None, None, spec, true)
+}
+
+/// Like [`bound_ahead`], using cached `Shadow::uav_capable()` to avoid per-clamp `GetDesc()`.
+pub(crate) fn bound_ahead_shadow(
+    list: &HostList,
+    (src, src_offset): (&crate::shadow::Shadow, u64),
+    spec: (u32, u32, u32),
+) -> Option<ID3D12Resource> {
+    bound_inner(
+        list,
+        (&src.buffer, src_offset),
+        Some(src.uav_capable()),
+        None,
+        None,
+        spec,
+        true,
+    )
+}
+
+fn bound_inner(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    src_uav: Option<bool>,
+    count: Option<(&ID3D12Resource, u64)>,
+    count_uav: Option<bool>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    let done = clamp_into(list, c, &dst, budget, src, None, spec, true);
+    let done = clamp_into(list, c, &dst, budget, src, src_uav, count, count_uav, spec, ahead);
     if done {
         CLAMPS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         CLAMPS[1].fetch_add(u64::from(spec.2), std::sync::atomic::Ordering::Relaxed);
@@ -731,13 +804,15 @@ fn clamp_into(
     dst: &ID3D12Resource,
     budget: u64,
     src: (&ID3D12Resource, u64),
+    src_uav: Option<bool>,
     count: Option<(&ID3D12Resource, u64)>,
+    count_uav: Option<bool>,
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
     if enhanced_clamp_list(list).is_some() {
         let dst_used = !list.first_use(dst.as_raw() as usize);
-        return record_clamp_enhanced(list, c, dst, dst_used, budget, src, count, spec, ahead);
+        return record_clamp_enhanced(list, c, dst, dst_used, budget, src, src_uav, count, count_uav, spec, ahead);
     }
     let before = list.indirect_state(dst);
     let recorded = record_clamp_with(c, CmdList::Rec(&list.list), (dst, before), budget, src, count, spec, ahead);
@@ -757,7 +832,9 @@ fn record_clamp_enhanced(
     dst_used: bool,
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
+    src_uav: Option<bool>,
     count: Option<(&ID3D12Resource, u64)>,
+    count_uav: Option<bool>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
 ) -> bool {
@@ -780,7 +857,7 @@ fn record_clamp_enhanced(
         std::array::from_fn(|_| D3D12_BUFFER_BARRIER::default());
     let mut pre_len = 0usize;
     if waits {
-        if uav_capable(src) {
+        if src_uav.unwrap_or_else(|| uav_capable(src)) {
             pre_bufs[pre_len] = enhanced_buffer_barrier(
                 src,
                 D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
@@ -802,7 +879,7 @@ fn record_clamp_enhanced(
         if let Some((count_res, _)) = count
             && count_res.as_raw() != src.as_raw()
         {
-            if uav_capable(count_res) {
+            if count_uav.unwrap_or_else(|| uav_capable(count_res)) {
                 pre_bufs[pre_len] = enhanced_buffer_barrier(
                     count_res,
                     D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
@@ -1052,15 +1129,15 @@ fn batch_clamp() -> Option<&'static Clamp> {
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
-/// the executions recorded after it, of `source` (a host copy's number and
-/// buffer) and of the `recent` ones after it. The table to add them to,
-/// and the scratch buffer its places are in. Replaces the list's compute
-/// root signature and pipeline (callers bind theirs after). `None` if the
-/// clamp is not available.
-pub(crate) fn open_batch(
+/// the executions recorded after it, of `source` (a host copy's number,
+/// buffer, and cached `uav_capable` flag) and of the `recent` ones after it.
+/// The table to add them to, and the scratch buffer its places are in.
+/// Replaces the list's compute root signature and pipeline (callers bind
+/// theirs after). `None` if the clamp is not available.
+pub(crate) fn open_batch_cached(
     list: &HostList,
-    source: (u64, &ID3D12Resource),
-    recent: &[(u64, ID3D12Resource)],
+    source: (u64, &ID3D12Resource, bool),
+    recent: &[(u64, ID3D12Resource, bool)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -1075,22 +1152,27 @@ pub(crate) fn open_batch(
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
     let mut src_resources: [&ID3D12Resource; batch::SOURCES] = [source.1; batch::SOURCES];
+    let mut src_uav_hints: [(usize, bool); batch::SOURCES] = [(0, false); batch::SOURCES];
+    src_uav_hints[0] = (source.1.as_raw() as usize, source.2);
     let mut src_count = 1usize;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
-    for (i, (id, buffer)) in others.enumerate() {
+    for (i, (id, buffer, uav)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
-            if !src_resources[..src_count].iter().any(|r| r.as_raw() == buffer.as_raw()) {
+            let raw = buffer.as_raw() as usize;
+            if !src_resources[..src_count].iter().any(|r| r.as_raw() as usize == raw) {
                 src_resources[src_count] = buffer;
+                src_uav_hints[src_count] = (raw, *uav);
                 src_count += 1;
             }
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    let _uav_guard = push_batch_uav_hints(&src_uav_hints, src_count);
     batch::record_with_sources(
         c,
         list,
@@ -1100,9 +1182,23 @@ pub(crate) fn open_batch(
         &src_resources[..src_count],
         jobs,
     );
+    drop(_uav_guard);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+}
+
+#[cfg(test)]
+pub(crate) fn open_batch(
+    list: &HostList,
+    source: (u64, &ID3D12Resource),
+    recent: &[(u64, ID3D12Resource)],
+) -> Option<(batch::Table, ID3D12Resource)> {
+    let recent_with_uav: Vec<(u64, ID3D12Resource, bool)> = recent
+        .iter()
+        .map(|(id, b)| (*id, b.clone(), uav_capable(b)))
+        .collect();
+    open_batch_cached(list, (source.0, source.1, uav_capable(source.1)), &recent_with_uav)
 }
 
 /// The batched clamp's root signature and pipeline on `device`, for the
@@ -3509,8 +3605,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
-                        assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
+                        let mut ids = [0u64; batch::SOURCES];
+                        ids[0] = 1;
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu);
+                        assert_eq!(batch::Table::new(table_ptr, 0, ids).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
@@ -3540,8 +3638,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     fn batch_tables() {
         use batch::{JOBS, SLOT, TABLE, TIMES, Table, job};
         let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4 + 1];
+        let mut ids = [0u64; batch::SOURCES];
+        ids[0] = 7;
+        ids[1] = 9;
         // SAFETY: the vector holds the table and outlives its use.
-        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, [7, 9, 0, 0]) };
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, ids) };
         assert_eq!(t.place(7, 64, 10), Some(4096));
         assert_eq!(t.place(9, 64, 10), Some(4096 + u64::from(SLOT)));
         assert_eq!(t.place(7, 64, 2), Some(4096 + 2 * u64::from(SLOT)), "another kind is another record");
@@ -3619,9 +3720,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
+                    let mut srcs = [src_gpu; batch::SOURCES];
+                    srcs[1] = other_gpu;
+                    let mut ids = [0u64; batch::SOURCES];
+                    ids[0] = 1;
+                    ids[1] = 2;
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, srcs, table_gpu);
                     // SAFETY: the mapped table; the list has not run.
-                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
+                    let mut table = unsafe { batch::Table::new(table_ptr, 0, ids) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
                 } else {
                     assert!(record_clamp_as(
@@ -3651,6 +3757,62 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         }
     }
 
+    /// All 8 source slots (`src0..=src7`, bits 0..2 of the job header) read
+    /// from their own source buffer and clamp identically on WARP.
+    #[test]
+    fn warp_batch_reads_all_eight_source_slots() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        assert_eq!(batch::SOURCES, 8);
+        let pass = make_from(&warp.device, batch::SOURCE).expect("8-source batched clamp must compile on WARP");
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(u64::from(batch::SLOT) * batch::SOURCES as u64);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst = warp.default_uav(64 << 10);
+        let mut keep = Vec::with_capacity(batch::SOURCES);
+        let mut srcs = [0u64; batch::SOURCES];
+        let mut ids = [0u64; batch::SOURCES];
+        for i in 0..batch::SOURCES {
+            let (buf, ptr, gpu) = warp.shared_buffer(256);
+            // SAFETY: mapped buffer holds 256 bytes; distinct dispatch group count per source.
+            unsafe {
+                ptr.cast::<u32>().write_volatile((i as u32) + 1);
+                ptr.cast::<u32>().add(1).write_volatile(2);
+                ptr.cast::<u32>().add(2).write_volatile(1);
+            }
+            keep.push(buf);
+            srcs[i] = gpu;
+            ids[i] = (i as u64) + 10;
+        }
+        // SAFETY: mapped buffer; nothing runs yet.
+        unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, srcs, table_gpu);
+        // SAFETY: mapped table; list has not run yet.
+        let mut table = unsafe { batch::Table::new(table_ptr, 0, ids) };
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(table.place(id, 0, 2), Some(i as u64 * u64::from(batch::SLOT)));
+        }
+        // SAFETY: open list; dst is in INDIRECT_ARGUMENT after batch::record.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(batch::SLOT) * batch::SOURCES as u64);
+        }
+        warp.submit_and_wait();
+        for i in 0..batch::SOURCES {
+            // SAFETY: list finished; mapped readback buffer holds all slots.
+            let got = unsafe {
+                let p = back_ptr.cast::<u32>().add(i * batch::SLOT as usize / 4);
+                [p.read_volatile(), p.add(1).read_volatile(), p.add(2).read_volatile()]
+            };
+            assert_eq!(got, [(i as u32) + 1, 2, 1], "source slot {i} mismatch");
+        }
+    }
+
     /// Records past the list's budget come out empty, and one read by many
     /// executions is charged for each.
     #[test]
@@ -3667,7 +3829,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu);
+            let mut ids = [0u64; batch::SOURCES];
+            ids[0] = 1;
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3676,7 +3840,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(r as usize * 4 + w).write_volatile(word);
                     }
                 }
-                batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
+                batch::Table::new(table_ptr, 0, ids)
             };
             for _ in 0..times {
                 for r in 0..records {
@@ -3800,9 +3964,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
+                        let mut ids = [0u64; batch::SOURCES];
+                        ids[0] = 1;
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; batch::SOURCES], tables_gpu + k);
                         // SAFETY: the mapped table; the list has not run.
-                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
+                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, ids) };
                     }
                     state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                     let at = if run == 0 { 0 } else { table.place(1, u64::from(i % 2048) * 32, 2).unwrap() };

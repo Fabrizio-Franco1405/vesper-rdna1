@@ -695,6 +695,17 @@ impl HostPipeline {
                     } else {
                         (u32::from(slot), ROOT_CBV_SPACE)
                     };
+                    // Vesper's own metadata root SRVs (`SLOT_STRIDES`,
+                    // `SLOT_TABLE_STRIDES`, `SLOT_MEMORY`, `SLOT_MEMORY_VAS`)
+                    // are never written by GPU shaders or copies during a
+                    // command list's execution: marking them
+                    // `DATA_STATIC_WHILE_SET_AT_EXECUTE` lets RDNA 4 cache
+                    // them in scalar K$. Title views and UAVs stay volatile.
+                    let flags = if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && ours {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                    } else {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                    };
                     out.push((slot, params.len() as u32));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
@@ -702,7 +713,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: register,
                                 RegisterSpace: space,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: flags,
                             },
                         },
                         ShaderVisibility: visibility,

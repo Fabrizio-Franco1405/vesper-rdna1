@@ -372,6 +372,9 @@ pub(crate) struct Shadow {
     xmem_gen: AtomicU64,
     /// Cached GDKX pool classification bits (`XMEM_BIT_*`) for `self.start`.
     xmem_pool: AtomicU8,
+    /// Cached `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` on `self.buffer`
+    /// (`0` = unknown, `1` = false, `2` = true).
+    uav_capable: AtomicU8,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -390,6 +393,10 @@ struct Card {
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
     before: Mutex<Option<ID3D12Resource>>,
+    /// Set whenever `before` hashes were skipped while `gpu_only_skip` was
+    /// active (or on demotion from `gpu_only_skip`), so the next submission
+    /// that compares this buffer re-hashes it whole before any compare runs.
+    before_stale: std::sync::atomic::AtomicBool,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -978,6 +985,7 @@ fn take_card_dirty(shadow: &Arc<Shadow>, sent_as: u64, fetched: u64) -> Vec<(usi
         }
         if demoted {
             shadow.gpu_only_skip.store(false, Ordering::Release);
+            shadow.mark_card_before_stale();
             gpu_only::GPU_ONLY_STATS[1].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1382,7 +1390,13 @@ pub(crate) fn relay_fetched(number: u64) {
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(
+    std::collections::HashMap<
+        (usize, usize),
+        (u32, u64),
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >,
+);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -4001,8 +4015,37 @@ impl Shadow {
 
     /// The bytes of the host buffer.
     pub(crate) fn width(&self) -> u64 {
-        // SAFETY: a live buffer.
-        *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
+        *self.width.get_or_init(|| {
+            // SAFETY: a live buffer.
+            let desc = unsafe { self.buffer.GetDesc() };
+            let capable = desc
+                .Flags
+                .contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            self.uav_capable
+                .store(if capable { 2 } else { 1 }, Ordering::Relaxed);
+            desc.Width
+        })
+    }
+
+    /// Whether `self.buffer` was created with `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`,
+    /// queried once via `GetDesc()` and cached lock-free for the buffer's lifetime.
+    #[inline]
+    pub(crate) fn uav_capable(&self) -> bool {
+        match self.uav_capable.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                // SAFETY: a live buffer.
+                let desc = unsafe { self.buffer.GetDesc() };
+                let _ = self.width.set(desc.Width);
+                let capable = desc
+                    .Flags
+                    .contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                self.uav_capable
+                    .store(if capable { 2 } else { 1 }, Ordering::Relaxed);
+                capable
+            }
+        }
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
@@ -4047,6 +4090,7 @@ impl Shadow {
             readback_pinned: Default::default(),
             xmem_gen: AtomicU64::new(0),
             xmem_pool: AtomicU8::new(0),
+            uav_capable: AtomicU8::new(0),
         }
     }
 
@@ -4093,7 +4137,9 @@ impl Shadow {
     /// copyback (used for BVH compacted-size scratch buffers).
     pub(crate) fn pin_readback(&self) {
         if !self.readback_pinned.swap(true, Ordering::AcqRel) {
-            self.gpu_only_skip.store(false, Ordering::Release);
+            if self.gpu_only_skip.swap(false, Ordering::AcqRel) {
+                self.mark_card_before_stale();
+            }
             self.gpu_only.lock().unwrap_or_else(|e| e.into_inner()).demote();
         }
     }
@@ -4114,6 +4160,7 @@ impl Shadow {
             .note_cpu_read(off, n);
         if demoted {
             self.gpu_only_skip.store(false, Ordering::Release);
+            self.mark_card_before_stale();
         }
         demoted
     }
@@ -4144,6 +4191,7 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         if gpu_only::on() && self.gpu_only_skip.load(Ordering::Acquire) && !self.is_coherent_gpu_pool() {
+            self.mark_card_before_stale();
             gpu_only::note_skipped(len);
             return;
         }
@@ -4997,6 +5045,7 @@ impl Shadow {
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             if self.gpu_only_skip.swap(false, Ordering::AcqRel) {
+                self.mark_card_before_stale();
                 self.gpu_only.lock().unwrap_or_else(|e| e.into_inner()).demote();
             }
         }
@@ -5462,6 +5511,38 @@ impl Shadow {
         card.before.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Whether a card buffer's "before" hashes were skipped while
+    /// `gpu_only_skip` was active and must be re-hashed whole before any
+    /// compare runs.
+    pub(crate) fn card_before_stale(&self) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(|c| c.before_stale.load(Ordering::Acquire))
+    }
+
+    /// Marks this card buffer's "before" hashes stale (idempotent relaxed fast
+    /// path avoids cache-line bounces on hot `gpu_writes` skips).
+    pub(crate) fn mark_card_before_stale(&self) {
+        if let Some(card) = &self.card
+            && !card.before_stale.load(Ordering::Relaxed)
+        {
+            card.before_stale.store(true, Ordering::Release);
+        }
+    }
+
+    /// Clears and returns whether the card buffer's existing "before" hashes
+    /// were stale and need a full-buffer re-hash before the next compare.
+    pub(crate) fn take_card_before_stale(&self) -> bool {
+        let Some(card) = &self.card else {
+            return false;
+        };
+        if card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            card.before_stale.store(false, Ordering::Release);
+            return false;
+        }
+        card.before_stale.swap(false, Ordering::AcqRel)
+    }
+
     /// Of a copy in the card's memory: the D3D12 staging CPU side, if any.
     pub(crate) fn card_staging(&self) -> Option<&ID3D12Resource> {
         self.card.as_ref()?.staging.as_ref()
@@ -5714,6 +5795,7 @@ impl Shadow {
                 staging: Some(none()),
                 plain: None,
                 before: Mutex::default(),
+                before_stale: Default::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5878,6 +5960,7 @@ mod land_tests {
             staging: Some(buffer),
             plain: None,
             before: Mutex::default(),
+            before_stale: Default::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
             touched: Default::default(),
@@ -6832,6 +6915,7 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 staging,
                 plain,
                 before: Mutex::default(),
+                before_stale: Default::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -7144,6 +7228,7 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
                 staging,
                 plain,
                 before: Mutex::default(),
+                before_stale: Default::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -7234,6 +7319,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 staging,
                 plain,
                 before: Mutex::default(),
+                before_stale: Default::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -7373,6 +7459,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 staging: staging.map(|()| buffer),
                 plain,
                 before: Mutex::default(),
+                before_stale: Default::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -8001,5 +8088,51 @@ mod track2_tests {
         let mut dst_small = vec![0u8; 8197];
         copy_all(vec![(src.as_ptr() as usize, dst_small.as_mut_ptr() as usize, 8197)]);
         assert_eq!(&src[..8197], &dst_small[..]);
+    }
+
+    #[test]
+    fn gpu_only_skip_demotion_marks_card_before_stale() {
+        let shadow = Shadow::unbacked(0x6_0000_0000, std::ptr::null_mut(), 0x20_0000, true);
+        // Simulate an already-allocated "before" hash buffer (borrowed dummy handle,
+        // dropped via forget on `unbacked`).
+        let dummy = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        assert!(shadow.card_make_before(|_| Some(dummy())));
+        assert!(!shadow.card_before_stale());
+
+        // Promote buffer to `gpu_only_skip` after recording a GPU-written range.
+        {
+            let mut tracker = shadow.gpu_only.lock().unwrap_or_else(|e| e.into_inner());
+            for frame in 1..=200u64 {
+                if tracker.note_gpu_write_with(frame, shadow.len, 0x1_0000, 0x1_0000, true) {
+                    shadow.gpu_only_skip.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        }
+        assert!(shadow.gpu_only_skip(), "test buffer should promote to gpu_only_skip");
+
+        // Skipping `card_pass` while promoted marks hashes stale.
+        shadow.mark_card_before_stale();
+        assert!(shadow.card_before_stale());
+
+        // Demoting via overlapping CPU read clears `gpu_only_skip` and keeps
+        // `before_stale` set so the next submission re-hashes the whole buffer.
+        assert!(shadow.demote_gpu_only_if_overlapping(0x6_0001_0000, 0x1000));
+        assert!(!shadow.gpu_only_skip());
+        assert!(shadow.card_before_stale());
+        assert!(shadow.take_card_before_stale(), "first take must trigger full re-hash");
+        assert!(!shadow.take_card_before_stale(), "second take must be clean");
+
+        // Demoting via `pin_readback` also marks `before_stale` when previously promoted.
+        shadow.gpu_only_skip.store(true, Ordering::Release);
+        shadow.pin_readback();
+        assert!(!shadow.gpu_only_skip());
+        assert!(shadow.card_before_stale());
+        assert!(shadow.take_card_before_stale());
+
+        // Clear the dummy COM pointer before Drop runs (unbacked forgets the Arc,
+        // so clear explicitly to stay clean if drop were ever reached).
+        let old = shadow.card.as_ref().unwrap().before.lock().unwrap().take();
+        std::mem::forget(old);
     }
 }

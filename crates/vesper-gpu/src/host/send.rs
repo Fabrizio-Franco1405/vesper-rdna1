@@ -549,6 +549,7 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        needs_hash: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
         // (With `crate::host::upq`: a copy of the memory in the card's.)
@@ -574,7 +575,7 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_before().is_some();
+            let hashed = needs_hash(shadow);
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)

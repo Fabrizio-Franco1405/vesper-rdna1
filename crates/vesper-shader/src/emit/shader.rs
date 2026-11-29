@@ -408,6 +408,11 @@ impl Shader {
         g
     }
 
+    #[cfg(test)]
+    pub fn has_bvh_va_cache(&self) -> bool {
+        self.bvh_va_cache.is_some()
+    }
+
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
         &mut self,

@@ -884,6 +884,11 @@ fn amd_hw_bvh_lowers_and_validates() {
         assert!(shader.root_uavs.contains(&super::SLOT_AMD_EXT));
         assert!(shader.root_srvs.contains(&super::SLOT_MEMORY));
         assert!(shader.root_uavs.contains(&super::SLOT_FAULTS));
+        let c = crate::dxbc::Container::parse(&shader.dxil).expect("valid container");
+        let sfi0 = c
+            .part(crate::dxbc::FourCC::SFI0)
+            .map_or(0, |p| crate::dxbc::u32_at(p.data, 0).unwrap_or(0));
+        assert_eq!(sfi0 & 0x8000, 0, "bvh_address 32-bit math must not declare INT64 (SFI0={sfi0:#x})");
     }
 }
 
@@ -1247,6 +1252,54 @@ fn amd_hw_bvh_page_va_cache_and_fault_block_on_gpu() {
         &bvh::MISS.map(f32::to_bits),
         "unmapped triangle must return MISS"
     );
+
+    // Also verify `VESPER_BVH_VA_CACHE=0` executes identically on the live GPU with zero `@bvh_va_cache`.
+    let prev_cache = super::lower::intersect::TEST_BVH_VA_CACHE.replace(Some(false));
+    let (direct_shader, _) = build_compute_shader(&native(&words)).expect("direct hw bvh lowers");
+    super::lower::intersect::TEST_BVH_VA_CACHE.set(prev_cache);
+    assert!(
+        !direct_shader
+            .dxil
+            .windows(b"bvh_va_cache".len())
+            .any(|w| w == b"bvh_va_cache"),
+        "VESPER_BVH_VA_CACHE=0 DXIL must omit @bvh_va_cache"
+    );
+    let (d_root, d_pso) = host
+        .compute_pipeline(&direct_shader)
+        .expect("compute_pipeline with VESPER_BVH_VA_CACHE=0");
+    let d_ud = hw_user_data(&direct_shader);
+    let d_out = host
+        .dispatch(
+            &d_root,
+            &d_pso,
+            &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(d_ud)),
+                    (
+                        1,
+                        Root::MemoryVaTable {
+                            first_page: FIRST_PAGE,
+                            view_index: 0,
+                        },
+                    ),
+                    (2, Root::Uav(1)),
+                    (3, Root::Uav(super::MEMORY_FAULTS)),
+                    (4, Root::View { srv: true, data: vec![0u32; 64] }),
+                ],
+                views: &[
+                    View::Buffer {
+                        data: &data,
+                        stride: Stride::Raw,
+                    },
+                    View::RawUav(4 * THREADS),
+                    View::RawUav(16),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("direct hw bvh dispatch");
+    assert_eq!(d_out[0], out[0], "VESPER_BVH_VA_CACHE=0 GPU output must match cached path");
     drop(guard);
 }
 
