@@ -2642,9 +2642,9 @@ struct Opened {
 }
 
 /// How long a block the title writes again soon after each time it is taken
-/// rests at most (`VESPER_GUARD_HOT=<ms>`, default `200`; `0`: off, [`rest`]
-/// for all). A block opened by a fault within its rest and 50 ms more after it
-/// last was backs off exponentially (`3 ms -> 48 ms -> 192 ms -> 200 ms`, up to
+/// rests at most (`VESPER_GUARD_HOT=<ms>`, default `500`; `0`: off, [`rest`]
+/// for all). A block opened by a fault within its rest and 150 ms more after it
+/// last was backs off exponentially (`3 ms -> 48 ms -> 192 ms -> 384 ms -> 500 ms`, up to
 /// this ceiling) so moving/streaming view blocks stop triggering thousands of
 /// `VirtualProtect` TLB shootdowns per frame; one that stayed clean longer
 /// rests [`rest`] again. Such a block is told as written at every asking while
@@ -2660,7 +2660,7 @@ fn hot_rest() -> std::time::Duration {
     }
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ms = *MS.get_or_init(|| {
-        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200).min(1000)
+        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500).min(1000)
     });
     if ms == 0 {
         return std::time::Duration::ZERO;
@@ -2710,10 +2710,12 @@ impl Guards {
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
         const MANY: usize = 1 << 13;
+        const HOT_MARGIN: std::time::Duration = std::time::Duration::from_millis(150);
         let rest = rest();
+        let hot_cap = hot_rest();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
-            let keep = std::time::Duration::from_millis(50).max(hot_rest() + std::time::Duration::from_millis(50));
+            let keep = HOT_MARGIN.max(hot_cap + HOT_MARGIN);
             opened.retain(|_, o| o.at.elapsed() < keep);
             if opened.len() >= MANY {
                 opened.clear();
@@ -2723,7 +2725,7 @@ impl Guards {
         let now = std::time::Instant::now();
         let hot = match opened.get(&block) {
             // Written again within its rest and a little more: hotter.
-            Some(o) if !hot_rest().is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) => {
+            Some(o) if !hot_cap.is_zero() && now.duration_since(o.at) < o.rest(rest) + HOT_MARGIN => {
                 port6_count(P6_HOT, 1);
                 o.hot.saturating_add(1).min(16)
             }
@@ -4063,7 +4065,35 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     invalidate_reservations(at, len);
     crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    // A placed texture there arrives, goes or changes with no descriptor written.
+    crate::descriptor::host::remapped(at, len);
+    // The views the runtime told us of there are no longer what it shows.
+    crate::inplace::views_gone(at, len);
+    // And nothing stays in place over it.
+    crate::inplace::title_memory_freeing(at, len);
+    if len == 0 {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    {
+        let gs = guards_shared();
+        // Check BUSY first (SeqCst) before reading gs.* / PROTECTED so any
+        // concurrent guard_shared() holding a block claim that releases BUSY
+        // after inserting into protected/absent/held is guaranteed observed.
+        let any = BUSY.any(first, last)
+            || PROTECTED.any(first, last)
+            || gs.protected.range(first..last).next().is_some()
+            || gs.absent.range(first..last).next().is_some()
+            || gs.held.range(first..last).next().is_some()
+            || gs.foreign.range(first..last).next().is_some()
+            || gs.aliased.range(first..last).next().is_some();
+        if !any {
+            return;
+        }
+    }
+    let mut g = guards();
+    clear_changed_blocks(&mut g, first..last);
+    open(&g, at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4180,21 +4210,16 @@ fn forget_views(first: usize, last: usize) {
     }
 }
 
-/// Tells what keeps track of what title memory shows; the guards, with no
-/// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
-    // A placed texture there arrives, goes or changes with no descriptor
-    // written.
-    crate::descriptor::host::remapped(at, len);
-    // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
-    // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
-    let mut g = guards();
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+fn clear_changed_blocks(g: &mut Guards, range: std::ops::Range<usize>) {
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+    }
+    let held: Vec<usize> = g.held.range(range.clone()).collect();
+    for block in held {
         if g.held.remove(block) {
             PUBLISHED.clear(block);
         }
@@ -4207,6 +4232,21 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     for block in aliased {
         g.aliased.remove(block);
     }
+}
+
+/// Tells what keeps track of what title memory shows; the guards, with no
+/// block of the range known unmapped.
+fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    // A placed texture there arrives, goes or changes with no descriptor
+    // written.
+    crate::descriptor::host::remapped(at, len);
+    // The views the runtime told us of there are no longer what it shows.
+    crate::inplace::views_gone(at, len);
+    // And nothing stays in place over it.
+    crate::inplace::title_memory_freeing(at, len);
+    let mut g = guards();
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    clear_changed_blocks(&mut g, range);
     g
 }
 
@@ -6519,6 +6559,116 @@ mod reservation_tests {
         // Zero base rest disables hot rest cleanly.
         assert_eq!(Opened { at: now, hot: 4 }.rest(std::time::Duration::ZERO), std::time::Duration::ZERO);
         HOT_IN_TEST.set(0);
+    }
+
+    #[test]
+    fn hot_rest_escalates_across_slow_frames_and_resets_after_idle() {
+        let g = guards_shared();
+        let block = 0x1000_0000usize;
+        let base = std::time::Duration::from_millis(3);
+        let prev_rest = REST_IN_TEST.replace(base);
+        HOT_IN_TEST.set(500);
+
+        {
+            let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+            opened.insert(
+                block,
+                Opened {
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(65),
+                    hot: 0,
+                },
+            );
+        }
+        g.opened(block);
+        let entry1 = *g.opened.lock().unwrap_or_else(|e| e.into_inner()).get(&block).unwrap();
+        assert_eq!(entry1.hot, 1);
+        assert_eq!(entry1.rest(base), std::time::Duration::from_millis(48));
+
+        {
+            let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+            opened.insert(
+                block,
+                Opened {
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(300),
+                    hot: 2,
+                },
+            );
+        }
+        g.opened(block);
+        let entry2 = *g.opened.lock().unwrap_or_else(|e| e.into_inner()).get(&block).unwrap();
+        assert_eq!(entry2.hot, 3);
+        assert_eq!(entry2.rest(base), std::time::Duration::from_millis(384));
+
+        {
+            let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
+            opened.insert(
+                block,
+                Opened {
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(700),
+                    hot: 4,
+                },
+            );
+        }
+        g.opened(block);
+        let entry3 = *g.opened.lock().unwrap_or_else(|e| e.into_inner()).get(&block).unwrap();
+        assert_eq!(entry3.hot, 0);
+
+        g.opened.lock().unwrap_or_else(|e| e.into_inner()).remove(&block);
+        HOT_IN_TEST.set(0);
+        REST_IN_TEST.set(prev_rest);
+    }
+
+    #[test]
+    fn title_memory_remapped_clears_noted_and_skips_write_lock_for_unnoted() {
+        // SAFETY: test-owned VirtualAlloc block released before returning.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let block = at / BLOCK;
+
+        {
+            let g = guards();
+            protect_here(&g, block, block + 1);
+            assert!(g.protected.contains(block));
+        }
+        assert!(PROTECTED.any(block, block + 1));
+
+        title_memory_remapped(at, BLOCK);
+        assert!(!PROTECTED.any(block, block + 1), "remapped must unprotect guarded block");
+        assert!(!guards_shared().protected.contains(block));
+        // SAFETY: block is writable again and owned by this test.
+        unsafe { (at as *mut u8).write_volatile(0x3c) };
+
+        {
+            let g = guards();
+            g.absent.insert(block);
+            g.held.insert(block);
+            PUBLISHED.set(block);
+        }
+        title_memory_remapped(at, BLOCK);
+        {
+            let gs = guards_shared();
+            assert!(!gs.absent.contains(block));
+            assert!(!gs.held.contains(block));
+        }
+        assert!(!PUBLISHED.any(block, block + 1));
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _shared = guards_shared();
+            ready_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        });
+        ready_rx.recv().unwrap();
+        title_memory_remapped(at, BLOCK);
+        done_tx.send(()).unwrap();
+        reader.join().unwrap();
+
+        // SAFETY: test-owned VirtualAlloc block released before returning.
+        unsafe {
+            title_memory_freed(at, 0);
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[test]
