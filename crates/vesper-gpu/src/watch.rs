@@ -4100,9 +4100,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     invalidate_reservations(at, len);
     if len != 0 {
+        crate::inplace::views_gone(at, len);
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) || crate::inplace::shown_bytes(at, 1).is_some() {
+        let end = allocation_end(at, at);
+        if end > at {
+            crate::inplace::views_gone(at, end - at);
+        }
+        forget_views(at / BLOCK, end.div_ceil(BLOCK).max(at / BLOCK + 1));
     }
     let first = at / BLOCK;
     if len != 0 {

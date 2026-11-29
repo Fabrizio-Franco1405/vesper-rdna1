@@ -2323,9 +2323,7 @@ pub(crate) fn dred_on() -> bool {
 /// for every command is what makes the whole of it slow.
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VESPER_D3D12_DRED").is_some_and(|v| v == "light")
-    })
+    *ON.get_or_init(|| std::env::var_os("VESPER_D3D12_DRED").is_some_and(|v| v == "light"))
 }
 
 /// Any of the three.
@@ -2338,9 +2336,7 @@ pub(crate) fn dred_any() -> bool {
 /// it costs next to nothing and can stay on while the title is played.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VESPER_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VESPER_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -4992,6 +4988,12 @@ impl Host {
                         std::sync::Arc::downgrade(&indirects),
                     ),
                 );
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            if dred_light() {
+                static NUMBER: AtomicU32 = AtomicU32::new(0);
+                let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+                name(&list, || format!("vesper host list {number}"));
             }
             Ok(HostList {
                 allocator,
@@ -10495,36 +10497,22 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        let base_flags = not_resident_buffer();
-        // SAFETY: plain creation and mapping of an upload buffer; callers overwrite all written slices.
+        // SAFETY: plain creation and mapping of an upload buffer.
         let made = unsafe {
-            let first = self.device.CreateCommittedResource(
-                &heap,
-                base_flags | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-                &desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-                None,
-                &mut buffer,
-            );
-            let created = match first {
-                Err(ref e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
-                    buffer = None;
-                    self.device.CreateCommittedResource(
-                        &heap,
-                        base_flags,
-                        &desc,
-                        D3D12_RESOURCE_STATE_GENERIC_READ,
-                        None,
-                        &mut buffer,
-                    )
-                }
-                other => other,
-            };
-            created.and_then(|()| {
-                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                resident_buffer(&self.device, b)?;
-                b.Map(0, None, Some(&mut data))
-            })
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    not_resident_buffer(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    resident_buffer(&self.device, b)?;
+                    b.Map(0, None, Some(&mut data))
+                })
         };
         #[cfg(feature = "diagnostics")]
         if made.is_ok()

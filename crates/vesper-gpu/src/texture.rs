@@ -1974,9 +1974,9 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
         return committed_by_query(at, len);
     }
     if mapped_by_views()
-        && let Some(there) = crate::inplace::shown_bytes(at as usize, len)
+        && crate::inplace::shown_bytes(at as usize, len) == Some(len as u64)
     {
-        return there == len as u64;
+        return true;
     }
     let (there, of) = readable(at as usize, len, true);
     there == of
