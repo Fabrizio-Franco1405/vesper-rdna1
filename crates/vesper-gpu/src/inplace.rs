@@ -410,7 +410,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
+    crate::watch::views_mapped(at, section, offset, len);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):

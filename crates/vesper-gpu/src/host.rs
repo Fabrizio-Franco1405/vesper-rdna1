@@ -924,6 +924,12 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Lightweight per-phase breakdown of `SUBMISSION_US[0]` (`preparing`) in
+/// microseconds, always active even in release builds:
+/// `[0] ask_once`, `[1] front_refresh`, `[2] run_deferred`, `[3] prelude`,
+/// `[4] flush_and_snap`, `[5] card_before`, `[6] heaps_and_waiting`.
+static PREP_SPLIT_US: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -6738,7 +6744,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            let t_ask = std::time::Instant::now();
             crate::watch::ask_once(&ranges);
+            PREP_SPLIT_US[0].fetch_add(t_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -6769,11 +6777,13 @@ impl Host {
         let air = line().written.clone();
         place::forward_fills(runs, &air);
         stage.next("submit: refreshes ahead of writes");
+        let t_front = std::time::Instant::now();
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        PREP_SPLIT_US[1].fetch_add(t_front.elapsed().as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the lists' steps");
         // Hoisting `runs[k]`'s texture uploads/aliasing/transitions into `runs[0]`'s
         // shared prelude is unsafe for bindless `ResourceDescriptorHeap[idx]` reads
@@ -6836,14 +6846,19 @@ impl Host {
                 lists.push(main_cmd);
             }
         } else {
+            let (mut deferred_us, mut prelude_us) = (0u64, 0u64);
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
             for (_run, list) in runs.iter().enumerate() {
+                let t0 = std::time::Instant::now();
                 let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+                let t1 = std::time::Instant::now();
+                deferred_us += (t1 - t0).as_micros() as u64;
                 if let Some(prelude) = list.prelude(&uploads) {
                     #[cfg(feature = "diagnostics")]
                     marks.push((lists.len(), crate::copystat::Timed::Prelude));
                     lists.push(Some(prelude));
                 }
+                prelude_us += t1.elapsed().as_micros() as u64;
                 #[cfg(feature = "diagnostics")]
                 marks.push((
                     lists.len(),
@@ -6854,7 +6869,10 @@ impl Host {
                 ));
                 lists.push(list.list.cast().ok());
             }
+            PREP_SPLIT_US[2].fetch_add(deferred_us, Ordering::Relaxed);
+            PREP_SPLIT_US[3].fetch_add(prelude_us, Ordering::Relaxed);
         }
+        let t_flush = std::time::Instant::now();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -6872,9 +6890,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        PREP_SPLIT_US[4].fetch_add(t_flush.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: copies in the card's memory");
+        let t_card = std::time::Instant::now();
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -6914,6 +6934,7 @@ impl Host {
             marks.push((lists.len(), crate::copystat::Timed::Compare));
             lists.push(Some(check));
         }
+        PREP_SPLIT_US[5].fetch_add(t_card.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -6923,6 +6944,7 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        PREP_SPLIT_US[6].fetch_add(heaps_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -10689,6 +10711,14 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);
+            {
+                let ps: [f64; 7] =
+                    std::array::from_fn(|i| PREP_SPLIT_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+                tracing::info!(
+                    "preparing split per frame: ask_once {:.1} ms, front {:.1} ms, deferred {:.1} ms, prelude {:.1} ms, flush+snap {:.1} ms, card_before {:.1} ms, heaps+wait {:.1} ms",
+                    ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6]
+                );
+            }
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
