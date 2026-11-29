@@ -817,15 +817,32 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
-/// Cached `VirtualAlloc` reservation bounds (`base_addr -> end_addr`),
-/// invalidated in [`title_memory_freed`], [`title_memory_unmapping`],
+/// Whether [`ask_ahead_held`] bounds merged watch runs to a single
+/// `VirtualAlloc` reservation (`VESPER_WATCH_RESERVATION=1` enables; default
+/// off so `GetWriteWatch` scans do not walk fragmented multi-GiB reservations
+/// via `VirtualQuery` under `Asking::hold_all`).
+fn watch_reservation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_WATCH_RESERVATION").is_some_and(|v| v == "1"))
+}
+
+/// Cached `VirtualAlloc` reservation bounds (`base_addr -> end_addr`) used
+/// only when `VESPER_WATCH_RESERVATION=1`, invalidated in
+/// [`title_memory_freed`], [`title_memory_unmapping`],
 /// [`title_memory_splitting`], [`title_memory_remapped`], and on refused
 /// `GetWriteWatch` calls.
 static RESERVATIONS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+/// Fast-path flag so `invalidate_reservations` does zero lock work when
+/// `RESERVATIONS` is empty (always true under default `VESPER_WATCH_RESERVATION=0`).
+static RESERVATIONS_NONEMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Evicts any cached reservation bounds overlapping `[at, at + len)` (or the
 /// reservation containing `at` when `len == 0`).
 fn invalidate_reservations(at: usize, len: usize) {
+    if !RESERVATIONS_NONEMPTY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let end = if len == 0 {
         at.saturating_add(1)
     } else {
@@ -834,6 +851,7 @@ fn invalidate_reservations(at: usize, len: usize) {
     let hit = {
         let map = RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
+            RESERVATIONS_NONEMPTY.store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         map.range(..=at).next_back().is_some_and(|(_, &e)| e > at)
@@ -853,13 +871,19 @@ fn invalidate_reservations(at: usize, len: usize) {
     for k in stale {
         map.remove(&k);
     }
+    if map.is_empty() {
+        RESERVATIONS_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Page bounds `(first_page, last_page)` of the `VirtualAlloc` reservation
-/// containing `at`, or `None` if `at` is unreserved. Results are cached in
-/// [`RESERVATIONS`] and invalidated on free/unmap/split/remap/refusal.
+/// containing `at`, or `None` if `at` is unreserved or too fragmented by
+/// per-block `VirtualProtect` guards to walk safely under `Asking::hold_all`.
+/// Results are cached in [`RESERVATIONS`] and invalidated on
+/// free/unmap/split/remap/refusal.
 fn reservation(at: usize) -> Option<(usize, usize)> {
-    {
+    const MAX_QUERY_STEPS: usize = 64;
+    if RESERVATIONS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
         let map = RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
         if let Some((&base, &end)) = map.range(..=at).next_back()
             && at < end
@@ -878,7 +902,12 @@ fn reservation(at: usize) -> Option<(usize, usize)> {
     }
     let base = info.AllocationBase as usize;
     let mut end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    let mut steps = 0usize;
     while end > at {
+        steps += 1;
+        if steps > MAX_QUERY_STEPS {
+            return None;
+        }
         let mut next: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: valid out pointer of exact size.
         if unsafe { VirtualQuery(end as *const _, &mut next, size_of_val(&next)) } == 0
@@ -906,6 +935,7 @@ fn reservation(at: usize) -> Option<(usize, usize)> {
             map.remove(&k);
         }
         map.insert(base, end);
+        RESERVATIONS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
     }
     Some((base / PAGE, end / PAGE))
 }
@@ -941,20 +971,21 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let run_max = if spread() { (32 << 20) / PAGE } else { AHEAD_MAX };
+    let res_aware = watch_reservation();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
-        // Never merge ranges across two distinct `VirtualAlloc` reservations
-        // (which causes `GetWriteWatch` to refuse the call), and never widen
-        // any query beyond `[first, last]` of the requested `pieces`.
-        let res = reservation(first * PAGE);
+        // Opt-in (`VESPER_WATCH_RESERVATION=1`): bound merged runs to a single
+        // `VirtualAlloc` reservation. Default off so fragmented guarded pools
+        // never walk thousands of `VirtualQuery` regions under `Asking::hold_all`.
+        let res = if res_aware { reservation(first * PAGE) } else { None };
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= run_max
-            && res.is_some_and(|(rb, re)| last <= re && pieces[k].0 >= rb && pieces[k].1 <= re)
+            && res.is_none_or(|(rb, re)| last <= re && pieces[k].0 >= rb && pieces[k].1 <= re)
         {
             last = last.max(pieces[k].1);
             k += 1;
