@@ -197,7 +197,8 @@ pub(crate) fn live_stats() -> (usize, u64) {
         (REGION_COUNT.load(Ordering::Relaxed), TOTAL_BYTES.load(Ordering::Relaxed) >> 20)
     }
 }
-static ALIASES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static ALIASES: Mutex<std::collections::BTreeMap<u64, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
 static ALIAS_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The lowest start and highest end of every region (both 0: none), for a
@@ -221,21 +222,28 @@ pub fn exclude_alias(at: usize, len: usize) {
     }
     let start = at as u64;
     forget(at, len);
-    let mut list = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, &b)) = map.range(..=start).next_back()
+        && b >= end
+    {
+        return;
+    }
     let mut new_start = start;
     let mut new_end = end;
-    list.retain(|&(a, b)| {
-        if b >= new_start && a <= new_end {
-            new_start = new_start.min(a);
-            new_end = new_end.max(b);
-            false
-        } else {
-            true
-        }
-    });
-    list.push((new_start, new_end));
-    let lo = list.iter().map(|r| r.0).min().unwrap_or(0);
-    let hi = list.iter().map(|r| r.1).max().unwrap_or(0);
+    if let Some((&a, &b)) = map.range(..=start).next_back()
+        && b >= new_start
+    {
+        new_start = a;
+        new_end = new_end.max(b);
+        map.remove(&a);
+    }
+    while let Some((&a, &b)) = map.range(new_start..=new_end).next() {
+        new_end = new_end.max(b);
+        map.remove(&a);
+    }
+    map.insert(new_start, new_end);
+    let lo = map.first_key_value().map_or(0, |(&a, _)| a);
+    let hi = map.last_key_value().map_or(0, |(_, &b)| b);
     ALIAS_BOUNDS[0].store(lo, Ordering::Relaxed);
     ALIAS_BOUNDS[1].store(hi, Ordering::Relaxed);
 }
@@ -246,8 +254,8 @@ fn is_aliased(start: u64, len: u64) -> bool {
     if hi == 0 || start >= hi || end <= ALIAS_BOUNDS[0].load(Ordering::Relaxed) {
         return false;
     }
-    let list = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
-    list.iter().any(|&(a, b)| a < end && start < b)
+    let map = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    map.range(..end).next_back().is_some_and(|(_, &b)| b > start)
 }
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
@@ -739,5 +747,25 @@ mod tests {
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn alias_btree_merges_and_checks_boundaries() {
+        const BASE: u64 = 0x5500_0000_0000;
+        // Disjoint ranges.
+        exclude_alias(BASE as usize + 0x10_0000, 0x2_0000);
+        exclude_alias(BASE as usize + 0x20_0000, 0x2_0000);
+        // Containment inside existing range.
+        exclude_alias(BASE as usize + 0x10_8000, 0x1_0000);
+        assert!(is_aliased(BASE + 0x10_0000, 0x1000));
+        assert!(is_aliased(BASE + 0x11_f000, 0x1000));
+        assert!(!is_aliased(BASE + 0x12_0000, 0x1000));
+        assert!(!is_aliased(BASE + 0x0f_0000, 0x1_0000));
+        assert!(is_aliased(BASE + 0x0f_f000, 0x2000));
+        // Bridge adjacent/gap across two existing ranges cleanly.
+        exclude_alias(BASE as usize + 0x12_0000, 0x0e_0000);
+        assert!(is_aliased(BASE + 0x15_0000, 0x4000));
+        assert!(is_aliased(BASE + 0x21_0000, 0x1_0000));
+        assert!(!is_aliased(BASE + 0x22_0000, 0x1_0000));
     }
 }

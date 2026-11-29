@@ -2358,36 +2358,44 @@ impl State {
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
+        thread_local! {
+            static MEMORY_READY_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>, Vec<u32>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        }
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
-        // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
-        for root in self.roots_ref(compute) {
-            match root {
-                // (Of a program that only walks structures, the structures'
-                // views below: its root views are constants and tables.)
-                Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
-                Root::Constants(values) => constants.extend_from_slice(values),
-                _ => {}
+        MEMORY_READY_SCRATCH.with_borrow_mut(|(addresses, written, constants)| {
+            addresses.clear();
+            written.clear();
+            constants.clear();
+            // (What it may write: its root views of unordered access.)
+            written.extend(
+                t.used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                    .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
+                        Some(&Root::View(address)) => Some(address),
+                        _ => None,
+                    }),
+            );
+            for root in self.roots_ref(compute) {
+                match root {
+                    // (Of a program that only walks structures, the structures'
+                    // views below: its root views are constants and tables.)
+                    Root::View(address) if use_ != crate::memory::Use::Reads => addresses.push(*address),
+                    Root::Constants(values) => constants.extend_from_slice(values),
+                    _ => {}
+                }
             }
-        }
-        for u in &t.host.user_data {
-            if u.root == RootType::Other(vesper_shader::emit::USER_VIEW_ADDRESS) {
-                addresses.push(self.view_address(compute, u.slot, u.dword));
+            for u in &t.host.user_data {
+                if u.root == RootType::Other(vesper_shader::emit::USER_VIEW_ADDRESS) {
+                    addresses.push(self.view_address(compute, u.slot, u.dword));
+                }
             }
-        }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+            crate::memory::ready(list, heap, addresses, written, constants, use_, t.threads)
+        })
     }
 
     /// The bound heap holding `handle`.
@@ -3428,7 +3436,7 @@ impl State {
         let (per_frame, span) = if catchup && on_time >= 1024 && !pressured {
             (
                 per_frame.saturating_add(per_frame / 2),
-                span.saturating_add(span / 2).min(std::time::Duration::from_millis(6)),
+                span.saturating_add(span / 2).min(std::time::Duration::from_millis(10)),
             )
         } else {
             (per_frame, span)

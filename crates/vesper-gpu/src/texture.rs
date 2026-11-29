@@ -1959,14 +1959,24 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
 }
 
+fn mapped_by_views() -> bool {
+    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_VIEWS.get_or_init(|| std::env::var_os("VESPER_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
+}
+
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
     if by_query() {
         return committed_by_query(at, len);
     }
-    if len == 0 {
-        return true;
+    if mapped_by_views()
+        && let Some(there) = crate::inplace::shown_bytes(at as usize, len)
+    {
+        return there == len as u64;
     }
     let (there, of) = readable(at as usize, len, true);
     there == of
@@ -2067,8 +2077,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).
     // `VESPER_MAPPED_BY_VIEWS=0`: the host is asked, as before.
-    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *BY_VIEWS.get_or_init(|| std::env::var_os("VESPER_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
+    if mapped_by_views()
         && let Some(there) = crate::inplace::shown_bytes(start, len)
     {
         return there;

@@ -1838,6 +1838,11 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
+    // Drop ported regions and record alias exclusion before locking PHYSICAL so
+    // concurrent mapping threads do not contend on PHYSICAL during BTree/port updates.
+    if from != 0 {
+        vesper_gpu::port_exclude_alias(to, len);
+    }
     let mut physical = physical();
     if from == 0 {
         if !physical.has_views_in(to, len) {
@@ -1847,7 +1852,6 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         unmap(&mut physical, to, len);
         return true;
     }
-    vesper_gpu::port_exclude_alias(to, len);
     if to % PAGE != 0 || from % PAGE != 0 || len % PAGE != 0 {
         // As in `XMemMapPhysicalPages`: no read in place meets the gap.
         let _changing = vesper_gpu::title_memory_remapping();
