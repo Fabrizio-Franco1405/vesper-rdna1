@@ -13,8 +13,9 @@ use anyhow::{Context, Result};
 use vesper_hle::known_pipelines as known;
 
 /// Pipelines a process makes before another takes its place: the compiler's
-/// and the translations' memory goes with it.
-const AT_ONCE: usize = 40;
+/// and the translations' memory goes with it. Larger batches dramatically cut
+/// redundant D3D12 device initialization and `known-*.bin` scanning overhead.
+const AT_ONCE: usize = 400;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -204,7 +205,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn start_worker(these: &[usize]) -> Result<Child> {
     use std::os::windows::process::CommandExt;
-    const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     Command::new(&exe)
@@ -212,7 +213,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(IDLE_PRIORITY_CLASS)
+        .creation_flags(BELOW_NORMAL_PRIORITY_CLASS)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
