@@ -5088,6 +5088,7 @@ impl Host {
             Ok(work) => {
                 let _ = Self::card_differs().set((work.differs.1, (work.differs.2 / 4) as usize));
                 *CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
+                send::prewarm(self);
                 true
             }
             Err(e) => {
@@ -10494,22 +10495,36 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
+        let base_flags = not_resident_buffer();
+        // SAFETY: plain creation and mapping of an upload buffer; callers overwrite all written slices.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    not_resident_buffer(),
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident_buffer(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            let first = self.device.CreateCommittedResource(
+                &heap,
+                base_flags | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            );
+            let created = match first {
+                Err(ref e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    buffer = None;
+                    self.device.CreateCommittedResource(
+                        &heap,
+                        base_flags,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                }
+                other => other,
+            };
+            created.and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                resident_buffer(&self.device, b)?;
+                b.Map(0, None, Some(&mut data))
+            })
         };
         #[cfg(feature = "diagnostics")]
         if made.is_ok()

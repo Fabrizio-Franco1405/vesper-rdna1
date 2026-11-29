@@ -155,10 +155,10 @@ impl<S> PoolState<S> {
     /// [`SUBALLOC_ALIGN`]) from the active slab or a warm spare slab.
     ///
     /// When `dedicated_zero` is true (copy-queue mode, which reads from offset
-    /// `0`) or `aligned > WARM_SLAB`, a dedicated slab at offset `0` is taken
+    /// `0`) or `aligned > warm`, a dedicated slab at offset `0` is taken
     /// without disturbing the active bump slab.
-    fn try_alloc(&mut self, aligned: u64, dedicated_zero: bool, size_of: impl Fn(&S) -> u64) -> Option<(Arc<S>, u64)> {
-        if dedicated_zero || aligned > WARM_SLAB {
+    fn try_alloc(&mut self, aligned: u64, dedicated_zero: bool, warm: u64, size_of: impl Fn(&S) -> u64) -> Option<(Arc<S>, u64)> {
+        if dedicated_zero || aligned > warm {
             let fit = self
                 .spare
                 .iter()
@@ -204,10 +204,10 @@ impl<S> PoolState<S> {
     }
 
     /// Installs a freshly created slab allocated outside the pool lock.
-    fn install_fresh(&mut self, raw: S, aligned: u64, dedicated_zero: bool, size_of: impl Fn(&S) -> u64) -> (Arc<S>, u64) {
+    fn install_fresh(&mut self, raw: S, aligned: u64, dedicated_zero: bool, warm: u64, size_of: impl Fn(&S) -> u64) -> (Arc<S>, u64) {
         let cap = size_of(&raw);
         let slab = Arc::new(raw);
-        if !dedicated_zero && aligned <= WARM_SLAB && aligned < cap && self.active.is_none() {
+        if !dedicated_zero && aligned <= warm && aligned < cap && self.active.is_none() {
             self.active = Some(ActiveSlab {
                 slab: Arc::clone(&slab),
                 cursor: aligned,
@@ -274,39 +274,60 @@ impl<S> PoolState<S> {
 /// Active bump slab plus idle warm slabs returned by finished submissions.
 static POOL: Mutex<PoolState<Slab>> = Mutex::new(PoolState::new());
 
-/// Minimum reusable upload slab size and warm floor kept in [`SPARE`] so
-/// streaming bursts never evict every slab and stall calling `upload_buffer`.
-const WARM_SLAB: u64 = 32 << 20;
+/// Minimum warm slab kept when `VESPER_REBAR_UPLOAD=1` or overridden small.
+const MIN_WARM_SLAB: u64 = 32 << 20;
 
-/// Rounds an upload request to a reusable slab size: at least [`WARM_SLAB`]
-/// (32 MiB), and multiples of 32 MiB above that so e.g. 65 MiB allocates
-/// 96 MiB rather than doubling straight to 128 MiB.
-fn slab_size(size: u64) -> u64 {
-    if size <= WARM_SLAB {
-        WARM_SLAB
+/// Default persistent warm upload slab size (128 MiB) so streaming bursts up to
+/// 128 MiB never stall `vesper-submit` in synchronous `CreateCommittedResource`.
+const DEFAULT_WARM_SLAB: u64 = 128 << 20;
+
+/// Maximum configurable warm slab size via `VESPER_SEND_OWN_SLAB_MB`.
+const MAX_WARM_SLAB: u64 = 256 << 20;
+
+/// Step size for rounding requests larger than [`warm_slab`] (32 MiB increments).
+const SLAB_STEP: u64 = 32 << 20;
+
+fn warm_slab() -> u64 {
+    if on_card() {
+        return MIN_WARM_SLAB;
+    }
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VESPER_SEND_OWN_SLAB_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_WARM_SLAB, |mb| (mb << 20).clamp(MIN_WARM_SLAB, MAX_WARM_SLAB))
+    })
+}
+
+/// Rounds an upload request to a reusable slab size: at least `warm`,
+/// and multiples of [`SLAB_STEP`] (32 MiB) above that so e.g. 140 MiB allocates
+/// 160 MiB rather than doubling straight to 256 MiB.
+fn slab_size_for(size: u64, warm: u64) -> u64 {
+    if size <= warm {
+        warm
     } else {
-        size.next_multiple_of(WARM_SLAB)
+        size.next_multiple_of(SLAB_STEP)
     }
 }
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
-/// Never drops below one warm [`WARM_SLAB`] (32 MiB) so steady frames and
-/// streaming bursts always find a warm upload buffer.
+/// At most this much is kept in the warm upload pool. Retains room for two warm
+/// slabs on 32 GiB hosts so streaming bursts ping-pong cleanly without OS reallocation.
 fn kept() -> u64 {
     if on_card() {
         return 256 << 20;
     }
     if crate::residency::critical_commit() {
-        return WARM_SLAB;
+        return 64 << 20;
     }
     if crate::residency::limited_host_ram() {
-        return 128 << 20;
+        return (warm_slab() * 2).max(256 << 20);
     }
-    768 << 20
+    (warm_slab() * 6).max(768 << 20)
 }
 
 /// Drops idle upload buffers above `target` (largest first), keeping at least
-/// one warm slab (`<= keep_one_max`) so [`SPARE`] is never completely drained.
+/// one warm slab (`<= keep_one_max`) so [`POOL`] is never completely drained.
 fn drain_excess<T>(spare: &mut Vec<T>, size_of: impl Fn(&T) -> u64, target: u64, keep_one_max: u64) -> Vec<T> {
     spare.sort_by_key(|m| std::cmp::Reverse(size_of(m)));
     let mut total: u64 = spare.iter().map(&size_of).sum();
@@ -322,22 +343,63 @@ fn drain_excess<T>(spare: &mut Vec<T>, size_of: impl Fn(&T) -> u64, target: u64,
     dropped
 }
 
-/// Drops idle upload buffers above [`kept`] (always preserving a warm 32 MiB
-/// floor even under pressure), releasing COM buffers outside the [`POOL`] lock.
+/// Drops idle upload buffers above [`kept`] (preserving one warm [`warm_slab`]
+/// under normal pressure, shrinking to 64 MiB only on `critical_commit()`),
+/// releasing COM buffers outside the [`POOL`] lock.
 pub(crate) fn trim() {
+    let warm = warm_slab();
     let critical = crate::residency::critical_commit();
     let pressured = crate::residency::pressured();
-    let target = if critical || pressured {
-        kept().min(WARM_SLAB)
+    let target = if critical {
+        warm.min(64 << 20)
+    } else if pressured {
+        warm
     } else {
         kept()
     };
-    let keep_one_max = if critical { WARM_SLAB } else { target.max(64 << 20) };
+    let keep_one_max = if critical { warm.min(64 << 20) } else { target.max(warm) };
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.trim(|s| s.size, target, keep_one_max)
     };
     drop(dropped);
+}
+
+/// Pre-allocates and maps one persistent warm [`warm_slab`] upload buffer when
+/// the card device becomes ready so the first driving burst never pays OS/D3D12
+/// allocation latency on `vesper-submit`.
+pub(super) fn prewarm(host: &Host) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        if !own() || super::upq::on() || on_card() || crate::residency::critical_commit() {
+            return;
+        }
+        let empty = {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.active.is_none() && pool.spare.is_empty()
+        };
+        if !empty {
+            return;
+        }
+        let slab_bytes = warm_slab();
+        let Some((buffer, data)) = host.upload_buffer(slab_bytes) else {
+            return;
+        };
+        // SAFETY: live D3D12 upload buffer.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        name(&buffer, || "bytes a submission sends up".into());
+        let slab = Slab {
+            buffer,
+            data: data as usize,
+            size: slab_bytes,
+            gpu_va,
+        };
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.active.is_none() && pool.spare.is_empty() {
+            pool.spare.push(slab);
+            tracing::info!(mb = slab_bytes >> 20, "pre-warmed VESPER_SEND_OWN upload slab");
+        }
+    });
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -356,25 +418,27 @@ fn alloc_from_pool<S>(
     pool: &Mutex<PoolState<S>>,
     size: u64,
     dedicated_zero: bool,
+    warm: u64,
     size_of: impl Fn(&S) -> u64,
     make: impl FnOnce(u64) -> Option<S>,
 ) -> Option<(Arc<S>, u64)> {
     let aligned = size.max(1).next_multiple_of(SUBALLOC_ALIGN);
     {
         let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = state.try_alloc(aligned, dedicated_zero, &size_of) {
+        if let Some(found) = state.try_alloc(aligned, dedicated_zero, warm, &size_of) {
             return Some(found);
         }
     }
-    let raw = make(slab_size(aligned))?;
+    let raw = make(slab_size_for(aligned, warm))?;
     let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
-    Some(state.install_fresh(raw, aligned, dedicated_zero, &size_of))
+    Some(state.install_fresh(raw, aligned, dedicated_zero, warm, &size_of))
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     // Copy-queue bounce (`upq::send`) copies from offset 0 of `own.source()`.
     let dedicated_zero = super::upq::on();
-    let (slab, offset) = alloc_from_pool(&POOL, size, dedicated_zero, |s| s.size, |slab_bytes| {
+    let warm = warm_slab();
+    let (slab, offset) = alloc_from_pool(&POOL, size, dedicated_zero, warm, |s| s.size, |slab_bytes| {
         let mapped = if on_card() { host.mapped_card_buffer(slab_bytes, false) } else { None };
         let (buffer, data) = match mapped {
             Some(made) => made,
@@ -396,7 +460,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
     let target = kept();
-    let keep_one_max = target.max(WARM_SLAB);
+    let keep_one_max = target.max(warm_slab());
     let dropped = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.recycle(memory.slab, |s| s.size, target, keep_one_max)
@@ -640,38 +704,38 @@ mod tests {
 
     #[test]
     fn slab_sizing_and_warm_floor_trim() {
-        assert_eq!(slab_size(1), WARM_SLAB);
-        assert_eq!(slab_size(8 << 20), WARM_SLAB);
-        assert_eq!(slab_size(32 << 20), WARM_SLAB);
-        assert_eq!(slab_size((32 << 20) + 1), 64 << 20);
-        assert_eq!(slab_size(65 << 20), 96 << 20);
-        assert_eq!(slab_size(128 << 20), 128 << 20);
+        assert_eq!(slab_size_for(1, DEFAULT_WARM_SLAB), DEFAULT_WARM_SLAB);
+        assert_eq!(slab_size_for(80 << 20, DEFAULT_WARM_SLAB), DEFAULT_WARM_SLAB);
+        assert_eq!(slab_size_for(128 << 20, DEFAULT_WARM_SLAB), DEFAULT_WARM_SLAB);
+        assert_eq!(slab_size_for((128 << 20) + 1, DEFAULT_WARM_SLAB), 160 << 20);
+        assert_eq!(slab_size_for(161 << 20, DEFAULT_WARM_SLAB), 192 << 20);
 
-        // Trimming [128M, 32M] to 32M target drops only 128M and keeps 32M warm.
-        let mut spare = vec![128 << 20, 32 << 20];
-        let dropped = drain_excess(&mut spare, |&s| s, WARM_SLAB, 64 << 20);
-        assert_eq!(dropped, vec![128 << 20]);
-        assert_eq!(spare, vec![32 << 20]);
+        // Trimming [192M, 128M] under pressure target (128M) drops 192M and keeps 128M warm.
+        let mut spare = vec![192 << 20, 128 << 20];
+        let dropped = drain_excess(&mut spare, |&s| s, DEFAULT_WARM_SLAB, DEFAULT_WARM_SLAB);
+        assert_eq!(dropped, vec![192 << 20]);
+        assert_eq!(spare, vec![128 << 20]);
 
-        // Trimming a lone 64M slab under pressure keeps it warm rather than emptying SPARE.
-        let mut spare = vec![64 << 20];
-        let dropped = drain_excess(&mut spare, |&s| s, WARM_SLAB, 64 << 20);
+        // Trimming a lone 128M slab under pressure keeps it warm rather than emptying POOL.
+        let mut spare = vec![128 << 20];
+        let dropped = drain_excess(&mut spare, |&s| s, DEFAULT_WARM_SLAB, DEFAULT_WARM_SLAB);
         assert!(dropped.is_empty());
-        assert_eq!(spare, vec![64 << 20]);
+        assert_eq!(spare, vec![128 << 20]);
 
-        // Trimming [32M, 32M] to 32M keeps one 32M slab.
-        let mut spare = vec![32 << 20, 32 << 20];
-        let dropped = drain_excess(&mut spare, |&s| s, WARM_SLAB, WARM_SLAB);
-        assert_eq!(dropped, vec![32 << 20]);
-        assert_eq!(spare, vec![32 << 20]);
+        // Critical commit shrink to 64M drops a lone 128M slab so OS commit can be reclaimed.
+        let mut spare = vec![128 << 20];
+        let dropped = drain_excess(&mut spare, |&s| s, 64 << 20, 64 << 20);
+        assert_eq!(dropped, vec![128 << 20]);
+        assert!(spare.is_empty());
     }
 
     #[test]
     fn suballoc_alignment_wrap_and_recycle() {
         let pool: Mutex<PoolState<FakeSlab>> = Mutex::new(PoolState::new());
         let next_id = std::cell::Cell::new(0u64);
+        let warm = 32 << 20;
         let alloc = |need: u64| {
-            alloc_from_pool(&pool, need, false, |s| s.size, |sz| {
+            alloc_from_pool(&pool, need, false, warm, |s| s.size, |sz| {
                 let id = next_id.get() + 1;
                 next_id.set(id);
                 Some(FakeSlab { id, size: sz })
@@ -731,7 +795,7 @@ mod tests {
         assert_eq!(s7.id, 1);
         assert_eq!(o7, 0);
 
-        // Oversized (>32 MiB) submission gets a dedicated slab without disturbing active slab 1.
+        // Oversized (>warm) submission gets a dedicated slab without disturbing active slab 1.
         let (big, obig) = alloc(40 << 20);
         assert_eq!(big.id, 3);
         assert_eq!(big.size, 64 << 20);
@@ -748,6 +812,62 @@ mod tests {
         st.recycle(s8, |s| s.size, 768 << 20, 768 << 20);
         st.recycle(big, |s| s.size, 768 << 20, 768 << 20);
         assert_eq!(st.spare.len(), 2, "slab 2 and oversized slab 3 recycled");
+    }
+
+    #[test]
+    fn large_streaming_bursts_reuse_128mb_warm_slab_without_realloc() {
+        let pool: Mutex<PoolState<FakeSlab>> = Mutex::new(PoolState::new());
+        pool.lock().unwrap().spare.push(FakeSlab {
+            id: 1,
+            size: DEFAULT_WARM_SLAB,
+        });
+        let allocs = std::cell::Cell::new(0u64);
+        let alloc = |need: u64| {
+            alloc_from_pool(&pool, need, false, DEFAULT_WARM_SLAB, |s| s.size, |sz| {
+                let n = allocs.get() + 1;
+                allocs.set(n);
+                Some(FakeSlab { id: 100 + n, size: sz })
+            })
+            .unwrap()
+        };
+
+        // Simulate 80.5 MiB and 45 MiB bursts (which forced sync allocs under 32 MiB) -> 0 allocs on pre-warmed slab 1.
+        let (a, oa) = alloc(80 << 20);
+        assert_eq!(a.id, 1);
+        assert_eq!(oa, 0);
+        assert_eq!(allocs.get(), 0);
+        let (b, ob) = alloc(45 << 20);
+        assert_eq!(b.id, 1);
+        assert_eq!(ob, 80 << 20);
+        assert_eq!(allocs.get(), 0);
+
+        // Concurrent 118 MiB burst while a+b are still in flight allocates a 2nd 128 MiB slab once.
+        let (c, oc) = alloc(118 << 20);
+        assert_eq!(c.id, 101);
+        assert_eq!(c.size, DEFAULT_WARM_SLAB);
+        assert_eq!(oc, 0);
+        assert_eq!(allocs.get(), 1);
+
+        // Return a+b -> slab 1 recycles into spare; returning c rewinds active slab 101.
+        {
+            let mut st = pool.lock().unwrap();
+            assert!(st.recycle(a, |s| s.size, 256 << 20, 256 << 20).is_empty());
+            assert!(st.recycle(b, |s| s.size, 256 << 20, 256 << 20).is_empty());
+            assert!(st.recycle(c, |s| s.size, 256 << 20, 256 << 20).is_empty());
+        }
+
+        // Next 96 MiB + 118 MiB bursts reuse the two warm 128 MiB slabs with ZERO additional allocations!
+        let (d, od) = alloc(96 << 20);
+        assert_eq!(d.id, 101);
+        assert_eq!(od, 0);
+        let (e, oe) = alloc(118 << 20);
+        assert_eq!(e.id, 1);
+        assert_eq!(oe, 0);
+        assert_eq!(allocs.get(), 1, "ping-pong between two 128 MiB slabs must not allocate again");
+
+        let mut st = pool.lock().unwrap();
+        st.recycle(d, |s| s.size, 256 << 20, 256 << 20);
+        st.recycle(e, |s| s.size, 256 << 20, 256 << 20);
     }
 
     #[test]
