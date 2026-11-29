@@ -1478,7 +1478,7 @@ impl Module {
             match v {
                 V::Global(g) => {
                     let global = &self.globals[g as usize];
-                    let root = if global.init.is_some() {
+                    let root = if global.constant {
                         PtrRoot::ConstGlobal(g)
                     } else if escaped.get(g as usize).copied().unwrap_or(true) {
                         PtrRoot::Unknown
@@ -1618,6 +1618,60 @@ impl Module {
         )
     }
 
+    /// Whether `handle` is an annotated `createHandleFromBinding` for one of
+    /// the host's immutable metadata root SRVs (`SLOT_STRIDES`,
+    /// `SLOT_TABLE_STRIDES`, or `SLOT_MEMORY_VAS` in `ROOT_CBV_SPACE`).
+    fn is_pure_metadata_srv_handle(&self, mut handle: V) -> bool {
+        use super::super::shader::{
+            ROOT_CBV_SPACE, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_TABLE_STRIDES,
+        };
+        for _ in 0..4 {
+            let V::Inst(id) = handle else {
+                return false;
+            };
+            let Op::Call(f, args) = &self.insts[id as usize].op else {
+                return false;
+            };
+            match self.funcs[*f as usize].name.as_str() {
+                "dx.op.annotateHandle" if args.len() >= 2 => {
+                    handle = args[1];
+                }
+                "dx.op.createHandleFromBinding" if args.len() >= 2 => {
+                    let V::Const(ci) = args[1] else {
+                        return false;
+                    };
+                    let Const::Aggregate(fields) = &self.consts[ci as usize].1 else {
+                        return false;
+                    };
+                    if fields.len() != 4 {
+                        return false;
+                    }
+                    let c_u32 = |id: u32| match self.consts[id as usize].1 {
+                        Const::Int(v) => Some(v as u32),
+                        _ => None,
+                    };
+                    let (Some(lo), Some(hi), Some(space), Some(kind)) = (
+                        c_u32(fields[0]),
+                        c_u32(fields[1]),
+                        c_u32(fields[2]),
+                        c_u32(fields[3]),
+                    ) else {
+                        return false;
+                    };
+                    return kind == 0
+                        && space == ROOT_CBV_SPACE
+                        && lo == hi
+                        && matches!(
+                            lo as u8,
+                            SLOT_STRIDES | SLOT_TABLE_STRIDES | SLOT_MEMORY_VAS
+                        );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32, deep_gep: bool) -> Effect {
         match &self.insts[i as usize].op {
@@ -1633,7 +1687,7 @@ impl Module {
                     let mut cur = *p;
                     for _ in 0..=self.insts.len() {
                         match cur {
-                            V::Global(g) if self.globals[g as usize].init.is_some() => {
+                            V::Global(g) if self.globals[g as usize].constant => {
                                 return Effect::Pure;
                             }
                             V::Inst(g) => match &self.insts[g as usize].op {
@@ -1653,14 +1707,24 @@ impl Module {
                         _ => *p,
                     };
                     match base {
-                        V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                        V::Global(g) if self.globals[g as usize].constant => Effect::Pure,
                         _ => Effect::Reads,
                     }
                 }
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                if effects[*f as usize] == Effect::Reads
+                    && self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad")
+                    && args.len() >= 2
+                    && self.is_pure_metadata_srv_handle(args[1])
+                {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -2396,7 +2460,11 @@ impl Module {
                             && self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty)))
             }
             Op::Call(f, _) => {
-                if effects[*f as usize] != Effect::Pure {
+                // Keep size queries in place to prevent amdxc64 RDNA 4 crash.
+                if self.funcs[*f as usize].name == "dx.op.getDimensions" {
+                    return false;
+                }
+                if self.class(effects, i, true) != Effect::Pure {
                     return false;
                 }
                 if guaranteed {
@@ -2818,7 +2886,7 @@ impl Module {
     /// validator refuses an internal declaration nothing uses). Shared
     /// memory stays declared whether it is read or not.
     fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        let mut used: Vec<bool> = self.globals.iter().map(|g| g.space == 3).collect();
         if used.iter().all(|&u| u) {
             return;
         }
@@ -4492,5 +4560,135 @@ mod tests {
         assert!(k2.m.blocks[k2.b].body.contains(&inst_id(ga2)));
         assert!(k2.m.blocks[k2.b].body.contains(&inst_id(ps2)));
         k2.m.write();
+    }
+
+    #[test]
+    fn get_dimensions_is_never_hoisted_by_licm() {
+        let mut k = kit();
+        let (i32t, i8t) = (k.m.int(32), k.m.int(8));
+        let i8p = k.m.ptr(i8t);
+        let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+        let dim_ty = k.m.named_struct("dx.types.Dimensions", vec![i32t, i32t, i32t, i32t]);
+        let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let i1t = k.m.int(1);
+        let ch_ty = k.m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let ch = k.m.function("dx.op.createHandleFromBinding", ch_ty, Some(Attr::ReadNone), false);
+        let dims_ty = k.m.func_ty(dim_ty, vec![i32t, handle_ty, i32t]);
+        let dims_fn = k.m.function("dx.op.getDimensions", dims_ty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k4, k72, k217) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(4),
+            k.m.i32(72),
+            k.m.i32(217),
+        );
+        let bind = [k0, k0, k0, k.m.i8(0)];
+        let bind = k.m.aggregate(bind_ty, &bind);
+        let bfalse = k.m.bool(false);
+        let h = k.m.call(k.b, ch, vec![k217, bind, k0, bfalse]);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let dims = k.m.call(head, dims_fn, vec![k72, h, k0]);
+        let w = k.m.extract(head, dims, 0);
+        let sum = k.m.bin(head, Bin::Add, w, idx);
+        k.m.call(head, k.writes, vec![idx, sum]);
+        let next = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next, k4);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, head)]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(ALL);
+        let V::Inst(dims_id) = dims else { unreachable!() };
+        assert!(
+            k.m.blocks[head].body.contains(&dims_id),
+            "dx.op.getDimensions must stay inside the loop even under LICM | SPEC_LICM"
+        );
+        assert!(!k.m.blocks[k.b].body.contains(&dims_id));
+        k.m.write();
+    }
+
+    #[test]
+    fn pure_metadata_srv_raw_buffer_loads_are_reused_and_hoisted() {
+        use super::super::super::shader::{
+            ROOT_CBV_SPACE, SLOT_MEMORY_VAS, SLOT_STRIDES, SLOT_TABLE_STRIDES,
+        };
+        let mut k = kit();
+        let (i32t, i8t, f32t) = (k.m.int(32), k.m.int(8), k.m.float());
+        let i8p = k.m.ptr(i8t);
+        let handle_ty = k.m.named_struct("dx.types.Handle", vec![i8p]);
+        let props_ty = k.m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let res_ret = k.m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let i1t = k.m.int(1);
+        let ch_ty = k.m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let ch = k.m.function("dx.op.createHandleFromBinding", ch_ty, Some(Attr::ReadNone), false);
+        let ah_ty = k.m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let ah = k.m.function("dx.op.annotateHandle", ah_ty, Some(Attr::ReadNone), false);
+        let rbl_ty = k.m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        let rbl = k.m.function("dx.op.rawBufferLoad.f32", rbl_ty, Some(Attr::ReadOnly), false);
+
+        let (k0, k1, k4, k139, k216, k217) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(4),
+            k.m.i32(139),
+            k.m.i32(216),
+            k.m.i32(217),
+        );
+        let (iu, m1, bfalse) = (k.m.undef(i32t), k.m.i8(1), k.m.bool(false));
+        let props_vals = [k.m.i32(11), k0];
+        let props = k.m.aggregate(props_ty, &props_vals);
+        let make_srv = |m: &mut Module, blk: usize, slot: u8, space: u32| -> V {
+            let r = m.i32(u32::from(slot));
+            let bind_vals = [r, r, m.i32(space), m.i8(0)];
+            let bind = m.aggregate(bind_ty, &bind_vals);
+            let h = m.call(blk, ch, vec![k217, bind, r, bfalse]);
+            m.call(blk, ah, vec![k216, h, props])
+        };
+        let h_strides = make_srv(&mut k.m, k.b, SLOT_STRIDES, ROOT_CBV_SPACE);
+        let h_tstrides = make_srv(&mut k.m, k.b, SLOT_TABLE_STRIDES, ROOT_CBV_SPACE);
+        let h_vas = make_srv(&mut k.m, k.b, SLOT_MEMORY_VAS, ROOT_CBV_SPACE);
+        let h_plain = make_srv(&mut k.m, k.b, 0, ROOT_CBV_SPACE);
+
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let l_s1 = k.m.call(head, rbl, vec![k139, h_strides, k4, iu, m1, k4]);
+        let l_ts = k.m.call(head, rbl, vec![k139, h_tstrides, k4, iu, m1, k4]);
+        let l_va = k.m.call(head, rbl, vec![k139, h_vas, k4, iu, m1, k4]);
+        let l_p1 = k.m.call(head, rbl, vec![k139, h_plain, k4, iu, m1, k4]);
+        // Intervening write barrier/store blocks reuse of ordinary SRVs, not pure metadata SRVs.
+        let e0 = k.m.extract(head, l_p1, 0);
+        let e0i = k.m.cast(head, Cast::Bitcast, e0, i32t);
+        k.m.call(head, k.writes, vec![idx, e0i]);
+        let l_s2 = k.m.call(head, rbl, vec![k139, h_strides, k4, iu, m1, k4]);
+        let l_p2 = k.m.call(head, rbl, vec![k139, h_plain, k4, iu, m1, k4]);
+        let mut acc = idx;
+        for l in [l_s1, l_ts, l_va, l_s2, l_p2] {
+            let f = k.m.extract(head, l, 0);
+            let fi = k.m.cast(head, Cast::Bitcast, f, i32t);
+            acc = k.m.bin(head, Bin::Add, acc, fi);
+        }
+        k.m.call(head, k.writes, vec![idx, acc]);
+        let next = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next, k4);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, head)]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(DEFAULT | LICM);
+        let id_of = |v: V| match v {
+            V::Inst(id) => id,
+            _ => unreachable!(),
+        };
+        assert!(k.m.blocks[k.b].body.contains(&id_of(l_s1)), "SLOT_STRIDES load should hoist");
+        assert!(k.m.blocks[k.b].body.contains(&id_of(l_ts)), "SLOT_TABLE_STRIDES load should hoist");
+        assert!(k.m.blocks[k.b].body.contains(&id_of(l_va)), "SLOT_MEMORY_VAS load should hoist");
+        assert!(!k.m.blocks[head].body.contains(&id_of(l_s2)), "duplicate SLOT_STRIDES load should CSE across store");
+        assert!(k.m.blocks[head].body.contains(&id_of(l_p1)), "ordinary SRV load must not hoist");
+        assert!(k.m.blocks[head].body.contains(&id_of(l_p2)), "ordinary SRV load must not CSE across store");
+        k.m.write();
     }
 }

@@ -119,15 +119,15 @@ pub(crate) mod hdr {
         ScrubHdr,
     }
 
-    /// Classifies HDR/TAA/Bloom/Volumetric compute programs for UAV scrubbing.
+    /// Classifies root HDR/TAA compute programs for UAV NaN/Inf scrubbing.
+    /// Downstream consumers (`CS_BloomDownsampleKaris`, `CS_ComputeLuminanceBilateralGrid`,
+    /// `CS_TransmissionVolumetrics`) read already-scrubbed HDR inputs and do not
+    /// need redundant per-pass scrub dispatches.
     pub(crate) fn role(container: &[u8]) -> Option<Role> {
         let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
         if has(b"CS_ApplyCombinedDeferred")
             || has(b"CS_SceneColorTemporalResolve")
             || has(b"CS_TAA2_Resolve")
-            || has(b"CS_BloomDownsampleKaris")
-            || has(b"CS_ComputeLuminanceBilateralGrid")
-            || has(b"CS_TransmissionVolumetrics")
         {
             Some(Role::ScrubHdr)
         } else {
@@ -1228,11 +1228,11 @@ pub(crate) fn after_reflect_history(
     true
 }
 
-/// Scrubs NaN/Inf/negative values and hue-preservingly clamps extreme HDR
-/// blowups on a 2D float UAV just written by a deferred/TAA/bloom/luminance
-/// compute pass.
+/// Dispatches the 2D HDR NaN/Inf/clamp scrub compute shader on `image`
+/// WITHOUT emitting pre/post barriers (for callers that wrap a batch of
+/// UAV scrubs with one pre-barrier and one post-barrier).
 #[allow(dead_code)]
-pub(crate) fn scrub_2d(
+pub(crate) fn scrub_2d_dispatch(
     list: &HostList,
     kind: ScrubKind,
     image: D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -1256,22 +1256,75 @@ pub(crate) fn scrub_2d(
         ScrubKind::Float4 => &pass.scrub_f4,
         ScrubKind::Float1 => &pass.scrub_f1,
     };
-    let l = &list.list;
     // SAFETY: an open list with the view heap bound and `image` already in
     // UNORDERED_ACCESS state from the compute pass that just ran.
     unsafe {
-        uav_barrier(l);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(2, image);
-        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
-        l.SetPipelineState(pso);
-        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-        uav_barrier(l);
+        let state = list.list.raw_state();
+        state.SetComputeRootSignature(&pass.root);
+        state.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        state.SetComputeRootDescriptorTable(2, image);
+        state.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        state.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        state.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+        state.SetPipelineState(pso);
+        list.list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
     }
     true
+}
+
+/// Scrubs NaN/Inf/negative values and hue-preservingly clamps extreme HDR
+/// blowups on a 2D float UAV just written by a deferred/TAA compute pass,
+/// using scoped enhanced compute barriers (coalesced through `Rec`) instead
+/// of raw legacy global UAV barriers.
+#[allow(dead_code)]
+pub(crate) fn scrub_2d(
+    list: &HostList,
+    kind: ScrubKind,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+) -> bool {
+    if !scrub_on() || size[0] == 0 || size[1] == 0 {
+        return false;
+    }
+    if pass().is_none() {
+        return false;
+    }
+    let pre = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    let post = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    let enhanced = host().is_some_and(|h| h.enhanced_barriers());
+    // SAFETY: open list; falls back to a coalesced legacy UAV barrier when
+    // Enhanced Barriers are unavailable.
+    unsafe {
+        if !(enhanced && list.list.enhanced_global(pre)) {
+            list.list.barriers(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        }
+    }
+    let dispatched = scrub_2d_dispatch(list, kind, image, size);
+    if dispatched {
+        // SAFETY: open list.
+        unsafe {
+            if !(enhanced && list.list.enhanced_global(post)) {
+                list.list.barriers(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+            }
+        }
+    }
+    dispatched
 }
 
 /// Scene-aware EV ceiling clamp and relative `bias_ev` on
@@ -1446,9 +1499,9 @@ mod tests {
         assert_eq!(hdr::role(b"..CS_ApplyCombinedDeferred_1e5750b4.."), Some(Role::ScrubHdr));
         assert_eq!(hdr::role(b"..CS_SceneColorTemporalResolve_abcd1234.."), Some(Role::ScrubHdr));
         assert_eq!(hdr::role(b"..CS_TAA2_Resolve_12345678.."), Some(Role::ScrubHdr));
-        assert_eq!(hdr::role(b"..CS_BloomDownsampleKaris_d9c717d8.."), Some(Role::ScrubHdr));
-        assert_eq!(hdr::role(b"..CS_ComputeLuminanceBilateralGrid_00112233.."), Some(Role::ScrubHdr));
-        assert_eq!(hdr::role(b"..CS_TransmissionVolumetrics_Tiled_5dc3b259.."), Some(Role::ScrubHdr));
+        assert_eq!(hdr::role(b"..CS_BloomDownsampleKaris_d9c717d8.."), None);
+        assert_eq!(hdr::role(b"..CS_ComputeLuminanceBilateralGrid_00112233.."), None);
+        assert_eq!(hdr::role(b"..CS_TransmissionVolumetrics_Tiled_5dc3b259.."), None);
         assert_eq!(hdr::role(b"CS_TemporalResolve"), None);
         assert!(!scrub_on());
         assert_eq!(hdr_cap(), 256.0);

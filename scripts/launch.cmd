@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Vesper v0.6.0-console-visuals - Windows x64 DX12 Runtime Launcher
+title Vesper v0.7.0-lossless-30fps - Windows x64 DX12 Runtime Launcher
 
 rem Run as your normal Windows user (not Administrator) so GPU shader caches stay consistent.
 
@@ -39,7 +39,7 @@ if not exist "%AGILITY_DLL%" (
 
 echo.
 echo ============================================================================
-echo   Vesper v0.6.0-console-visuals (RX 9070 XT / 32 GB RAM Console-Parity)
+echo   Vesper v0.7.0-lossless-30fps (RX 9070 XT / 32 GB RAM Console-Parity)
 echo   100%% Native Res + RDNA 4 HW BVH4 RT + Agility SDK 1.614.1 + ReBAR Staging
 echo ============================================================================
 echo   [1] Console 1440p + RX 9070 XT HW RT (Borderless): 100%% Native, Zero Cuts [Default]
@@ -78,7 +78,7 @@ set "VESPER_ASYNC_PRESENT=1"
 set "VESPER_UPLOAD_AHEAD=1"
 set "VESPER_UPLOAD_THREADS=2"
 set "VESPER_UNDER_THREADS=2"
-set "VESPER_VIEW_THREADS=2"
+set "VESPER_VIEW_THREADS=4"
 set "VESPER_UPLOAD_SKIP_CLEAN=1"
 set "VESPER_D3D12_LOW_PRIORITY=0"
 set "VESPER_SUBMIT_FRAMES=2"
@@ -86,7 +86,8 @@ set "VESPER_LIST_POOL_MAX=128"
 set "VESPER_MERGE_LISTS=96"
 set "VESPER_COPY_QUEUE=0"
 set "VESPER_PIPELINE_WAIT_ONCE=1"
-set "VESPER_PIPELINE_WORKERS=2"
+set "VESPER_PIPELINE_MESH_WAIT_MS=16"
+set "VESPER_PIPELINE_WORKERS=4"
 set "VESPER_PIPELINE_LOWEST=1"
 set "VESPER_LIST_THREADS=8"
 set "VESPER_LANE_CORE=0"
@@ -102,16 +103,17 @@ set "VESPER_PRESSURE_FREE_MB=2048"
 set "VESPER_WATCH_RESERVATION=0"
 set "VESPER_WAIT_RESIDENT=textures"
 set "VESPER_TEXTURE_NO_WAIT=1"
-set "VESPER_TEXTURE_STAGE_MS=10"
+set "VESPER_TEXTURE_STAGE_MS=6"
 set "VESPER_TEXTURE_STAGE_MB=64"
-set "VESPER_EARLY_TEXTURES_MS=8"
-set "VESPER_BAKE_TEXTURES_MS=48"
+set "VESPER_EARLY_TEXTURES_MS=6"
+set "VESPER_BAKE_TEXTURES_MS=16"
 set "VESPER_TEXTURE_CATCHUP=1"
 set "VESPER_TEXTURE_MAX=0"
-set "VESPER_TEXTURE_ROOM_PERCENT=86"
+set "VESPER_TEXTURE_ROOM_PERCENT=80"
 set "VESPER_KEEP_FREED=0"
 set "VESPER_DEFER_FREE_FRAMES=2"
 set "VESPER_WINDOW_BUDGET_MB=1024"
+set "VESPER_CARD_WINDOWS_MB=1536"
 set "VESPER_WINDOW_PLAIN=1"
 set "VESPER_MEMORY_CARD_MB=1792"
 set "VESPER_BVH_MAX_MB=1536"
@@ -120,7 +122,7 @@ set "VESPER_REBAR_STAGING=1"
 set "VESPER_REBAR_UPLOAD=0"
 set "VESPER_WINDOW_KB=1024"
 set "VESPER_WINDOW_TAILS=1"
-set "VESPER_CARD_BUFFERS_MIN_KB=512"
+set "VESPER_CARD_BUFFERS_MIN_KB=128"
 set "VESPER_INPLACE=0"
 set "VESPER_PORT_EXPAND=1"
 set "VESPER_INPLACE_HOT=1"
@@ -153,7 +155,7 @@ set "VESPER_LEGACY_MUL_PLAIN=0"
 set "VESPER_NARROW_BARRIER=1"
 set "VESPER_LDS_INIT_HOIST=1"
 set "VESPER_FAST_RCP=1"
-set "VESPER_SHADER_OPT=3007"
+set "VESPER_SHADER_OPT=4095"
 set "VESPER_RENDER_SCALE=1.0"
 set "VESPER_BVH_INPUT_SKIP=0"
 set "VESPER_BVH_NO_HIT=0"

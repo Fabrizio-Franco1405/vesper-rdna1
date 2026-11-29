@@ -54,6 +54,11 @@ pub(crate) struct Rec {
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
+    /// True whenever GPU work may have executed since the last global barrier
+    /// (starts `true` on creation / `Reset` because earlier command lists in
+    /// the submission may have executed; cleared on global/UAV barrier; set on
+    /// `Deref` / `list6` executing commands).
+    dirty_gpu: AtomicBool,
     held: Mutex<Held>,
 }
 
@@ -66,6 +71,7 @@ impl Rec {
             list6,
             list7,
             any: AtomicBool::new(false),
+            dirty_gpu: AtomicBool::new(true),
             held: Mutex::new(Held {
                 legacy: Vec::new(),
                 global: None,
@@ -74,12 +80,51 @@ impl Rec {
         }
     }
 
+    /// Direct non-flushing access to the underlying D3D12 command list for
+    /// pure state-binding commands (`SetPipelineState`, `Set*Root*`,
+    /// `OMSetRenderTargets`, `RSSetViewports`, `RSSetScissorRects`,
+    /// `IASetVertexBuffers`, `IASetIndexBuffer`, `IASetPrimitiveTopology`,
+    /// `OMSetBlendFactor`, `OMSetStencilRef`, `SetDescriptorHeaps`).
+    ///
+    /// Never call executing GPU commands (`Draw*`, `Dispatch*`, `ExecuteIndirect`,
+    /// `Copy*`, `Clear*`, `Resolve*`, `Close`, `Reset`) through this accessor.
+    #[inline]
+    pub(crate) fn raw_state(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
+    /// Whether executing GPU work may have occurred since the last global
+    /// barrier (or since command list start/reset).
+    #[inline]
+    pub(crate) fn gpu_dirty(&self) -> bool {
+        self.dirty_gpu.load(Relaxed)
+    }
+
+    /// Whether this command list supports `ID3D12GraphicsCommandList6`
+    /// without flushing held barriers or dirtying GPU state.
+    #[inline]
+    pub(crate) fn has_list6(&self) -> bool {
+        self.list6.is_some()
+    }
+
+    /// Returns the `SyncBefore` mask of any currently held enhanced global
+    /// barrier (without flushing), so follow-up PFP-only syncs can coalesce
+    /// without widening a held stage-scoped `SyncBefore`.
+    pub(crate) fn held_global_sync_before(&self) -> Option<D3D12_BARRIER_SYNC> {
+        if !self.any.load(Relaxed) {
+            return None;
+        }
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.global.map(|g| g.SyncBefore)
+    }
+
     /// The mesh-shader command-list interface for this list, if supported.
     /// Flushes any held barriers first so `DispatchMesh` never runs ahead of them.
     pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        self.dirty_gpu.store(true, Relaxed);
         self.list6.as_ref()
     }
 
@@ -97,6 +142,7 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
+        let has_incoming_global_uav = barriers.iter().any(is_global_uav);
         if !on() {
             // (What was held while it was on goes first.)
             if self.any.load(Relaxed) {
@@ -104,13 +150,21 @@ impl Rec {
             }
             // SAFETY: the caller's.
             unsafe { self.list.ResourceBarrier(barriers) };
+            if has_incoming_global_uav {
+                self.dirty_gpu.store(false, Relaxed);
+            }
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if (held.global.is_some() || !held.buffers.is_empty())
+        // Only cross-flush held enhanced buffer barriers if a legacy barrier
+        // names the exact same resource; otherwise let `flush()` emit both
+        // cleanly together so consecutive barriers across `ensure_state()`
+        // transitions coalesce!
+        if !held.buffers.is_empty()
+            && barriers.iter().filter_map(named).any(|r| held.buffers.iter().filter_map(buf_named).any(|h| h == r))
             && let Some(list7) = &self.list7
         {
-            // SAFETY: open ID3D12GraphicsCommandList7; preserves order before new legacy barriers.
+            // SAFETY: open ID3D12GraphicsCommandList7; preserves same-resource order.
             unsafe { emit_enhanced(list7, &mut held) };
         }
         // A resource whose state changes again: what is held goes first, so
@@ -133,6 +187,9 @@ impl Rec {
             }
             held.legacy.push(unsafe { std::ptr::read(b) });
         }
+        if has_incoming_global_uav {
+            self.dirty_gpu.store(false, Relaxed);
+        }
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
     }
@@ -153,21 +210,17 @@ impl Rec {
             }
             // SAFETY: open `ID3D12GraphicsCommandList7` with a valid global barrier group.
             unsafe { emit_global(list7, barrier) };
+            self.dirty_gpu.store(false, Relaxed);
             return true;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if !held.legacy.is_empty() {
-            // SAFETY: open list with live legacy barriers held prior to this enhanced barrier.
-            unsafe { self.list.ResourceBarrier(&held.legacy) };
-            held.legacy.clear();
-            STATS[1].fetch_add(1, Relaxed);
-        }
         if let Some(prev) = held.global {
             held.global = Some(merge_global(prev, barrier));
             GROUP_STATS[3].fetch_add(1, Relaxed);
         } else {
             held.global = Some(barrier);
         }
+        self.dirty_gpu.store(false, Relaxed);
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
         true
@@ -201,8 +254,10 @@ impl Rec {
             return true;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if !held.legacy.is_empty() {
-            // SAFETY: open list with live legacy barriers held prior to this enhanced barrier.
+        if !held.legacy.is_empty()
+            && barriers.iter().filter_map(buf_named).any(|r| held.legacy.iter().filter_map(named).any(|h| h == r))
+        {
+            // SAFETY: open list with live legacy barriers on the same resource.
             unsafe { self.list.ResourceBarrier(&held.legacy) };
             held.legacy.clear();
             STATS[1].fetch_add(1, Relaxed);
@@ -273,6 +328,9 @@ unsafe fn emit_enhanced(list7: &ID3D12GraphicsCommandList7, held: &mut Held) {
         unsafe { list7.Barrier(&groups[..len]) };
         held.buffers.clear();
         STATS[1].fetch_add(1, Relaxed);
+        if g_storage.is_some() {
+            GROUP_STATS[1].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -290,6 +348,7 @@ unsafe fn emit_global(list7: &ID3D12GraphicsCommandList7, barrier: D3D12_GLOBAL_
     };
     // SAFETY: caller guarantees an open list.
     unsafe { list7.Barrier(&[group]) };
+    GROUP_STATS[1].fetch_add(1, Relaxed);
 }
 
 /// Known `D3D12_BARRIER_ACCESS` bits in `[0..=16]` (`SHADING_RATE_SOURCE` and below).
@@ -430,6 +489,7 @@ impl std::ops::Deref for Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        self.dirty_gpu.store(true, Relaxed);
         &self.list
     }
 }
@@ -644,11 +704,26 @@ mod tests {
         };
         // SAFETY: open list and live UAV buffers.
         unsafe {
+            assert!(list.list.gpu_dirty());
+            assert_eq!(list.list.held_global_sync_before(), None);
             assert!(list.list.enhanced_global(g));
+            assert!(!list.list.gpu_dirty(), "enhanced_global should clear dirty_gpu");
+            assert_eq!(
+                list.list.held_global_sync_before(),
+                Some(D3D12_BARRIER_SYNC_COMPUTE_SHADING)
+            );
+            // Pure state-binding accessor and `has_list6` must neither flush held barriers nor dirty GPU state.
+            let _ = list.list.has_list6();
+            let _ = list.list.raw_state();
+            assert!(!list.list.gpu_dirty());
             assert!(list.list.enhanced_buffers(&[mk_buf(&a)]));
             assert!(list.list.enhanced_buffers(&[mk_buf(&b)]));
             // Overlapping resource should flush prior batch cleanly before staging again.
             assert!(list.list.enhanced_buffers(&[mk_buf(&a)]));
+            // Deref (executing command) flushes held barriers and marks GPU dirty again.
+            let _ = &*list.list;
+            assert!(list.list.gpu_dirty());
+            assert_eq!(list.list.held_global_sync_before(), None);
         }
         list.close();
         host.execute(&[&list]);

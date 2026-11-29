@@ -1877,7 +1877,12 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
-            } else if rdna_compute_wave32 {
+            } else if rdna_compute_wave32
+                || (!x.native.wave64
+                    && host_rdna() != 0
+                    && rdna_mode != 0
+                    && !x.res.bvh.is_empty())
+            {
                 s.wave_size = Some(32);
             }
         }
@@ -3589,8 +3594,9 @@ impl<'a> Lower<'a> {
     /// number is left for the host, for lanes that run (`guard`). Goes on in
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
-    /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+    /// is the null view. With `uniform`, the address is wave-uniform (SGPRs) so the
+    /// heap handle omits `NonUniformResourceIndex`.
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, uniform: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3631,15 +3637,17 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
+        debug_assert!(MEMORY_FAULTS.is_power_of_two());
+        let mask_faults = k(self, MEMORY_FAULTS - 1);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let noting = self.begin_guarded(Some(missing));
         let c = self.cur;
-        let place = self.s.m.bin(c, Bin::URem, page, places);
+        let idx = self.s.m.bin(c, Bin::And, page, mask_faults);
+        let is_zero = self.s.m.cmp(c, pred::EQ, idx, zero);
         let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
+        let idx = self.s.m.select(c, is_zero, one, idx);
         let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
+        let place = self.s.m.bin(c, Bin::Shl, idx, k2);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         self.s.op(
@@ -3664,7 +3672,7 @@ impl<'a> Lower<'a> {
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let h = self.s.heap_handle(c, slot, false, !uniform, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -3721,7 +3729,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte) = self.memory(sum, hi, guard, store, false);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -3771,7 +3779,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory(lo, hi, guard, false, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -3793,7 +3801,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory(lo, hi, guard, true, false);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -3821,7 +3829,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory(lo, hi, guard, true, false);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -3954,12 +3962,11 @@ impl<'a> Lower<'a> {
             lo = sum;
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
-        for first in (0..count).step_by(4) {
-            let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+        let (base_lo, base_hi) = self.address_plus(lo, hi, offset);
+        if count <= 4 {
+            let (h, byte) = self.memory(base_lo, base_hi, None, false, true);
             let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
+            let mask = self.s.m.i8((1u8 << count) - 1);
             let r = self.s.op(
                 c,
                 "rawBufferLoad.f32",
@@ -3968,10 +3975,85 @@ impl<'a> Lower<'a> {
                 139,
                 &[h, byte, iu, mask, align],
             );
-            for k in 0..n {
+            for k in 0..count {
                 let x = self.s.m.extract(c, r, u32::from(k));
                 let x = self.as_int(x);
-                self.write(inst, Reg::S(code + first + k), x, None);
+                self.write(inst, Reg::S(code + k), x, None);
+            }
+        } else {
+            // When all `4 * count` bytes stay inside one 64 KiB page, do a single
+            // uniform `SLOT_MEMORY` lookup instead of one per 4-dword chunk.
+            let c = self.cur;
+            let mask16 = self.s.m.i32(0xFFFF);
+            let within = self.s.m.bin(c, Bin::And, base_lo, mask16);
+            let limit = self.s.m.i32(0x10000 - 4 * u32::from(count));
+            let same_page = self.s.m.cmp(c, pred::IULE, within, limit);
+            let fast_blk = self.s.m.new_block();
+            let slow_blk = self.s.m.new_block();
+            let join = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(c, Term::CondBr(same_page, fast_blk, slow_blk));
+
+            self.cur = fast_blk;
+            let (h, base_byte) = self.memory(base_lo, base_hi, None, false, true);
+            let fc = self.cur;
+            let mut fast_vals = Vec::with_capacity(usize::from(count));
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
+                let byte = if first == 0 {
+                    base_byte
+                } else {
+                    let off_b = self.s.m.i32(4 * u32::from(first));
+                    self.s.m.bin(fc, Bin::Add, base_byte, off_b)
+                };
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.s.op(
+                    fc,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                for k in 0..n {
+                    let x = self.s.m.extract(fc, r, u32::from(k));
+                    fast_vals.push(self.as_int(x));
+                }
+            }
+            self.s.m.terminate(fc, Term::Br(join));
+
+            self.cur = slow_blk;
+            let mut slow_vals = Vec::with_capacity(usize::from(count));
+            for first in (0..count).step_by(4) {
+                let n = (count - first).min(4);
+                let (lo_k, hi_k) = self.address_plus(base_lo, base_hi, 4 * i32::from(first));
+                let (h, byte) = self.memory(lo_k, hi_k, None, false, true);
+                let sc = self.cur;
+                let mask = self.s.m.i8((1u8 << n) - 1);
+                let r = self.s.op(
+                    sc,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                for k in 0..n {
+                    let x = self.s.m.extract(sc, r, u32::from(k));
+                    slow_vals.push(self.as_int(x));
+                }
+            }
+            let slow_end = self.cur;
+            self.s.m.terminate(slow_end, Term::Br(join));
+
+            self.cur = join;
+            for k in 0..usize::from(count) {
+                let phi = self.s.m.phi(join, i32t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(fast_vals[k], fc), (slow_vals[k], slow_end)]);
+                self.write(inst, Reg::S(code + k as u8), phi, None);
             }
         }
         Ok(())
@@ -8065,18 +8147,31 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
-                if let Some(&h) = self.handles.get(&key) {
-                    return Ok(h);
-                }
-                let index = self.heap_index(*load, *first, sampler)?;
-                let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                let hb = if per_lane {
+                    self.cur
+                } else {
+                    self.hoist_loaded_block(*load)
+                };
+                let key = (hb, *load, *first, sampler, props);
+                if let Some(&h) = self.handles.get(&key) {
+                    return Ok(h);
+                }
+                let saved_cur = std::mem::replace(&mut self.cur, hb);
+                let next_ir = if hb == saved_cur { self.cur_ir } else { load.0 };
+                let saved_ir = std::mem::replace(&mut self.cur_ir, next_ir);
+                let res = (|| -> Result<V, Why> {
+                    let index = self.heap_index(*load, *first, sampler)?;
+                    let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                    Ok(self
+                        .s
+                        .heap_handle_at(hb, index, sampler, per_lane, props, bounded))
+                })();
+                self.cur = saved_cur;
+                self.cur_ir = saved_ir;
+                let h = res?;
                 self.handles.insert(key, h);
                 Ok(h)
             }

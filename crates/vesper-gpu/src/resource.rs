@@ -2697,6 +2697,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     if went > 0 {
+        crate::descriptor::host::bump_list_views_gen();
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -3724,6 +3725,27 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `this`'s current host copy holds real detiled texels covering mip
+/// level `first` (non-empty `holds` for regular copies, or `first_shown <= first`
+/// for tiled on-demand copies). Prevents mip-upgrade slot flips from switching
+/// away from a valid coarser mip to an empty/zeroed/skipped mip-0 upload.
+#[cfg(windows)]
+pub(crate) fn has_held_texels(this: This, first: u32) -> bool {
+    let Some(copy) = made_copy(this) else {
+        return false;
+    };
+    if copy.base > first {
+        return false;
+    }
+    if let Some(tiled) = &copy.tiled {
+        return tiled.first_shown().is_some_and(|shown| shown <= first);
+    }
+    copy.holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|(from, _)| from <= first)
 }
 
 /// The resource for a texture placed at `address` with the resource

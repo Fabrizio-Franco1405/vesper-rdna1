@@ -19,6 +19,8 @@
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::shadow::Shadow;
 
@@ -105,26 +107,197 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-/// Memory a submission's sends come from, mapped.
-pub(super) struct Memory {
+/// Alignment of every suballocation slice inside a shared upload slab.
+const SUBALLOC_ALIGN: u64 = 256;
+
+/// Backing mapped upload buffer shared by one or more suballocated submissions.
+struct Slab {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    gpu_va: u64,
 }
 
-// SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
-unsafe impl Send for Memory {}
+// SAFETY: a D3D12 resource (free-threaded) and its persistent CPU mapping;
+// disjoint `[offset, offset + len)` slices are written per submission and the
+// slab is recycled only once every `Arc<Slab>` returns.
+unsafe impl Send for Slab {}
+unsafe impl Sync for Slab {}
 
-/// What submissions that have run gave back.
-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+/// Memory a submission's sends come from: a 256-byte-aligned slice of a shared
+/// mapped upload [`Slab`].
+pub(super) struct Memory {
+    slab: Arc<Slab>,
+    offset: u64,
+}
+
+/// Currently bump-allocating upload slab.
+struct ActiveSlab<S> {
+    slab: Arc<S>,
+    cursor: u64,
+}
+
+/// Pool of warm upload slabs plus the currently active bump-allocating slab.
+struct PoolState<S> {
+    active: Option<ActiveSlab<S>>,
+    spare: Vec<S>,
+}
+
+impl<S> PoolState<S> {
+    const fn new() -> Self {
+        Self {
+            active: None,
+            spare: Vec::new(),
+        }
+    }
+
+    /// Attempts to suballocate `aligned` bytes (already aligned to
+    /// [`SUBALLOC_ALIGN`]) from the active slab or a warm spare slab.
+    ///
+    /// When `dedicated_zero` is true (copy-queue mode, which reads from offset
+    /// `0`) or `aligned > WARM_SLAB`, a dedicated slab at offset `0` is taken
+    /// without disturbing the active bump slab.
+    fn try_alloc(&mut self, aligned: u64, dedicated_zero: bool, size_of: impl Fn(&S) -> u64) -> Option<(Arc<S>, u64)> {
+        if dedicated_zero || aligned > WARM_SLAB {
+            let fit = self
+                .spare
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| size_of(s) >= aligned)
+                .min_by_key(|(_, s)| size_of(s))
+                .map(|(i, _)| i)?;
+            return Some((Arc::new(self.spare.swap_remove(fit)), 0));
+        }
+
+        if let Some(active) = self.active.as_mut() {
+            if active.cursor.checked_add(aligned).is_some_and(|end| end <= size_of(&active.slab)) {
+                let offset = active.cursor;
+                active.cursor = offset + aligned;
+                return Some((Arc::clone(&active.slab), offset));
+            }
+            // Active slab has no room left: retire it so it recycles as soon as
+            // its in-flight submissions land (or right now if none remain).
+            if let Some(retired) = self.active.take()
+                && let Ok(reclaimed) = Arc::try_unwrap(retired.slab)
+            {
+                self.spare.push(reclaimed);
+            }
+        }
+
+        let fit = self
+            .spare
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| size_of(s) >= aligned)
+            .min_by_key(|(_, s)| size_of(s))
+            .map(|(i, _)| i)?;
+        let raw = self.spare.swap_remove(fit);
+        let cap = size_of(&raw);
+        let slab = Arc::new(raw);
+        if aligned < cap {
+            self.active = Some(ActiveSlab {
+                slab: Arc::clone(&slab),
+                cursor: aligned,
+            });
+        }
+        Some((slab, 0))
+    }
+
+    /// Installs a freshly created slab allocated outside the pool lock.
+    fn install_fresh(&mut self, raw: S, aligned: u64, dedicated_zero: bool, size_of: impl Fn(&S) -> u64) -> (Arc<S>, u64) {
+        let cap = size_of(&raw);
+        let slab = Arc::new(raw);
+        if !dedicated_zero && aligned <= WARM_SLAB && aligned < cap && self.active.is_none() {
+            self.active = Some(ActiveSlab {
+                slab: Arc::clone(&slab),
+                cursor: aligned,
+            });
+        }
+        (slab, 0)
+    }
+
+    /// Returns a completed submission's slab reference. If it belongs to the
+    /// active slab and no other submission references it, rewinds the cursor to
+    /// `0`. If retired and this was the last reference, recycles the slab back
+    /// into `spare` and returns any excess slabs to drop outside the lock.
+    fn recycle(
+        &mut self,
+        slab: Arc<S>,
+        size_of: impl Fn(&S) -> u64,
+        target: u64,
+        keep_one_max: u64,
+    ) -> Vec<S> {
+        if self.active.as_ref().is_some_and(|a| Arc::ptr_eq(&a.slab, &slab)) {
+            drop(slab);
+            if let Some(active) = self.active.as_mut()
+                && Arc::get_mut(&mut active.slab).is_some()
+            {
+                active.cursor = 0;
+            }
+            return Vec::new();
+        }
+        match Arc::try_unwrap(slab) {
+            Ok(raw) => {
+                self.spare.push(raw);
+                drain_excess(&mut self.spare, size_of, target, keep_one_max)
+            }
+            Err(still_shared) => {
+                // Drop inside the lock so the last concurrent `give_back`
+                // reliably observes `strong_count == 1` and recycles the slab.
+                drop(still_shared);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Drops idle slabs above `target`, keeping at least one warm slab.
+    fn trim(&mut self, size_of: impl Fn(&S) -> u64, target: u64, keep_one_max: u64) -> Vec<S> {
+        let active_size = self.active.as_ref().map_or(0, |a| size_of(&a.slab));
+        let spare_size: u64 = self.spare.iter().map(&size_of).sum();
+        if active_size + spare_size > target
+            && let Some(active) = self.active.take()
+        {
+            match Arc::try_unwrap(active.slab) {
+                Ok(raw) => self.spare.push(raw),
+                Err(slab) => {
+                    self.active = Some(ActiveSlab {
+                        slab,
+                        cursor: active.cursor,
+                    });
+                }
+            }
+        }
+        drain_excess(&mut self.spare, size_of, target, keep_one_max)
+    }
+}
+
+/// Active bump slab plus idle warm slabs returned by finished submissions.
+static POOL: Mutex<PoolState<Slab>> = Mutex::new(PoolState::new());
+
+/// Minimum reusable upload slab size and warm floor kept in [`SPARE`] so
+/// streaming bursts never evict every slab and stall calling `upload_buffer`.
+const WARM_SLAB: u64 = 32 << 20;
+
+/// Rounds an upload request to a reusable slab size: at least [`WARM_SLAB`]
+/// (32 MiB), and multiples of 32 MiB above that so e.g. 65 MiB allocates
+/// 96 MiB rather than doubling straight to 128 MiB.
+fn slab_size(size: u64) -> u64 {
+    if size <= WARM_SLAB {
+        WARM_SLAB
+    } else {
+        size.next_multiple_of(WARM_SLAB)
+    }
+}
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// Never drops below one warm [`WARM_SLAB`] (32 MiB) so steady frames and
+/// streaming bursts always find a warm upload buffer.
 fn kept() -> u64 {
     if on_card() {
         return 256 << 20;
     }
     if crate::residency::critical_commit() {
-        return 0;
+        return WARM_SLAB;
     }
     if crate::residency::limited_host_ram() {
         return 128 << 20;
@@ -132,25 +305,38 @@ fn kept() -> u64 {
     768 << 20
 }
 
-/// Drops idle upload buffers above [`kept`] (keeping a 32 MiB warm floor under
-/// RAM pressure unless commit headroom is critical), releasing COM buffers
-/// outside the [`SPARE`] lock.
+/// Drops idle upload buffers above `target` (largest first), keeping at least
+/// one warm slab (`<= keep_one_max`) so [`SPARE`] is never completely drained.
+fn drain_excess<T>(spare: &mut Vec<T>, size_of: impl Fn(&T) -> u64, target: u64, keep_one_max: u64) -> Vec<T> {
+    spare.sort_by_key(|m| std::cmp::Reverse(size_of(m)));
+    let mut total: u64 = spare.iter().map(&size_of).sum();
+    let mut dropped = Vec::new();
+    while total > target {
+        if spare.len() == 1 && size_of(&spare[0]) <= keep_one_max {
+            break;
+        }
+        let removed = spare.remove(0);
+        total -= size_of(&removed);
+        dropped.push(removed);
+    }
+    dropped
+}
+
+/// Drops idle upload buffers above [`kept`] (always preserving a warm 32 MiB
+/// floor even under pressure), releasing COM buffers outside the [`POOL`] lock.
 pub(crate) fn trim() {
-    let target = if crate::residency::critical_commit() {
-        0
-    } else if crate::residency::pressured() {
-        kept().min(32 << 20)
+    let critical = crate::residency::critical_commit();
+    let pressured = crate::residency::pressured();
+    let target = if critical || pressured {
+        kept().min(WARM_SLAB)
     } else {
         kept()
     };
-    let mut dropped = Vec::new();
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-        while spare.iter().map(|m| m.size).sum::<u64>() > target {
-            dropped.push(spare.remove(0));
-        }
-    }
+    let keep_one_max = if critical { WARM_SLAB } else { target.max(64 << 20) };
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.trim(|s| s.size, target, keep_one_max)
+    };
     drop(dropped);
 }
 
@@ -166,38 +352,56 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VESPER_REBAR_UPLOAD").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+fn alloc_from_pool<S>(
+    pool: &Mutex<PoolState<S>>,
+    size: u64,
+    dedicated_zero: bool,
+    size_of: impl Fn(&S) -> u64,
+    make: impl FnOnce(u64) -> Option<S>,
+) -> Option<(Arc<S>, u64)> {
+    let aligned = size.max(1).next_multiple_of(SUBALLOC_ALIGN);
     {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+        let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = state.try_alloc(aligned, dedicated_zero, &size_of) {
+            return Some(found);
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
-    name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        size,
-    })
+    let raw = make(slab_size(aligned))?;
+    let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+    Some(state.install_fresh(raw, aligned, dedicated_zero, &size_of))
+}
+
+fn memory(host: &Host, size: u64) -> Option<Memory> {
+    // Copy-queue bounce (`upq::send`) copies from offset 0 of `own.source()`.
+    let dedicated_zero = super::upq::on();
+    let (slab, offset) = alloc_from_pool(&POOL, size, dedicated_zero, |s| s.size, |slab_bytes| {
+        let mapped = if on_card() { host.mapped_card_buffer(slab_bytes, false) } else { None };
+        let (buffer, data) = match mapped {
+            Some(made) => made,
+            None => host.upload_buffer(slab_bytes)?,
+        };
+        // SAFETY: live D3D12 upload buffer.
+        let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        name(&buffer, || "bytes a submission sends up".into());
+        Some(Slab {
+            buffer,
+            data: data as usize,
+            size: slab_bytes,
+            gpu_va,
+        })
+    })?;
+    Some(Memory { slab, offset })
 }
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    let target = kept();
+    let keep_one_max = target.max(WARM_SLAB);
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.recycle(memory.slab, |s| s.size, target, keep_one_max)
+    };
+    drop(dropped);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -222,6 +426,58 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// L1-resident staging chunk (4 KiB = 512 `[offset, word]` pairs) so scatter
+/// pairs flush into write-combining upload memory as contiguous streaming
+/// stores instead of interleaved 8-byte writes.
+const SCATTER_STAGE_PAIRS: usize = 512;
+
+/// Packs all short word-aligned ranges from `from` into `[offset, word]` pairs
+/// at `dst`, staging in an L1 stack buffer before flushing contiguously to WC
+/// memory. Returns the number of pairs written.
+///
+/// # Safety
+/// Every `[a, b)` in `ranges` that satisfies [`short`] must lie within the
+/// readable source mapping at `from`, and `dst` must be writable and valid for
+/// at least as many `[u32; 2]` pairs as those short ranges contain.
+unsafe fn write_scatter_pairs(from: usize, ranges: &[(usize, usize)], mut dst: *mut [u32; 2]) -> usize {
+    let mut stage = [[0u32; 2]; SCATTER_STAGE_PAIRS];
+    let mut staged = 0usize;
+    let mut written = 0usize;
+    for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
+        for offset in (a..b).step_by(4) {
+            // SAFETY: caller guarantees `[from + a, from + b)` is readable.
+            let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+            stage[staged] = [offset as u32, word];
+            staged += 1;
+            if staged == SCATTER_STAGE_PAIRS {
+                // SAFETY: caller guarantees `dst` has room for all pairs.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage.as_ptr(), dst, SCATTER_STAGE_PAIRS);
+                    dst = dst.add(SCATTER_STAGE_PAIRS);
+                }
+                written += SCATTER_STAGE_PAIRS;
+                staged = 0;
+            }
+        }
+    }
+    if staged > 0 {
+        // SAFETY: caller guarantees `dst` has room for the remaining pairs.
+        unsafe {
+            std::ptr::copy_nonoverlapping(stage.as_ptr(), dst, staged);
+        }
+        written += staged;
+    }
+    written
+}
+
+/// Computes `(copy_src_offset, srv_gpu_va)` for a submission slice.
+/// When `from_bounce` is true, the copy queue has already copied the slice to
+/// offset `0` of the bounce buffer.
+fn source_offsets(base_offset: u64, rel_offset: u64, source_gpu_va: u64, from_bounce: bool) -> (u64, u64) {
+    let base = if from_bounce { 0 } else { base_offset };
+    (base + rel_offset, source_gpu_va + base)
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -245,13 +501,14 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
+    let base_data = memory.slab.data + memory.offset as usize;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, base_data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
+        let mut to = base_data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
@@ -262,19 +519,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
-            }
+        // SAFETY: inside the copy's mapping (its CPU side, which the thread
+        // that asked, and waits, alone writes in these ranges) and inside this
+        // submission's disjoint slice of the upload slab, a piece of work's
+        // behind the last one's.
+        unsafe {
+            write_scatter_pairs(from, ranges, to as *mut [u32; 2]);
         }
     };
     crate::land::each_under(work.len(), &one);
@@ -302,15 +552,20 @@ impl Own {
         from: Option<&ID3D12Resource>,
     ) {
         // (With `crate::host::upq`: a copy of the memory in the card's.)
-        let source = from.unwrap_or(&self.memory.buffer);
+        let from_bounce = from.is_some();
+        let (source, source_gpu_va) = match from {
+            Some(bounce) => (bounce, unsafe { bounce.GetGPUVirtualAddress() }),
+            None => (&self.memory.slab.buffer, self.memory.slab.gpu_va),
+        };
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
+            for &(a, from_rel, n) in &copy.runs {
+                let (src_offset, _) = source_offsets(self.memory.offset, from_rel, source_gpu_va, from_bounce);
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, src_offset, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -319,7 +574,7 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let hashed = shadow.card_before().is_some();
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
@@ -335,9 +590,10 @@ impl Own {
             if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
             {
+                let (_, srv_va) = source_offsets(self.memory.offset, 0, source_gpu_va, from_bounce);
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, srv_va);
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -360,11 +616,168 @@ impl Own {
 
     /// The memory and the bytes of it used.
     pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
-        (&self.memory.buffer, self.used)
+        debug_assert!(self.memory.offset == 0 || cfg!(feature = "diagnostics"));
+        (&self.memory.slab.buffer, self.used)
     }
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakeSlab {
+        id: u64,
+        size: u64,
+    }
+
+    #[test]
+    fn slab_sizing_and_warm_floor_trim() {
+        assert_eq!(slab_size(1), WARM_SLAB);
+        assert_eq!(slab_size(8 << 20), WARM_SLAB);
+        assert_eq!(slab_size(32 << 20), WARM_SLAB);
+        assert_eq!(slab_size((32 << 20) + 1), 64 << 20);
+        assert_eq!(slab_size(65 << 20), 96 << 20);
+        assert_eq!(slab_size(128 << 20), 128 << 20);
+
+        // Trimming [128M, 32M] to 32M target drops only 128M and keeps 32M warm.
+        let mut spare = vec![128 << 20, 32 << 20];
+        let dropped = drain_excess(&mut spare, |&s| s, WARM_SLAB, 64 << 20);
+        assert_eq!(dropped, vec![128 << 20]);
+        assert_eq!(spare, vec![32 << 20]);
+
+        // Trimming a lone 64M slab under pressure keeps it warm rather than emptying SPARE.
+        let mut spare = vec![64 << 20];
+        let dropped = drain_excess(&mut spare, |&s| s, WARM_SLAB, 64 << 20);
+        assert!(dropped.is_empty());
+        assert_eq!(spare, vec![64 << 20]);
+
+        // Trimming [32M, 32M] to 32M keeps one 32M slab.
+        let mut spare = vec![32 << 20, 32 << 20];
+        let dropped = drain_excess(&mut spare, |&s| s, WARM_SLAB, WARM_SLAB);
+        assert_eq!(dropped, vec![32 << 20]);
+        assert_eq!(spare, vec![32 << 20]);
+    }
+
+    #[test]
+    fn suballoc_alignment_wrap_and_recycle() {
+        let pool: Mutex<PoolState<FakeSlab>> = Mutex::new(PoolState::new());
+        let next_id = std::cell::Cell::new(0u64);
+        let alloc = |need: u64| {
+            alloc_from_pool(&pool, need, false, |s| s.size, |sz| {
+                let id = next_id.get() + 1;
+                next_id.set(id);
+                Some(FakeSlab { id, size: sz })
+            })
+            .unwrap()
+        };
+
+        // Small submissions pack tightly into a single 32 MiB slab at 256-byte aligned offsets.
+        let (s1, o1) = alloc(1);
+        let (s2, o2) = alloc(257);
+        let (s3, o3) = alloc(16 << 20);
+        assert_eq!(s1.id, 1);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert!(Arc::ptr_eq(&s1, &s3));
+        assert_eq!(o1, 0);
+        assert_eq!(o2, 256);
+        assert_eq!(o3, 256 + 512);
+        assert_eq!(o1 % SUBALLOC_ALIGN, 0);
+        assert_eq!(o2 % SUBALLOC_ALIGN, 0);
+        assert_eq!(o3 % SUBALLOC_ALIGN, 0);
+        assert_eq!(next_id.get(), 1, "all three suballocations share slab 1");
+
+        // Next 16 MiB does not fit in remaining room of slab 1 -> retires slab 1 and creates slab 2.
+        let (s4, o4) = alloc(16 << 20);
+        assert_eq!(s4.id, 2);
+        assert_eq!(o4, 0);
+        assert_eq!(next_id.get(), 2);
+
+        // Returning s1 and s2 leaves s3 still holding slab 1 -> not yet in spare.
+        {
+            let mut st = pool.lock().unwrap();
+            assert!(st.recycle(s1, |s| s.size, 768 << 20, 768 << 20).is_empty());
+            assert!(st.recycle(s2, |s| s.size, 768 << 20, 768 << 20).is_empty());
+            assert!(st.spare.is_empty());
+            // Returning last reference s3 succeeds `Arc::try_unwrap` and recycles slab 1 into spare.
+            assert!(st.recycle(s3, |s| s.size, 768 << 20, 768 << 20).is_empty());
+            assert_eq!(st.spare.len(), 1);
+            assert_eq!(st.spare[0].id, 1);
+        }
+
+        // Filling slab 2 wraps cleanly onto recycled warm slab 1 with ZERO new allocations!
+        let (s5, o5) = alloc(16 << 20);
+        assert_eq!(s5.id, 2);
+        assert_eq!(o5, 16 << 20);
+        let (s6, o6) = alloc(1024);
+        assert_eq!(s6.id, 1, "reused recycled slab 1 from spare");
+        assert_eq!(o6, 0);
+        assert_eq!(next_id.get(), 2, "no third slab was allocated");
+
+        // Returning the sole in-flight submission on active slab 1 rewinds its cursor to 0.
+        {
+            let mut st = pool.lock().unwrap();
+            st.recycle(s6, |s| s.size, 768 << 20, 768 << 20);
+            assert_eq!(st.active.as_ref().unwrap().cursor, 0);
+        }
+        let (s7, o7) = alloc(4096);
+        assert_eq!(s7.id, 1);
+        assert_eq!(o7, 0);
+
+        // Oversized (>32 MiB) submission gets a dedicated slab without disturbing active slab 1.
+        let (big, obig) = alloc(40 << 20);
+        assert_eq!(big.id, 3);
+        assert_eq!(big.size, 64 << 20);
+        assert_eq!(obig, 0);
+        let (s8, o8) = alloc(512);
+        assert_eq!(s8.id, 1, "active slab 1 remained intact");
+        assert_eq!(o8, 4096);
+
+        // Clean up remaining handles.
+        let mut st = pool.lock().unwrap();
+        st.recycle(s4, |s| s.size, 768 << 20, 768 << 20);
+        st.recycle(s5, |s| s.size, 768 << 20, 768 << 20);
+        st.recycle(s7, |s| s.size, 768 << 20, 768 << 20);
+        st.recycle(s8, |s| s.size, 768 << 20, 768 << 20);
+        st.recycle(big, |s| s.size, 768 << 20, 768 << 20);
+        assert_eq!(st.spare.len(), 2, "slab 2 and oversized slab 3 recycled");
+    }
+
+    #[test]
+    fn base_offset_and_scatter_staging_arithmetic() {
+        // Non-bounce: CopyBufferRegion offset and SRV GPU VA both shift by base_offset.
+        let (src_off, srv_va) = source_offsets(0x10_0000, 0x240, 0x7000_0000, false);
+        assert_eq!(src_off, 0x10_0240);
+        assert_eq!(srv_va, 0x7010_0000);
+
+        // Bounce (copy queue): base_offset is ignored because bounce starts at 0.
+        let (src_off, srv_va) = source_offsets(0x10_0000, 0x240, 0x9000_0000, true);
+        assert_eq!(src_off, 0x240);
+        assert_eq!(srv_va, 0x9000_0000);
+
+        // Verify staged WC scatter writer across > SCATTER_STAGE_PAIRS (512) boundary.
+        let total_words = SCATTER_STAGE_PAIRS + 137;
+        let src: Vec<u32> = (0..total_words as u32).map(|i| 0xA500_0000 ^ i.wrapping_mul(2654435761)).collect();
+        // Split into multiple short (<= 256B) ranges plus one non-short (> 256B) range to verify filtering.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+        while pos < total_words * 4 {
+            let chunk = ((total_words * 4) - pos).min(SHORT);
+            ranges.push((pos, pos + chunk));
+            pos += chunk;
+        }
+        let mut dst = vec![[0u32; 2]; total_words];
+        // SAFETY: `src` and `dst` are valid test allocations covering all ranges.
+        let written = unsafe { write_scatter_pairs(src.as_ptr() as usize, &ranges, dst.as_mut_ptr()) };
+        assert_eq!(written, total_words);
+        for (i, &[off, val]) in dst.iter().enumerate() {
+            assert_eq!(off as usize, i * 4);
+            assert_eq!(val, src[i]);
+        }
     }
 }

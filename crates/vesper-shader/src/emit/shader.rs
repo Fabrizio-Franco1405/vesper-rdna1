@@ -310,6 +310,7 @@ pub(crate) struct Shader {
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
+    bvh_va_cache: Option<V>,
     main: V,
     pub entry: usize,
 }
@@ -365,6 +366,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             lds: None,
+            bvh_va_cache: None,
             main,
             entry,
         }
@@ -379,6 +381,30 @@ impl Shader {
         let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
+        g
+    }
+
+    /// Per-lane 1-entry 64 KiB page-VA cache `[cached_page, cached_va_lo, cached_va_hi]`
+    /// in address space 0, created lazily on first `bvh_hw()` call and initialized
+    /// at the start of `self.entry` to `[0xFFFF_FFFF, 0, 0]`.
+    pub fn bvh_va_cache(&mut self) -> V {
+        if let Some(g) = self.bvh_va_cache {
+            return g;
+        }
+        let arr = self.m.array(3, self.t.i32);
+        let g = self.m.private_global("bvh_va_cache", arr);
+        let e = self.entry;
+        let mark = self.m.block_len(e);
+        let (k0, k1, k2) = (self.m.i32(0), self.m.i32(1), self.m.i32(2));
+        let sentinel = self.m.i32(0xFFFF_FFFF);
+        let p0 = self.m.element(e, g, k0);
+        self.m.store(e, p0, sentinel);
+        let p1 = self.m.element(e, g, k1);
+        self.m.store(e, p1, k0);
+        let p2 = self.m.element(e, g, k2);
+        self.m.store(e, p2, k0);
+        self.m.prepend_from(e, mark);
+        self.bvh_va_cache = Some(g);
         g
     }
 

@@ -127,7 +127,14 @@ fn shards_of_pages(pages: impl IntoIterator<Item = usize>) -> u64 {
 /// holder changes them with no part's lock; held shared, a reader reads a
 /// part at a time, and who notes or needs a number that counts holds the
 /// parts it touches ([`Notes::hold`]).
-struct Notes([RwLock<Shard>; SHARDS]);
+struct Notes {
+    shards: [RwLock<Shard>; SHARDS],
+    /// Highest asking epoch ever recorded in each shard (`0`: never noted).
+    /// Allows [`Notes::each_after`] / [`nothing_new`] to skip clean shards in
+    /// one atomic Acquire load (~2 ns) without taking the shard `RwLock` or
+    /// walking its `BTreeMap`.
+    max_epoch: [std::sync::atomic::AtomicU64; SHARDS],
+}
 
 /// A part of [`Notes`].
 struct Shard {
@@ -141,27 +148,32 @@ struct Shard {
 
 impl Notes {
     const fn new() -> Notes {
-        Notes([const { RwLock::new(Shard::new()) }; SHARDS])
+        Notes {
+            shards: [const { RwLock::new(Shard::new()) }; SHARDS],
+            max_epoch: [const { std::sync::atomic::AtomicU64::new(0) }; SHARDS],
+        }
     }
 
     /// The part of `page`, with the journal held alone.
     fn shard_mut(&mut self, page: usize) -> &mut Shard {
-        self.0[shard_of(page)].get_mut().unwrap_or_else(|e| e.into_inner())
+        self.shards[shard_of(page)].get_mut().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A part to read, the journal held shared or alone.
     fn read(&self, shard: usize) -> std::sync::RwLockReadGuard<'_, Shard> {
-        if let Ok(s) = self.0[shard].try_read() {
+        if let Ok(s) = self.shards[shard].try_read() {
             return s;
         }
         let began = std::time::Instant::now();
-        let s = self.0[shard].read().unwrap_or_else(|e| e.into_inner());
+        let s = self.shards[shard].read().unwrap_or_else(|e| e.into_inner());
         port7_waited(P7_PART_WAITS, began);
         s
     }
 
     /// See [`Shard::note`]; the journal held alone.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let shard = shard_of(page);
+        self.max_epoch[shard].fetch_max(now, std::sync::atomic::Ordering::Release);
         self.shard_mut(page).note(page, parts, now)
     }
 
@@ -172,7 +184,14 @@ impl Notes {
 
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
-    fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
+    fn each(&self, first: usize, last: usize, each: impl FnMut(usize, u64) -> bool) -> bool {
+        self.each_after(first, last, 0, each)
+    }
+
+    /// Like [`Notes::each`], but when `since > 0`, skips any shard whose
+    /// `max_epoch <= since` with a single atomic Acquire load (zero lock, zero
+    /// `BTreeMap` walk) because every note in that shard is `<= since`.
+    fn each_after(&self, first: usize, last: usize, since: u64, mut each: impl FnMut(usize, u64) -> bool) -> bool {
         if first >= last {
             return true;
         }
@@ -180,8 +199,12 @@ impl Notes {
         if b - a < 4 * SHARDS {
             for piece in a..=b {
                 let from = first.max(piece << SHARD_SHIFT);
+                let shard = shard_of(from);
+                if since > 0 && self.max_epoch[shard].load(std::sync::atomic::Ordering::Acquire) <= since {
+                    continue;
+                }
                 let to = last.min((piece + 1) << SHARD_SHIFT);
-                let s = self.read(shard_of(from));
+                let s = self.read(shard);
                 if !s.written.range(from..to).all(|(&p, &w)| each(p, w)) {
                     return false;
                 }
@@ -190,6 +213,9 @@ impl Notes {
         } else {
             let mut all: Vec<(usize, u64)> = Vec::new();
             for shard in 0..SHARDS {
+                if since > 0 && self.max_epoch[shard].load(std::sync::atomic::Ordering::Acquire) <= since {
+                    continue;
+                }
                 all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
             }
             all.sort_unstable();
@@ -211,12 +237,17 @@ impl Notes {
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
     fn hold(&self, shards: u64, write: bool) -> Held<'_> {
-        let mut held = Held { shards, read: Vec::new(), write: Vec::new() };
+        let mut held = Held {
+            shards,
+            max_epoch: &self.max_epoch,
+            read: Vec::new(),
+            write: Vec::new(),
+        };
         let mut m = shards;
         while m != 0 {
             let shard = m.trailing_zeros() as usize;
             m &= m - 1;
-            let lock = &self.0[shard];
+            let lock = &self.shards[shard];
             if write {
                 let guard = match lock.try_write() {
                     Ok(g) => g,
@@ -254,6 +285,7 @@ fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
 /// Parts of [`Notes`] held ([`Notes::hold`]).
 struct Held<'a> {
     shards: u64,
+    max_epoch: &'a [std::sync::atomic::AtomicU64; SHARDS],
     read: Vec<std::sync::RwLockReadGuard<'a, Shard>>,
     write: Vec<std::sync::RwLockWriteGuard<'a, Shard>>,
 }
@@ -273,7 +305,9 @@ impl Held<'_> {
 
     /// See [`Shard::note`]; held for writing.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        let shard = shard_of(page);
         let at = self.place(page);
+        self.max_epoch[shard].fetch_max(now, std::sync::atomic::Ordering::Release);
         self.write[at].note(page, parts, now)
     }
 
@@ -1521,8 +1555,23 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    let min_since = if ranged != 0 && taken.len() > 64 {
+        ranged
+    } else {
+        let mut min = u64::MAX;
+        for &at in taken {
+            let effective = at.max(ranged);
+            if effective == 0 {
+                return false;
+            }
+            min = min.min(effective);
+        }
+        if min == u64::MAX {
+            return true;
+        }
+        min
+    };
+    j.notes.each_after(first, last, min_since, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -2237,7 +2286,7 @@ pub(crate) fn look_at_holes() {
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        let g = guards_shared();
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
@@ -2492,14 +2541,13 @@ struct Opened {
 }
 
 /// How long a block the title writes again soon after each time it is taken
-/// rests at most (renderer port #6, `VESPER_GUARD_HOT=<ms>`; unset or 0:
-/// off, [`rest`] for all). A block opened by a fault within its rest and
-/// 50 ms more after it last was rests twice as long the next time, up to
-/// this; one that stayed clean longer rests [`rest`] again. Such a block is
-/// told as written at every asking while it rests (as a resting block always
-/// was), so what is missed is nothing; what it costs is a look at its bytes
-/// at every refresh of a copy over it instead of a protection change and a
-/// fault each time.
+/// rests at most (`VESPER_GUARD_HOT=<ms>`, default `200`; `0`: off, [`rest`]
+/// for all). A block opened by a fault within its rest and 50 ms more after it
+/// last was backs off exponentially (`3 ms -> 48 ms -> 192 ms -> 200 ms`, up to
+/// this ceiling) so moving/streaming view blocks stop triggering thousands of
+/// `VirtualProtect` TLB shootdowns per frame; one that stayed clean longer
+/// rests [`rest`] again. Such a block is told as written at every asking while
+/// it rests (as a resting block always was), so nothing is missed.
 fn hot_rest() -> std::time::Duration {
     #[cfg(test)]
     if HOT_IN_TEST.get() != 0 {
@@ -2511,9 +2559,9 @@ fn hot_rest() -> std::time::Duration {
     }
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ms = *MS.get_or_init(|| {
-        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(1000)
+        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200).min(1000)
     });
-    if ms == 0 || !port_guard() {
+    if ms == 0 {
         return std::time::Duration::ZERO;
     }
     std::time::Duration::from_millis(ms)
@@ -2529,7 +2577,11 @@ impl Opened {
         if most.is_zero() {
             return rest;
         }
-        rest.saturating_mul(1 << self.hot.min(16)).min(most.max(rest))
+        let mult = match self.hot {
+            1 => 16u32,
+            h => 64u32 << u32::from(h.saturating_sub(2).min(10)),
+        };
+        rest.saturating_mul(mult).min(most.max(rest))
     }
 }
 
@@ -3198,7 +3250,10 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        VirtualProtect, VirtualQuery,
+    };
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -3230,31 +3285,104 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
     };
+    let query = |addr: usize| -> Option<MEMORY_BASIC_INFORMATION> {
+        // SAFETY: plain data filled in by `VirtualQuery`.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(addr as *const _, &mut info, size_of_val(&info)) };
+        #[cfg(feature = "diagnostics")]
+        tally(9, 1);
+        (n != 0 && info.RegionSize > 0).then_some(info)
+    };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
     if set(from, to) {
         note(g, from, to);
         return;
     }
-    let mut uncommitted_until = from;
-    for block in from..to {
-        // (Not one question a block of a region that is not there.)
-        if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
+    // Whole-range `VirtualProtect` failed (e.g. view boundary or uncommitted hole).
+    // Query once per region and issue ONE `VirtualProtect` per contiguous
+    // committed extent within each allocation instead of 1 syscall per 64 KiB block.
+    let end_addr = to.saturating_mul(BLOCK);
+    let mut block = from;
+    while block < to {
+        let Some(info) = query(block * BLOCK) else {
+            PROTECTED.clear(block);
+            block += 1;
+            continue;
+        };
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        let whole_end = (region_end / BLOCK).min(to);
+        if matches!(info.State, MEM_RESERVE | MEM_FREE) {
+            if whole_end > block {
+                for b in block..whole_end {
+                    PROTECTED.clear(b);
+                    g.absent.insert(b);
+                    if known_holes() && placeholder(b) {
+                        g.held.insert(b);
+                    }
+                }
+                block = whole_end;
+            } else {
+                PROTECTED.clear(block);
+                block += 1;
+            }
             continue;
         }
-        PROTECTED.clear(block);
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
-        }
-        if block < uncommitted_until {
-            g.absent.insert(block);
-            if known_holes() && placeholder(block) {
-                g.held.insert(block);
+        if info.State == MEM_COMMIT && matches!(info.Protect, PAGE_READWRITE | PAGE_READONLY) {
+            // Coalesce contiguous committed RW/RO regions sharing the same
+            // `AllocationBase` so mixed RO/RW extents still take one syscall.
+            let mut probe = region_end;
+            while probe < end_addr {
+                let Some(next) = query(probe) else {
+                    break;
+                };
+                if next.AllocationBase != info.AllocationBase
+                    || next.State != MEM_COMMIT
+                    || !matches!(next.Protect, PAGE_READWRITE | PAGE_READONLY)
+                {
+                    break;
+                }
+                let next_end = (next.BaseAddress as usize).saturating_add(next.RegionSize);
+                if next_end <= probe {
+                    break;
+                }
+                probe = next_end;
             }
+            let run_end = (probe / BLOCK).min(to);
+            if run_end > block {
+                if set(block, run_end) {
+                    note(g, block, run_end);
+                } else {
+                    // Concurrent unmap/protection change raced with `VirtualQuery`:
+                    // fall back per block for this extent only.
+                    for b in block..run_end {
+                        if set(b, b + 1) {
+                            note(g, b, b + 1);
+                        } else {
+                            PROTECTED.clear(b);
+                            if uncommitted_end(b) > b {
+                                g.absent.insert(b);
+                                if known_holes() && placeholder(b) {
+                                    g.held.insert(b);
+                                }
+                            }
+                        }
+                    }
+                }
+                block = run_end;
+            } else {
+                PROTECTED.clear(block);
+                block += 1;
+            }
+            continue;
         }
+        // Committed with a protection we must not guard (e.g. executable or no-access).
+        let skip_end = whole_end.max(block + 1);
+        for b in block..skip_end {
+            PROTECTED.clear(b);
+        }
+        block = skip_end;
     }
 }
 
@@ -3450,6 +3578,36 @@ pub(crate) fn page_writes() -> u8 {
 /// plain addresses that finished.
 pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Opens one guarded `block` (and its page's aliases, if any) while holding
+/// [`GUARDS`] shared by claiming `block` and its aliases in ascending order
+/// ([`Claims::wait_for`]), matching [`open_faulted`].
+fn open_block_shared(g: &Guards, block: usize) -> usize {
+    let mut views: Vec<usize> = vec![block];
+    loop {
+        let _claims = Claims::wait_for(&views);
+        if !g.protected.contains(block) {
+            return 0;
+        }
+        let given = if g.aliased.contains(block) {
+            let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
+                .into_iter()
+                .map(|p| p / BLOCK)
+                .collect();
+            now.push(block);
+            now.sort_unstable();
+            now.dedup();
+            if now.iter().any(|b| views.binary_search(b).is_err()) {
+                views = now;
+                continue;
+            }
+            Some(now)
+        } else {
+            None
+        };
+        return open_given(g, block * BLOCK, block * BLOCK + 1, given.as_deref());
+    }
+}
+
 /// The bytes of a write the guards do not see are there: title memory
 /// `[at, at + len)`. `pages`: DirectStorage wrote them into physical pages
 /// through a view of the runtime's own, and this is an address where the
@@ -3462,8 +3620,8 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// the pages once more when dropped; page destinations are reported at
 /// each address showing them). Here it is counted always and acted on as
 /// [`page_writes`] says. Called without the runtime's page-table lock;
-/// takes the guards' lock, then, alone, the lock of the ranges kept for
-/// the texture pass.
+/// takes the guards' lock (shared with per-block claims under [`port_guard`]),
+/// then, alone, the lock of the ranges kept for the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
@@ -3480,14 +3638,30 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    if PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
-        let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if PROTECTED.any(first, last) {
+        let guarded = if port_guard() {
+            let g = guards_shared();
+            if mode & 1 != 0 {
+                let blocks: Vec<usize> = g.protected.range(first..last).collect();
+                let mut opened = 0u64;
+                for block in blocks {
+                    opened += open_block_shared(&g, block) as u64;
+                }
+                opened
+            } else {
+                g.protected.range(first..last).count() as u64
+            }
+        } else {
+            let g = guards();
+            let guarded = g.protected.range(first..last).count() as u64;
+            if mode & 1 != 0 && guarded != 0 {
+                open(&g, at, end);
+            }
+            guarded
+        };
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&g, at, end);
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -6150,6 +6324,86 @@ mod reservation_tests {
 
             VirtualFree(res_a as *mut _, 0, MEM_RELEASE);
             VirtualFree(res_b as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn notes_max_epoch_fast_path_skips_clean_shards_without_locking() {
+        const P: usize = 1 << SHARD_SHIFT;
+        let mut notes = Notes::new();
+        // Record through both `&mut Notes::note` and `Held::note`.
+        notes.note(5, WHOLE, 10);
+        {
+            let mut held = notes.hold(shards_of_pages([P + 3]), true);
+            held.note(P + 3, WHOLE, 25);
+        }
+        assert_eq!(notes.max_epoch[shard_of(5)].load(std::sync::atomic::Ordering::Acquire), 10);
+        assert_eq!(notes.max_epoch[shard_of(P + 3)].load(std::sync::atomic::Ordering::Acquire), 25);
+        assert_eq!(notes.max_epoch[shard_of(2 * P)].load(std::sync::atomic::Ordering::Acquire), 0);
+
+        // Hold an exclusive write lock on shard 0 (`max_epoch == 10`) and shard 2
+        // (`max_epoch == 0`): `each_after(..., 10, ...)` MUST skip both shards via
+        // atomic `max_epoch <= 10` without acquiring their RwLocks (otherwise this
+        // single-threaded test would deadlock!).
+        let _w0 = notes.shards[shard_of(5)].write().unwrap();
+        let _w2 = notes.shards[shard_of(2 * P)].write().unwrap();
+        let mut visited = Vec::new();
+        assert!(notes.each_after(0, P, 10, |p, w| {
+            visited.push((p, w));
+            w <= 10
+        }));
+        assert!(visited.is_empty(), "clean shard 0 must be skipped lock-free");
+        assert!(notes.each_after(2 * P, 3 * P, 1, |p, w| {
+            visited.push((p, w));
+            w <= 1
+        }));
+        assert!(visited.is_empty(), "empty shard 2 must be skipped lock-free");
+        drop(_w0);
+        drop(_w2);
+
+        // Dirty shard 1 (`max_epoch == 25 > 10`) is inspected and reports `false`.
+        assert!(!notes.each_after(P, 2 * P, 10, |_, w| w <= 10));
+        assert!(notes.each_after(P, 2 * P, 25, |_, w| w <= 25));
+    }
+
+    #[test]
+    fn adaptive_hot_rest_backs_off_exponentially_and_caps() {
+        let base = std::time::Duration::from_millis(3);
+        let now = std::time::Instant::now();
+        HOT_IN_TEST.set(200);
+        assert_eq!(Opened { at: now, hot: 0 }.rest(base), std::time::Duration::from_millis(3));
+        assert_eq!(Opened { at: now, hot: 1 }.rest(base), std::time::Duration::from_millis(48));
+        assert_eq!(Opened { at: now, hot: 2 }.rest(base), std::time::Duration::from_millis(192));
+        assert_eq!(Opened { at: now, hot: 3 }.rest(base), std::time::Duration::from_millis(200));
+        assert_eq!(Opened { at: now, hot: 16 }.rest(base), std::time::Duration::from_millis(200));
+        // Zero base rest disables hot rest cleanly.
+        assert_eq!(Opened { at: now, hot: 4 }.rest(std::time::Duration::ZERO), std::time::Duration::ZERO);
+        HOT_IN_TEST.set(0);
+    }
+
+    #[test]
+    fn title_memory_written_opens_guarded_blocks_under_port_guard_shared_lock() {
+        // SAFETY: test-owned VirtualAlloc block released before returning.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let block = at / BLOCK;
+        {
+            let g = guards();
+            protect_here(&g, block, block + 1);
+            assert!(g.protected.contains(block));
+        }
+        assert!(PROTECTED.any(block, block + 1));
+
+        let prev = PORT_GUARD_IN_TEST.replace(true);
+        title_memory_written(at, BLOCK, true);
+        PORT_GUARD_IN_TEST.set(prev);
+
+        assert!(!PROTECTED.any(block, block + 1), "guarded block must be opened");
+        assert!(!guards_shared().protected.contains(block));
+        // SAFETY: block is now PAGE_READWRITE and owned by this test.
+        unsafe {
+            (at as *mut u8).write_volatile(0x5a);
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
         }
     }
 }

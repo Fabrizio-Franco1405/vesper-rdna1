@@ -794,7 +794,7 @@ fn windows_bar_percent() -> u64 {
 }
 
 fn bar_line(setting: Option<&str>) -> u64 {
-    setting.and_then(|v| v.trim().parse::<u64>().ok()).map_or(80, |p| p.clamp(50, 97))
+    setting.and_then(|v| v.trim().parse::<u64>().ok()).map_or(90, |p| p.clamp(50, 97))
 }
 
 /// Bytes alive of windows in card memory the CPU maps.
@@ -808,7 +808,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    // `VESPER_WINDOWS_BAR_PERCENT` (50 to 97; unset: 80): how full the card
+    // `VESPER_WINDOWS_BAR_PERCENT` (50 to 97; unset: 90): how full the card
     // may be for a window to go there. Windows are read every frame; the
     // texture cache that keeps the card near its line is not.
     if let Some([budget, used, ..]) = host.video_memory()
@@ -848,7 +848,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * windows_bar_percent()
     {
         return None;
     }
@@ -1079,18 +1079,41 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
-/// Copies of memory (from, to, bytes: apart), on several threads if they are
-/// many.
+/// Copies of memory (from, to, bytes: apart) into write-combining
+/// `D3D12_HEAP_TYPE_UPLOAD` memory, on several threads if they are many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+    const PARALLEL_THRESHOLD: usize = 128 << 10;
+    const SLICE_MAX: usize = 64 << 10;
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 512 << 10 {
-        wide(copy_jobs(copies));
+    if bytes <= PARALLEL_THRESHOLD {
+        for (src, dst, len) in copies {
+            // SAFETY: the caller's disjoint ranges; `stream_avx2` ends with `_mm_sfence()`.
+            unsafe { copy_streaming_if(src as *const u8, dst as *mut u8, len, true) };
+        }
         return;
     }
-    for (src, dst, len) in copies {
-        // SAFETY: the caller's ranges.
-        unsafe { copy_streaming(src as *const u8, dst as *mut u8, len) };
-    }
+    let has_large = copies.iter().any(|c| c.2 > SLICE_MAX);
+    let slices: Vec<(usize, usize, usize)>;
+    let work: &[(usize, usize, usize)] = if has_large {
+        let mut out = Vec::with_capacity(copies.len() + bytes / SLICE_MAX);
+        for (src, dst, len) in copies {
+            let mut at = 0;
+            while at < len {
+                let n = SLICE_MAX.min(len - at);
+                out.push((src + at, dst + at, n));
+                at += n;
+            }
+        }
+        slices = out;
+        &slices
+    } else {
+        &copies
+    };
+    wide_each(work.len(), |i| {
+        let (src, dst, len) = work[i];
+        // SAFETY: the caller's disjoint ranges; `stream_avx2` ends with `_mm_sfence()`.
+        unsafe { copy_streaming_if(src as *const u8, dst as *mut u8, len, true) };
+    });
 }
 
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
@@ -3850,6 +3873,7 @@ pub(crate) fn let_go_idle() {
     };
     if !gone.is_empty() {
         LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+        crate::descriptor::host::bump_list_views_gen();
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -5425,6 +5449,24 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
+    /// Whether this copy's GPU side lives on the card (`self.card.is_some()`).
+    pub(crate) fn on_card(&self) -> bool {
+        self.card.is_some()
+    }
+
+    /// Of a copy in the card's memory: its "before" hash buffer if made yet
+    /// (works even when the CPU side is backed by plain memory with no D3D12
+    /// staging buffer).
+    pub(crate) fn card_before(&self) -> Option<ID3D12Resource> {
+        let card = self.card.as_ref()?;
+        card.before.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Of a copy in the card's memory: the D3D12 staging CPU side, if any.
+    pub(crate) fn card_staging(&self) -> Option<&ID3D12Resource> {
+        self.card.as_ref()?.staging.as_ref()
+    }
+
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
@@ -6028,9 +6070,10 @@ static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 /// How often [`LOOSE`] had a window inserted or removed.
 static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
 
-/// Answers a thread remembers: 1024 buckets x 2 ways + 8-entry MRU ring.
+/// Answers a thread remembers: 1024 buckets x 4 ways + 8-entry MRU ring.
 const FOUND_BUCKETS: usize = 1024;
-const FOUND_MOST: usize = FOUND_BUCKETS * 2;
+const FOUND_WAYS: usize = 4;
+const FOUND_MOST: usize = FOUND_BUCKETS * FOUND_WAYS;
 const FOUND_MRU: usize = 8;
 const FOUND_COUNT_FLUSH: u64 = 256;
 
@@ -6046,19 +6089,57 @@ fn by_range() -> bool {
     crate::toggled!("VESPER_FIND_BY_RANGE")
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+struct FoundGen {
+    g0: u64,
+    g1: u64,
+    /// `0` = global `BUFFERS_CHANGED`, `1` = single 1 MiB bucket, `2` = two adjacent 1 MiB buckets.
+    kind: u8,
+}
+
+impl FoundGen {
+    #[inline]
+    fn is_ranged(self) -> bool {
+        self.kind != 0
+    }
+}
+
 #[inline]
 fn generation_slot(address: u64) -> usize {
     ((address >> 20) as usize) & (GENERATIONS - 1)
 }
 
 #[inline]
-fn generation_for(address: u64, len: u64) -> (u64, bool) {
+fn generation_for_ord(address: u64, len: u64, ord: Ordering) -> FoundGen {
     let end = address.saturating_add(len.max(1) - 1);
-    if by_range() && (address >> 20) == (end >> 20) {
-        (GENERATIONS_BY_RANGE[generation_slot(address)].load(Ordering::Acquire), true)
-    } else {
-        (BUFFERS_CHANGED.load(Ordering::Acquire), false)
+    let p0 = address >> 20;
+    let p1 = end >> 20;
+    if by_range() {
+        if p0 == p1 {
+            return FoundGen {
+                g0: GENERATIONS_BY_RANGE[generation_slot(address)].load(ord),
+                g1: 0,
+                kind: 1,
+            };
+        }
+        if p1 == p0.wrapping_add(1) && p0 < (u64::MAX >> 20) {
+            return FoundGen {
+                g0: GENERATIONS_BY_RANGE[(p0 as usize) & (GENERATIONS - 1)].load(ord),
+                g1: GENERATIONS_BY_RANGE[(p1 as usize) & (GENERATIONS - 1)].load(ord),
+                kind: 2,
+            };
+        }
     }
+    FoundGen {
+        g0: BUFFERS_CHANGED.load(ord),
+        g1: 0,
+        kind: 0,
+    }
+}
+
+#[inline]
+fn generation_for(address: u64, len: u64) -> FoundGen {
+    generation_for_ord(address, len, Ordering::Acquire)
 }
 
 fn changed_over(start: u64, end: u64) {
@@ -6097,23 +6178,21 @@ pub(crate) fn found_line(frames: f64) {
     }
 }
 
-/// An interval `[start, end)` covered by `shadow` at `(generation, ranged)`.
-/// When `ranged` is true, `[start, end)` is clamped to a single 1 MiB bucket
-/// so any request contained within `[start, end)` shares the exact same
-/// `GENERATIONS_BY_RANGE` slot.
 /// A verified sub-interval `[start, end)` guaranteed to resolve to `shadow`
-/// (never containing any inner overlapping buffer in `BUFFERS`). When `ranged`
-/// is true, `[start, end)` is also clamped to a single 1 MiB bucket so any
-/// request contained within `[start, end)` shares the same `GENERATIONS_BY_RANGE`
-/// slot. When `exact` is true, only an exact `(start, end)` match is accepted.
+/// (never containing any inner overlapping buffer in `BUFFERS`). When `fgen.kind`
+/// is `1` (or `2`), `[start, end)` is clamped to 1 (or 2 adjacent) 1 MiB buckets
+/// so any request contained within `[start, end)` shares the same
+/// `GENERATIONS_BY_RANGE` slot(s). When `exact` is true, only an exact
+/// `(start, end)` match is accepted.
 #[derive(Default)]
 struct FoundSlot {
     start: u64,
     end: u64,
-    generation: u64,
+    /// `shadow.start - place_bias`, so `address.wrapping_sub(offset_origin) == shadow.offset(address)`.
+    offset_origin: u64,
+    fgen: FoundGen,
     /// `0` for `BUFFERS` entries; non-zero `LOOSE_CHANGED` generation for `LOOSE` windows.
     loose_gen: u64,
-    ranged: bool,
     exact: bool,
     /// `0` for `BUFFERS`; `1 + ((unsized as u8) << 1) | (any as u8)` for `LOOSE`.
     loose_mode: u8,
@@ -6123,7 +6202,7 @@ struct FoundSlot {
 struct FoundCache {
     mru: [FoundSlot; FOUND_MRU],
     mru_next: usize,
-    buckets: Vec<[FoundSlot; 2]>,
+    buckets: Vec<[FoundSlot; FOUND_WAYS]>,
     counts: [u64; 4],
 }
 
@@ -6161,7 +6240,7 @@ impl FoundCache {
 }
 
 thread_local! {
-    /// Interval-matching TLS shadow cache: 8-entry MRU + 1024x2-way 1 MiB table.
+    /// Interval-matching TLS shadow cache: 8-entry MRU + 1024x4-way 1 MiB table.
     static FOUND: std::cell::RefCell<FoundCache> = std::cell::RefCell::new(FoundCache::new());
 }
 
@@ -6185,19 +6264,13 @@ fn loose_mode(unsized_ask: bool, any: bool) -> u8 {
 /// What this thread remembers of an ask, if nothing in its range changed since.
 fn found(address: u64, len: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let req_end = address.checked_add(len.max(1))?;
-    let (generation, ranged) = generation_for(address, len);
+    #[cfg(target_arch = "x86_64")]
+    let fgen = generation_for(address, len);
+    #[cfg(not(target_arch = "x86_64"))]
+    let fgen = generation_for_ord(address, len, Ordering::SeqCst);
+    let ranged = fgen.is_ranged();
     let loose_gen = LOOSE_CHANGED.load(Ordering::Acquire);
     let mode = loose_mode(unsized_ask, any);
-    #[cfg(not(target_arch = "x86_64"))]
-    let (generation, ranged) = {
-        let _ = (generation, ranged);
-        let end = address.saturating_add(len.max(1) - 1);
-        if by_range() && (address >> 20) == (end >> 20) {
-            (GENERATIONS_BY_RANGE[generation_slot(address)].load(Ordering::SeqCst), true)
-        } else {
-            (BUFFERS_CHANGED.load(Ordering::SeqCst), false)
-        }
-    };
     let matches = |slot: &FoundSlot| -> bool {
         let in_span = if slot.exact {
             address == slot.start && req_end == slot.end
@@ -6205,61 +6278,128 @@ fn found(address: u64, len: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             address >= slot.start && req_end <= slot.end
         };
         in_span
-            && slot.generation == generation
-            && slot.ranged == ranged
+            && slot.fgen == fgen
             && (slot.loose_gen == 0 || (slot.loose_gen == loose_gen && slot.loose_mode == mode))
     };
+    let mut stale_drop: Option<Arc<Shadow>> = None;
     let hit = FOUND.with(|f| {
         let mut cache = f.borrow_mut();
+        let mut candidate: Option<(Arc<Shadow>, bool)> = None;
         for slot in &cache.mru {
             if matches(slot) && let Some(s) = slot.shadow.upgrade() {
-                return Some((s, slot.loose_gen != 0));
+                candidate = Some((s, slot.loose_gen != 0));
+                break;
             }
         }
-        if !cache.buckets.is_empty() {
+        if candidate.is_none() && !cache.buckets.is_empty() {
             let b = found_bucket(address);
-            for way in 0..2 {
-                let slot = &cache.buckets[b][way];
-                if matches(slot) && let Some(s) = slot.shadow.upgrade() {
-                    let is_loose = slot.loose_gen != 0;
-                    if way == 1 {
-                        cache.buckets[b].swap(0, 1);
+            let bucket = &mut cache.buckets[b];
+            for way in 0..FOUND_WAYS {
+                if matches(&bucket[way]) && let Some(s) = bucket[way].shadow.upgrade() {
+                    let is_loose = bucket[way].loose_gen != 0;
+                    if way > 0 {
+                        bucket[..=way].rotate_right(1);
                     }
-                    return Some((s, is_loose));
+                    candidate = Some((s, is_loose));
+                    break;
                 }
             }
         }
-        cache.tally(false, ranged);
-        None
+        let Some((shadow, is_loose)) = candidate else {
+            cache.tally(false, ranged);
+            return None;
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+        // `Weak::upgrade` above executed an atomic RMW / full fence.
+        if generation_for(address, len) == fgen
+            && (!is_loose || LOOSE_CHANGED.load(Ordering::Acquire) == loose_gen)
+        {
+            if is_loose {
+                let now = crate::host::moment();
+                if shadow.used.load(Ordering::Relaxed) != now {
+                    shadow.used.store(now, Ordering::Relaxed);
+                }
+                if shadow.asked[0].load(Ordering::Relaxed) > address {
+                    shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+                }
+                if shadow.asked[1].load(Ordering::Relaxed) < req_end {
+                    shadow.asked[1].fetch_max(req_end, Ordering::Relaxed);
+                }
+                if unsized_ask {
+                    shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            cache.tally(true, ranged);
+            Some(shadow)
+        } else {
+            cache.tally(false, ranged);
+            stale_drop = Some(shadow);
+            None
+        }
     });
-    let (shadow, is_loose) = hit?;
+    drop(stale_drop);
+    hit
+}
+
+/// Lock-free / zero-`Arc`-clone lookup of `shadow.offset(address)` from the
+/// thread-local [`FOUND`] cache.
+fn found_offset(address: u64, len: u64, unsized_ask: bool, any: bool) -> Option<u64> {
+    let req_end = address.checked_add(len.max(1))?;
+    #[cfg(target_arch = "x86_64")]
+    let fgen = generation_for(address, len);
     #[cfg(not(target_arch = "x86_64"))]
-    std::sync::atomic::fence(Ordering::SeqCst);
-    // `Weak::upgrade` above executed an atomic RMW / full fence.
-    if generation_for(address, len) == (generation, ranged)
-        && (!is_loose || LOOSE_CHANGED.load(Ordering::Acquire) == loose_gen)
-    {
-        if is_loose {
-            let now = crate::host::moment();
-            if shadow.used.load(Ordering::Relaxed) != now {
-                shadow.used.store(now, Ordering::Relaxed);
-            }
-            if shadow.asked[0].load(Ordering::Relaxed) > address {
-                shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-            }
-            if shadow.asked[1].load(Ordering::Relaxed) < req_end {
-                shadow.asked[1].fetch_max(req_end, Ordering::Relaxed);
-            }
-            if unsized_ask {
-                shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    let fgen = generation_for_ord(address, len, Ordering::SeqCst);
+    let ranged = fgen.is_ranged();
+    let loose_gen = LOOSE_CHANGED.load(Ordering::Acquire);
+    let mode = loose_mode(unsized_ask, any);
+    let matches = |slot: &FoundSlot| -> bool {
+        let in_span = if slot.exact {
+            address == slot.start && req_end == slot.end
+        } else {
+            address >= slot.start && req_end <= slot.end
+        };
+        in_span
+            && slot.fgen == fgen
+            && (slot.loose_gen == 0 || (slot.loose_gen == loose_gen && slot.loose_mode == mode))
+            && slot.shadow.strong_count() > 0
+    };
+    FOUND.with(|f| {
+        let mut cache = f.borrow_mut();
+        let mut candidate: Option<(u64, bool)> = None;
+        for slot in &cache.mru {
+            if matches(slot) {
+                candidate = Some((slot.offset_origin, slot.loose_gen != 0));
+                break;
             }
         }
-        FOUND.with(|f| f.borrow_mut().tally(true, ranged));
-        Some(shadow)
-    } else {
-        FOUND.with(|f| f.borrow_mut().tally(false, ranged));
-        None
-    }
+        if candidate.is_none() && !cache.buckets.is_empty() {
+            let b = found_bucket(address);
+            let bucket = &mut cache.buckets[b];
+            for way in 0..FOUND_WAYS {
+                if matches(&bucket[way]) {
+                    let origin = bucket[way].offset_origin;
+                    let is_loose = bucket[way].loose_gen != 0;
+                    if way > 0 {
+                        bucket[..=way].rotate_right(1);
+                    }
+                    candidate = Some((origin, is_loose));
+                    break;
+                }
+            }
+        }
+        let (origin, is_loose) = candidate?;
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if generation_for(address, len) == fgen
+            && (!is_loose || LOOSE_CHANGED.load(Ordering::Acquire) == loose_gen)
+        {
+            cache.tally(true, ranged);
+            Some(address.wrapping_sub(origin))
+        } else {
+            None
+        }
+    })
 }
 
 /// Remembers an answer over the proven inner-buffer-free sub-interval
@@ -6272,7 +6412,7 @@ fn remember(
     len: u64,
     safe_lo: u64,
     safe_hi: u64,
-    generation: (u64, bool),
+    generation: FoundGen,
     loose_gen: u64,
     mode: u8,
     shadow: &Arc<Shadow>,
@@ -6281,9 +6421,14 @@ fn remember(
     let shadow_end = shadow.start.saturating_add(shadow.len);
     let mut lo = shadow.start.max(safe_lo);
     let mut hi = shadow_end.min(safe_hi);
-    if generation.1 {
+    if generation.kind == 1 {
         let bucket_lo = address & !((1u64 << 20) - 1);
         let bucket_hi = bucket_lo.saturating_add(1u64 << 20);
+        lo = lo.max(bucket_lo);
+        hi = hi.min(bucket_hi);
+    } else if generation.kind == 2 {
+        let bucket_lo = address & !((1u64 << 20) - 1);
+        let bucket_hi = bucket_lo.saturating_add(2u64 << 20);
         lo = lo.max(bucket_lo);
         hi = hi.min(bucket_hi);
     }
@@ -6295,21 +6440,25 @@ fn remember(
     if start >= end {
         return;
     }
+    let offset_origin = shadow.start.wrapping_sub(shadow.place.as_ref().map_or(0, |p| p.1));
     let weak = Arc::downgrade(shadow);
     FOUND.with(|f| {
         let mut cache = f.borrow_mut();
         if cache.buckets.is_empty() {
-            cache.buckets.resize_with(FOUND_BUCKETS, || [FoundSlot::default(), FoundSlot::default()]);
+            cache
+                .buckets
+                .resize_with(FOUND_BUCKETS, || std::array::from_fn(|_| FoundSlot::default()));
         }
         // Update MRU ring (replace matching interval or advance cursor).
         if let Some(slot) = cache.mru.iter_mut().find(|s| {
             s.start == start
                 && s.end == end
-                && s.ranged == generation.1
+                && s.fgen.kind == generation.kind
                 && s.exact == exact
                 && s.loose_mode == mode
         }) {
-            slot.generation = generation.0;
+            slot.offset_origin = offset_origin;
+            slot.fgen = generation;
             slot.loose_gen = loose_gen;
             slot.shadow = weak.clone();
         } else {
@@ -6318,34 +6467,39 @@ fn remember(
             cache.mru[idx] = FoundSlot {
                 start,
                 end,
-                generation: generation.0,
+                offset_origin,
+                fgen: generation,
                 loose_gen,
-                ranged: generation.1,
                 exact,
                 loose_mode: mode,
                 shadow: weak.clone(),
             };
         }
-        // Insert into 2-way 1 MiB bucket (evicting way 1, newest in way 0).
+        // Insert into 4-way 1 MiB bucket (LRU promote on match; evict way 3, newest in way 0).
         let b = found_bucket(address);
-        let pair = &mut cache.buckets[b];
-        if pair[0].start == start
-            && pair[0].end == end
-            && pair[0].ranged == generation.1
-            && pair[0].exact == exact
-            && pair[0].loose_mode == mode
-        {
-            pair[0].generation = generation.0;
-            pair[0].loose_gen = loose_gen;
-            pair[0].shadow = weak;
+        let bucket = &mut cache.buckets[b];
+        if let Some(way) = bucket.iter().position(|s| {
+            s.start == start
+                && s.end == end
+                && s.fgen.kind == generation.kind
+                && s.exact == exact
+                && s.loose_mode == mode
+        }) {
+            bucket[way].offset_origin = offset_origin;
+            bucket[way].fgen = generation;
+            bucket[way].loose_gen = loose_gen;
+            bucket[way].shadow = weak;
+            if way > 0 {
+                bucket[..=way].rotate_right(1);
+            }
         } else {
-            pair.swap(0, 1);
-            pair[0] = FoundSlot {
+            bucket.rotate_right(1);
+            bucket[0] = FoundSlot {
                 start,
                 end,
-                generation: generation.0,
+                offset_origin,
+                fgen: generation,
                 loose_gen,
-                ranged: generation.1,
                 exact,
                 loose_mode: mode,
                 shadow: weak,
@@ -6498,6 +6652,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     };
     if let Some(entry) = removed {
         changed_over(start, entry.end);
+        if entry.shadow.is_some() {
+            crate::descriptor::host::bump_list_views_gen();
+        }
     }
 }
 
@@ -6548,6 +6705,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if !gone.is_empty() {
+        crate::descriptor::host::bump_list_views_gen();
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -6569,6 +6729,24 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
+}
+
+/// Runs read-only closure `f` against the shadow covering `[address, address + size)`.
+#[allow(dead_code)]
+pub(crate) fn with_found<R>(address: u64, size: u64, f: impl FnOnce(&Shadow) -> R) -> Option<R> {
+    find(address, size).map(|s| f(&s))
+}
+
+/// Byte offset of `address` in the shadow covering `[address, address + size)`,
+/// reading directly from the thread-local [`FOUND`] cache without cloning or
+/// dropping an `Arc<Shadow>` on cache hits.
+pub(crate) fn offset_of(address: u64, size: u64) -> Option<u64> {
+    if quick_find()
+        && let Some(off) = found_offset(address, size, size <= 1, false)
+    {
+        return Some(off);
+    }
+    find(address, size).map(|s| s.offset(address))
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6613,11 +6791,12 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !big && let Some(placed) = crate::inplace::place_for(start, len, false) {
         return Some(Arc::new(Shadow::placed(placed, start, len, false)));
     }
-    let (buffer, data) = host()?.shared_buffer(size)?;
-    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     // A big one, with `cards`: shaders get a buffer in the card's own
-    // memory, and the one just made is the CPU's side.
-    let (buffer, card) = match card_for(size) {
+    // memory. Allocate the card buffer BEFORE staging so that when
+    // `VESPER_SEND_OWN` is active (and `upcheck` is off), the CPU side uses
+    // plain virtual memory instead of pinning D3D12 SHARED GPU memory.
+    let host = host()?;
+    let (buffer, data, card) = match card_for(size) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             if len >= 1 << 20 {
@@ -6633,18 +6812,38 @@ fn make_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
                     "a buffer's host copy is in the card's memory"
                 );
             }
+            let plain = if crate::host::sends_own() && !crate::host::upcheck::on() {
+                Plain::new(size as usize)
+            } else {
+                None
+            };
+            let (staging, data) = match plain.as_ref() {
+                Some(p) => (None, p.0),
+                None => {
+                    let Some((staging, data)) = host.shared_buffer(size) else {
+                        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                        return None;
+                    };
+                    crate::host::name(&staging, || format!("title buffer {start:#x}+{len:#x}"));
+                    (Some(staging), data)
+                }
+            };
             let card = Card {
-                staging: Some(buffer),
-                plain: None,
+                staging,
+                plain,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size,
             };
-            (on_card, Some(card))
+            (on_card, data, Some(card))
         }
-        None => (buffer, None),
+        None => {
+            let (buffer, data) = host.shared_buffer(size)?;
+            crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+            (buffer, data, None)
+        }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6912,7 +7111,11 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
             // When `VESPER_SEND_OWN` is on, dirty ranges are copied into the
             // upload ring on the CPU, so back the CPU side with plain zeroed
             // virtual memory instead of pinning gigabytes of D3D12 SHARED GPU memory.
-            let plain = if crate::host::sends_own() { Plain::new(len as usize) } else { None };
+            let plain = if crate::host::sends_own() && !crate::host::upcheck::on() {
+                Plain::new(len as usize)
+            } else {
+                None
+            };
             let (staging, data) = match plain.as_ref() {
                 Some(p) => (None, p.0),
                 None => {
@@ -6989,7 +7192,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len).or_else(|| {
             USED.fetch_sub(len, Ordering::Relaxed);
@@ -7003,8 +7205,23 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     match on_card {
         Some(buffer) => {
+            let plain = if crate::host::sends_own() && !crate::host::upcheck::on() {
+                Plain::new(len as usize)
+            } else {
+                None
+            };
+            let (staging, data) = match plain.as_ref() {
+                Some(p) => (None, p.0),
+                None => {
+                    let Some((staging, data)) = host.shared_buffer(len) else {
+                        USED.fetch_sub(len, Ordering::Relaxed);
+                        return None;
+                    };
+                    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+                    (Some(staging), data)
+                }
+            };
             BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
-            crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
             // (Counted down with the windows' on the card when it goes.)
             WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
@@ -7014,8 +7231,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             shadow.window = true;
             shadow.changes_only.store(true, Ordering::Relaxed);
             shadow.card = Some(Card {
-                staging: Some(staging),
-                plain: None,
+                staging,
+                plain,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -7027,7 +7244,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             Some(shadow)
         }
         None => {
-            // Reuse `staging` directly in host memory rather than allocating a duplicate shared buffer.
+            let (staging, data) = host.shared_buffer(len)?;
             crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address (host)"));
             // SAFETY: a live buffer.
             let gpu = unsafe { staging.GetGPUVirtualAddress() };
@@ -7276,11 +7493,11 @@ mod window_tests {
 
     #[test]
     fn windows_go_to_the_card_below_eighty_percent_unless_set() {
-        assert_eq!(bar_line(None), 80);
+        assert_eq!(bar_line(None), 90);
         assert_eq!(bar_line(Some("92")), 92);
         assert_eq!(bar_line(Some("99")), 97);
         assert_eq!(bar_line(Some("20")), 50);
-        assert_eq!(bar_line(Some("x")), 80);
+        assert_eq!(bar_line(Some("x")), 90);
     }
 
     #[test]
@@ -7572,7 +7789,9 @@ pub(crate) fn near(va: u64) -> String {
 fn window_plain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VESPER_WINDOW_PLAIN").is_some_and(|v| v == "1") && crate::host::sends_own()
+        std::env::var_os("VESPER_WINDOW_PLAIN").is_some_and(|v| v == "1")
+            && crate::host::sends_own()
+            && !crate::host::upcheck::on()
     })
 }
 
@@ -7612,7 +7831,7 @@ mod track2_tests {
         let base_b = 0x5_1250_0000u64;
         let shadow_a = Shadow::unbacked(base_a, std::ptr::null_mut(), 0x1_0000, false);
         let gen_a = generation_for(base_a, 0x1000);
-        assert!(gen_a.1);
+        assert!(gen_a.is_ranged());
         remember(base_a, 0x1000, base_a, base_a + 0x1_0000, gen_a, 0, 0, &shadow_a);
         assert!(found(base_a, 0x1000, false, false).is_some());
         // Sub-offset inside the same 1 MiB bucket hits via interval match!
@@ -7720,5 +7939,67 @@ mod track2_tests {
         assert!(card_touched_on());
         let runs = joined_over(vec![(0, 8), (24, 32), (64, 72)], back_gap());
         assert_eq!(runs, vec![(0, 32), (64, 72)]);
+    }
+
+    #[test]
+    fn found_cache_four_way_and_two_bucket_ranged_gen_and_offset_of() {
+        // 1) 4-way bucket holds 4 distinct buffers in the same 1 MiB page without thrashing.
+        let page = 0x5_4000_0000u64;
+        let shadows: Vec<Arc<Shadow>> = (0..4u64)
+            .map(|i| Shadow::unbacked(page + i * 0x2_0000, std::ptr::null_mut(), 0x1_0000, false))
+            .collect();
+        for (i, s) in shadows.iter().enumerate() {
+            let addr = page + (i as u64) * 0x2_0000;
+            let fgen = generation_for(addr, 0x1000);
+            assert_eq!(fgen.kind, 1);
+            remember(addr, 0x1000, addr, addr + 0x1_0000, fgen, 0, 0, s);
+        }
+        for (i, s) in shadows.iter().enumerate() {
+            let addr = page + (i as u64) * 0x2_0000 + 0x123;
+            let hit = found(addr, 0x400, false, false).expect("4-way bucket must retain all 4 entries");
+            assert!(Arc::ptr_eq(&hit, s));
+            assert_eq!(found_offset(addr, 0x400, false, false), Some(0x123));
+        }
+
+        // 2) Query spanning 2 adjacent 1 MiB buckets uses 2-bucket ranged gen (kind == 2).
+        let span_base = 0x5_5000_0000u64;
+        let span_shadow = Shadow::unbacked(span_base, std::ptr::null_mut(), 0x20_0000, false);
+        let q_addr = span_base + 0xF_8000;
+        let q_len = 0x1_0000; // crosses 1 MiB boundary into span_base + 0x10_0000
+        let fgen2 = generation_for(q_addr, q_len);
+        assert_eq!(fgen2.kind, 2);
+        assert!(fgen2.is_ranged());
+        remember(q_addr, q_len, span_base, span_base + 0x20_0000, fgen2, 0, 0, &span_shadow);
+        assert!(found(q_addr, q_len, false, false).is_some());
+        assert_eq!(found_offset(q_addr, q_len, false, false), Some(0xF_8000));
+
+        // Unrelated bucket mutation keeps the 2-bucket entry valid.
+        changed_over(0x5_6000_0000, 0x5_6001_0000);
+        assert!(found(q_addr, q_len, false, false).is_some());
+
+        // Mutating the second 1 MiB bucket invalidates it.
+        changed_over(span_base + 0x10_0000, span_base + 0x10_1000);
+        assert!(found(q_addr, q_len, false, false).is_none());
+    }
+
+    #[test]
+    fn copy_all_parallel_wide_each_and_streaming_exact() {
+        let len_big: usize = 200 * 1024 + 37; // > 128 KiB threshold and > 64 KiB slice size, unaligned tail
+        let src: Vec<u8> = (0..len_big).map(|i| (i.wrapping_mul(31) ^ (i >> 3)) as u8).collect();
+        let mut dst = vec![0u8; len_big];
+        copy_all(vec![
+            (src.as_ptr() as usize, dst.as_mut_ptr() as usize, 150_013),
+            (
+                unsafe { src.as_ptr().add(150_013) } as usize,
+                unsafe { dst.as_mut_ptr().add(150_013) } as usize,
+                len_big - 150_013,
+            ),
+        ]);
+        assert_eq!(src, dst);
+
+        // Also exercise inline (< 128 KiB) streaming path (>= 4096 bytes).
+        let mut dst_small = vec![0u8; 8197];
+        copy_all(vec![(src.as_ptr() as usize, dst_small.as_mut_ptr() as usize, 8197)]);
+        assert_eq!(&src[..8197], &dst_small[..]);
     }
 }

@@ -656,7 +656,6 @@ impl<'a> CmdList<'a> {
                     };
                     // SAFETY: open host command list; no trailing legacy transition to flush `held.global`.
                     if unsafe { rec.enhanced_global(barrier) } {
-                        crate::host::rec::GROUP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
                 }
@@ -859,10 +858,7 @@ fn record_clamp_enhanced(
         {
             list.list.barriers(&[uav_barrier_for(budget_res)]);
         }
-        if waits {
-            crate::host::rec::GROUP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let l = &*list.list;
+        let l = list.list.raw_state();
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
@@ -870,7 +866,7 @@ fn record_clamp_enhanced(
         l.SetComputeRootShaderResourceView(2, count_gpu);
         l.SetComputeRootUnorderedAccessView(3, dst_gpu);
         l.SetComputeRootUnorderedAccessView(4, budget);
-        l.Dispatch(records.div_ceil(64), 1, 1);
+        list.list.Dispatch(records.div_ceil(64), 1, 1);
         list.list.enhanced_buffers(&post_buf);
     }
     true

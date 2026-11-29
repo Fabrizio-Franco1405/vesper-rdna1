@@ -57,7 +57,9 @@ struct Global {
     /// Its pointer type.
     ptr: Ty,
     space: u32,
-    /// An internal constant with this initialiser (a constant table).
+    constant: bool,
+    /// An internal global with this initialiser (`constant` true: constant
+    /// table; `constant` false: thread-private mutable global with `undef`).
     init: Option<u32>,
 }
 
@@ -366,7 +368,26 @@ impl Module {
             ty,
             ptr,
             space,
+            constant: false,
             init: None,
+        });
+        V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// A thread-private mutable `internal` global of type `ty` in address
+    /// space 0, initialised to `undef`.
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let V::Const(undef) = self.undef(ty) else {
+            unreachable!()
+        };
+        let ptr = self.ptr_in(ty, 0);
+        self.globals.push(Global {
+            name: name.into(),
+            ty,
+            ptr,
+            space: 0,
+            constant: false,
+            init: Some(undef),
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -379,6 +400,7 @@ impl Module {
         let ty = self.consts[i as usize].0;
         let g = self.global(name, ty, 0);
         if let V::Global(n) = g {
+            self.globals[n as usize].constant = true;
             self.globals[n as usize].init = Some(i);
         }
         g
@@ -397,6 +419,15 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    pub fn block_len(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// Moves instructions pushed to `block` since `mark` to the start of `block`.
+    pub fn prepend_from(&mut self, block: usize, mark: usize) {
+        self.blocks[block].body.rotate_left(mark);
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -642,7 +673,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(g.constant), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

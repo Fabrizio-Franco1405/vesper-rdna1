@@ -261,12 +261,12 @@ pub(super) fn lds_init_hoists(p: &Program, dwords: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Whether a multi-wave (`group >= 128`) console wave64 compute shader with LDS
-/// separates every LDS write/atomic from every LDS read (both RAW and WAR) with a
-/// full-group `s_barrier`, so AMD RDNA can run it in Wave32 without `split_lds`
-/// barriers or implicit 64-lane lockstep assumptions.
+/// Whether a (`group >= 64`) console wave64 compute shader with LDS separates
+/// every LDS write or non-`_rtn` commutative LDS atomic from every LDS read
+/// (both RAW and WAR) with a full-group `s_barrier`, so AMD RDNA can run it in
+/// Wave32 without `split_lds` barriers or implicit 64-lane lockstep assumptions.
 pub(in crate::emit) fn lds_barrier_safe(p: &Program, st: &Structured, group: u32) -> bool {
-    if group < 128 || super::super::group_sync() == 0 {
+    if group < 64 || super::super::group_sync() == 0 {
         return false;
     }
     let Some(all) = all_lane_blocks(st) else {
@@ -303,6 +303,7 @@ pub(in crate::emit) fn lds_barrier_safe(p: &Program, st: &Structured, group: u32
     let n = p.blocks.len();
     const SEEN_WRITE: u8 = 1;
     const SEEN_READ: u8 = 2;
+    const SEEN_ATOMIC: u8 = 4;
     let mut state_in = vec![0u8; n];
     let mut state_out = vec![0u8; n];
     let mut changed = true;
@@ -327,18 +328,34 @@ pub(in crate::emit) fn lds_barrier_safe(p: &Program, st: &Structured, group: u32
                 if !is_lds(inst) {
                     continue;
                 }
-                // Only pure `ds_read*` and `ds_write*` can be proven safe across
-                // Wave64 -> Wave32 split; reject all LDS atomics / RMW / lane ops.
+                // Pure `ds_read*`, `ds_write*`, and non-`_rtn` commutative LDS
+                // atomics separated from reads and writes by full-group `s_barrier`
+                // are safe across Wave64 -> Wave32 split.
                 if name.starts_with("ds_read") {
-                    if (st_b & SEEN_WRITE) != 0 {
+                    if (st_b & (SEEN_WRITE | SEEN_ATOMIC)) != 0 {
                         return false;
                     }
                     st_b |= SEEN_READ;
                 } else if name.starts_with("ds_write") {
-                    if (st_b & (SEEN_READ | SEEN_WRITE)) != 0 {
+                    if (st_b & (SEEN_READ | SEEN_WRITE | SEEN_ATOMIC)) != 0 {
                         return false;
                     }
                     st_b |= SEEN_WRITE;
+                } else if matches!(
+                    name,
+                    "ds_add_u32"
+                        | "ds_min_u32"
+                        | "ds_max_u32"
+                        | "ds_min_i32"
+                        | "ds_max_i32"
+                        | "ds_or_b32"
+                        | "ds_and_b32"
+                        | "ds_xor_b32"
+                ) {
+                    if (st_b & (SEEN_READ | SEEN_WRITE)) != 0 {
+                        return false;
+                    }
+                    st_b |= SEEN_ATOMIC;
                 } else {
                     return false;
                 }
@@ -2602,5 +2619,63 @@ mod tests {
             inputs: vec![], outputs: vec![pos], prims: vec![], mesh_stride: 1, native16: false,
         }).unwrap();
         assert!(l_ms.dynamic_mesh_counts);
+    }
+
+    #[test]
+    fn lds_barrier_safe_allows_group64_and_commutative_atomics() {
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        let ds_write: [u32; 2] = [0xD834_0000, 0x0000_0100]; // ds_write_b32 v0, v1
+        let ds_read: [u32; 2] = [0xD8D8_0000, 0x0200_0000]; // ds_read_b32 v2, v0
+        let ds_add: [u32; 2] = [0xD800_0000, 0x0000_0100]; // ds_add_u32 v0, v1
+        let ds_min: [u32; 2] = [0xD81C_0000, 0x0000_0100]; // ds_min_u32 v0, v1
+        let ds_add_rtn: [u32; 2] = [0xD880_0000, 0x0200_0100]; // ds_add_rtn_u32 v2, v0, v1
+
+        let check = |words: &[u32], group: u32| -> bool {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, true, 8).unwrap();
+            let st = structure::structure(&p).unwrap();
+            lds_barrier_safe(&p, &st, group)
+        };
+
+        // Barrier-separated write -> commutative atomics -> read is safe at group == 64.
+        let mut safe_atomic = Vec::new();
+        safe_atomic.extend_from_slice(&ds_write);
+        safe_atomic.push(S_BARRIER);
+        safe_atomic.extend_from_slice(&ds_add);
+        safe_atomic.extend_from_slice(&ds_min);
+        safe_atomic.push(S_BARRIER);
+        safe_atomic.extend_from_slice(&ds_read);
+        safe_atomic.push(S_ENDPGM);
+        assert!(check(&safe_atomic, 64));
+        assert!(check(&safe_atomic, 128));
+        assert!(!check(&safe_atomic, 32));
+
+        // Missing barrier between ds_write and ds_add_u32 must be rejected.
+        let mut no_bar_wa = Vec::new();
+        no_bar_wa.extend_from_slice(&ds_write);
+        no_bar_wa.extend_from_slice(&ds_add);
+        no_bar_wa.push(S_BARRIER);
+        no_bar_wa.extend_from_slice(&ds_read);
+        no_bar_wa.push(S_ENDPGM);
+        assert!(!check(&no_bar_wa, 64));
+
+        // Missing barrier between ds_add_u32 and ds_read must be rejected.
+        let mut no_bar_ar = Vec::new();
+        no_bar_ar.extend_from_slice(&ds_write);
+        no_bar_ar.push(S_BARRIER);
+        no_bar_ar.extend_from_slice(&ds_add);
+        no_bar_ar.extend_from_slice(&ds_read);
+        no_bar_ar.push(S_ENDPGM);
+        assert!(!check(&no_bar_ar, 64));
+
+        // Returning atomic (`_rtn`) must be rejected even with barriers.
+        let mut rtn_atomic = Vec::new();
+        rtn_atomic.extend_from_slice(&ds_write);
+        rtn_atomic.push(S_BARRIER);
+        rtn_atomic.extend_from_slice(&ds_add_rtn);
+        rtn_atomic.push(S_BARRIER);
+        rtn_atomic.extend_from_slice(&ds_read);
+        rtn_atomic.push(S_ENDPGM);
+        assert!(!check(&rtn_atomic, 64));
     }
 }

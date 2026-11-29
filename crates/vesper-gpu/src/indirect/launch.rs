@@ -234,10 +234,9 @@ static LAUNCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// address on the card (the card reads it), or the group count the CPU
 /// knows. False if the list has no budget for a record.
 pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
-    use windows::core::Interface;
-    let Ok(l6) = list.list.cast::<ID3D12GraphicsCommandList6>() else {
+    if !list.list.has_list6() {
         return false;
-    };
+    }
     let budget = list.budget();
     let (direct, record, budget) = match what {
         Launch::Record(address) => {
@@ -253,9 +252,13 @@ pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
     // SAFETY: an open list with the mesh pipeline and its root signature
     // set; the record and the budget are live buffers the list keeps.
     unsafe {
-        list.list.SetGraphicsRoot32BitConstant(roots[0], direct, 0);
-        list.list.SetGraphicsRootShaderResourceView(roots[1], record);
-        list.list.SetGraphicsRootUnorderedAccessView(roots[2], budget);
+        let state = list.list.raw_state();
+        state.SetGraphicsRoot32BitConstant(roots[0], direct, 0);
+        state.SetGraphicsRootShaderResourceView(roots[1], record);
+        state.SetGraphicsRootUnorderedAccessView(roots[2], budget);
+        let Some(l6) = list.list.list6() else {
+            return false;
+        };
         l6.DispatchMesh(1, 1, 1);
     }
     LAUNCHED[usize::from(matches!(what, Launch::Direct(_)))].fetch_add(1, Ordering::Relaxed);

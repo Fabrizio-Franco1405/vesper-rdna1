@@ -46,6 +46,10 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Uses a decoration/look-up bake pixel shader (`Shader::bakes`).
+    bakes: bool,
+    /// Graphics pipeline (`graphics.is_some()`); `false` means compute-only.
+    is_graphics: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -62,8 +66,12 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let bakes = shaders.iter().any(|s| s.bakes);
+        let is_graphics = graphics.is_some();
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            bakes,
+            is_graphics,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -361,17 +369,84 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
+/// Initial startup warmup frames during which ordinary graphics pipelines still
+/// receive the full [`wait_budget`].
+const STARTUP_WARMUP_FRAMES: u64 = 120;
+
+/// Default wait cap per frame for repeatable gameplay world-mesh PSOs
+/// (`VESPER_PIPELINE_MESH_WAIT_MS`, 16 ms).
+const DEFAULT_MESH_WAIT_MS: u64 = 16;
+
+/// Maximum in-flight queued pipelines below which newly created pipelines not
+/// yet in the library are speculatively prewarmed at lowest priority.
+const SPECULATIVE_EARLY_CAP: u64 = 32;
+
+/// Waiting allowed per title frame for critical pipelines (`VESPER_PIPELINE_WAIT_MS`,
+/// default 500 ms), paired with whether the user explicitly set the env var.
+fn wait_budget_raw() -> (Duration, bool) {
+    static BUDGET: OnceLock<(Duration, bool)> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let parsed = std::env::var("VESPER_PIPELINE_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let explicit = parsed.is_some();
+        let millis = parsed.unwrap_or(500);
+        tracing::info!(millis, "host pipeline wait budget per frame");
+        (Duration::from_millis(millis), explicit)
+    })
+}
+
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
+    wait_budget_raw().0
+}
+
+fn resolve_mesh_budget(wait_budget: Duration, wait_explicit: bool, mesh_explicit_ms: Option<u64>) -> Duration {
+    match mesh_explicit_ms {
+        Some(ms) => Duration::from_millis(ms),
+        None => {
+            let default_mesh = Duration::from_millis(DEFAULT_MESH_WAIT_MS);
+            if wait_explicit {
+                wait_budget.min(default_mesh)
+            } else {
+                default_mesh
+            }
+        }
+    }
+}
+
+/// Waiting allowed per title frame for ordinary repeatable gameplay world-mesh
+/// PSOs (`VESPER_PIPELINE_MESH_WAIT_MS`, default 16 ms).
+fn mesh_wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VESPER_PIPELINE_WAIT_MS")
+        let explicit_mesh = std::env::var("VESPER_PIPELINE_MESH_WAIT_MS")
             .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let (wait_dur, wait_explicit) = wait_budget_raw();
+        let budget = resolve_mesh_budget(wait_dur, wait_explicit, explicit_mesh);
+        tracing::info!(millis = budget.as_millis() as u64, "gameplay mesh pipeline wait budget per frame");
+        budget
     })
+}
+
+/// Selects `(is_screen_bucket, budget)` based on pipeline criticality and frame.
+fn select_budget(
+    screen: bool,
+    bakes: bool,
+    is_graphics: bool,
+    frame: u64,
+    screen_budget: Duration,
+    wait_budget: Duration,
+    mesh_budget: Duration,
+) -> (bool, Duration) {
+    let is_screen = screen && !screen_budget.is_zero();
+    if is_screen {
+        return (true, screen_budget);
+    }
+    let critical = bakes || !is_graphics || frame < STARTUP_WARMUP_FRAMES;
+    let budget = if critical { wait_budget } else { mesh_budget };
+    (false, budget)
 }
 
 /// As [`wait_budget`], for passes over the screen (`VESPER_SCREEN_WAIT_MS`,
@@ -420,10 +495,18 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// or speculatively at lowest priority when workers have idle headroom.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.shaders.is_empty() {
+        return;
+    }
+    if super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        start(p, EARLY);
+    } else if p.shaders.iter().all(|s| s.container.starts_with(b"DXBC"))
+        && WAITING.load(Ordering::Relaxed) < SPECULATIVE_EARLY_CAP
+    {
         start(p, EARLY);
     }
 }
@@ -450,11 +533,18 @@ fn wait_once() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
+    let (screen, budget) = select_budget(
+        p.screen,
+        p.bakes,
+        p.is_graphics,
+        frame,
+        screen_budget(),
+        wait_budget(),
+        mesh_wait_budget(),
+    );
     if !screen && wait_once() && p.waited_out.load(Ordering::Relaxed) {
         return;
     }
-    let budget = if screen { screen_budget() } else { wait_budget() };
     wait_with_budget(p, frame, screen, budget);
 }
 
@@ -595,14 +685,26 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+    /// Pops the next pipeline to compile along with whether it was popped from
+    /// a live requested queue (`screen` or `requested`) rather than background
+    /// prewarm (`early` or `slow`).
+    fn pop_job(&mut self, screens_only: bool, slow_limit: usize) -> Option<(Arc<Pending>, bool)> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
+        let mut from_requested = false;
         let mut p = self.screen.pop_front();
+        if p.is_some() {
+            from_requested = true;
+        }
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            if let Some(req) = self.requested.pop_front() {
+                p = Some(req);
+                from_requested = true;
+            } else {
+                p = unclaimed(&mut self.early);
+            }
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -613,7 +715,12 @@ impl Queue {
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, from_requested))
+    }
+
+    #[cfg(test)]
+    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_job(screens_only, slow_limit).map(|(p, _)| p)
     }
 }
 
@@ -646,13 +753,41 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
-            return p;
+        if let Some(job) = queue.pop_job(screens_only, slow_limit()) {
+            return job;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Temporarily boosts a non-screen worker from `THREAD_PRIORITY_LOWEST` to
+/// `THREAD_PRIORITY_BELOW_NORMAL` while compiling a live `REQUESTED` pipeline,
+/// restoring `THREAD_PRIORITY_LOWEST` on drop.
+struct PriorityBoost;
+
+impl PriorityBoost {
+    fn enter() -> Self {
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        Self
+    }
+}
+
+impl Drop for PriorityBoost {
+    fn drop(&mut self) {
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
     }
 }
 
@@ -710,10 +845,11 @@ fn spawn_worker(screens_only: bool) -> bool {
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             loop {
-                let p = next(screens_only);
+                let (p, from_requested) = next(screens_only);
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
+                    let _boost = (lowest && from_requested).then(PriorityBoost::enter);
                     let _compile = Compile::begin(slot, &p, screens_only);
                     p.make();
                 }
@@ -883,5 +1019,55 @@ mod tests {
             "repeated wait stalled for {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn criticality_aware_wait_budget_selection() {
+        let screen = Duration::from_millis(10_000);
+        let critical = Duration::from_millis(500);
+        let mesh = Duration::from_millis(16);
+
+        // Screen pass always gets screen budget (when enabled).
+        assert_eq!(select_budget(true, false, true, 500, screen, critical, mesh), (true, screen));
+        // Screen pass with screen_budget == 0 falls back to criticality rules.
+        assert_eq!(select_budget(true, false, true, 500, Duration::ZERO, critical, mesh), (false, mesh));
+        // Bake pixel shader keeps full critical wait budget even at gameplay frames.
+        assert_eq!(select_budget(false, true, true, 500, screen, critical, mesh), (false, critical));
+        // Compute-only pipeline (!is_graphics) keeps full critical wait budget at gameplay frames.
+        assert_eq!(select_budget(false, false, false, 500, screen, critical, mesh), (false, critical));
+        // Startup warmup frames (< 120) give ordinary graphics meshes the full critical wait budget.
+        assert_eq!(select_budget(false, false, true, 0, screen, critical, mesh), (false, critical));
+        assert_eq!(select_budget(false, false, true, 119, screen, critical, mesh), (false, critical));
+        // Gameplay world-mesh PSO (frame >= 120, !screen, !bakes, is_graphics) is capped to mesh budget.
+        assert_eq!(select_budget(false, false, true, 120, screen, critical, mesh), (false, mesh));
+        assert_eq!(select_budget(false, false, true, 5000, screen, critical, mesh), (false, mesh));
+
+        // Mesh budget resolution respects explicit env overrides.
+        assert_eq!(resolve_mesh_budget(Duration::from_millis(500), false, None), Duration::from_millis(16));
+        assert_eq!(resolve_mesh_budget(Duration::from_millis(5), true, None), Duration::from_millis(5));
+        assert_eq!(resolve_mesh_budget(Duration::from_millis(0), true, None), Duration::ZERO);
+        assert_eq!(resolve_mesh_budget(Duration::from_millis(1000), true, None), Duration::from_millis(16));
+        assert_eq!(resolve_mesh_budget(Duration::from_millis(0), true, Some(24)), Duration::from_millis(24));
+    }
+
+    #[test]
+    fn queue_pop_job_distinguishes_requested_from_background_compiles() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (early_p, slow_p, req_p, promoted_p) = (new(), new(), new(), new());
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early_p, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&slow_p, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&promoted_p, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&req_p, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&promoted_p, REQUESTED, false), Some(false));
+
+        let (p1, boost1) = queue.pop_job(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p1, &req_p) && boost1);
+        let (p2, boost2) = queue.pop_job(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p2, &promoted_p) && boost2);
+        let (p3, boost3) = queue.pop_job(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p3, &early_p) && !boost3);
+        let (p4, boost4) = queue.pop_job(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p4, &slow_p) && !boost4);
     }
 }

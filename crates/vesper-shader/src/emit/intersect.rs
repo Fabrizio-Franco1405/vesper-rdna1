@@ -265,7 +265,7 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let boxes = self.bvh_boxes(at, Some(kind), &ray, sort);
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
@@ -300,12 +300,15 @@ impl<'a> Lower<'a> {
     /// Hardware BVH ray-node intersection via AMD D3D12 shader intrinsics
     /// (`AmdExtD3DShaderIntrinsics_IntersectBvhNode`, opcode `0x22`).
     ///
-    /// Translates the guest 64-bit node address to a 64-bit host GPU VA via
-    /// the page VA table (`t`[`super::shader::SLOT_MEMORY_VAS`] in
-    /// `ROOT_CBV_SPACE`), and falls back to software [`Self::bvh_boxes`] /
-    /// [`Self::bvh_triangle`] (recording faults in `SLOT_FAULTS`) for
-    /// unmapped, out-of-directory, partial, unaligned, or page-straddling
-    /// 128-byte box32 nodes.
+    /// Translates the guest 64-bit node address to a 64-bit host GPU VA via a
+    /// per-lane 1-entry 64 KiB page-VA cache backed by the page VA table
+    /// (`t`[`super::shader::SLOT_MEMORY_VAS`] in `ROOT_CBV_SPACE`). Bit 0 of
+    /// `va_lo` (`NEXT_PAGE_CONTIGUOUS`) indicates the next 64 KiB guest page
+    /// lies contiguously at `va + 0x10000`, letting straddling 128-byte
+    /// `BOX32` nodes stay on the hardware path. Unmapped/out-of-directory
+    /// nodes record a fault in `SLOT_FAULTS` and return `NONE`/`MISS` directly;
+    /// only non-contiguous straddling `BOX32` nodes fall back to software
+    /// [`Self::bvh_boxes`] (box32-only).
     #[allow(clippy::too_many_arguments)]
     fn bvh_hw(
         &mut self,
@@ -318,26 +321,38 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         opcode: u8,
     ) -> Vec<V> {
-        use super::super::shader::{MEMORY_PAGES, SLOT_MEMORY_VAS};
+        use super::super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY_VAS};
 
         let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let two = self.s.m.i32(2);
         let i32t = self.s.t.i32;
         let gate = self.begin_guarded(guard);
         let head = self.cur;
-        let (k5, k6, k7) = (self.s.m.i32(5), self.s.m.i32(6), self.s.m.i32(7));
+        let (k3, k4, k5, k6, k7) = (
+            self.s.m.i32(3),
+            self.s.m.i32(4),
+            self.s.m.i32(5),
+            self.s.m.i32(6),
+            self.s.m.i32(7),
+        );
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
         let is_valid = self.s.m.cmp(head, pred::IULT, kind, k6);
         let lookup_block = self.s.m.new_block();
+        let cache_hit_block = self.s.m.new_block();
+        let cache_miss_block = self.s.m.new_block();
+        let check_block = self.s.m.new_block();
         let hw_block = self.s.m.new_block();
-        let sw_block = self.s.m.new_block();
-        let sw_box_block = self.s.m.new_block();
-        let sw_tri_block = self.s.m.new_block();
+        let slow_block = self.s.m.new_block();
+        let fault_block = self.s.m.new_block();
+        let straddle_box32_block = self.s.m.new_block();
         let join = self.s.m.new_block();
         self.s
             .m
             .terminate(head, Term::CondBr(is_valid, lookup_block, join));
 
-        // Look up the 64-bit host GPU VA for this 64 KiB guest page.
+        // Look up the 64-bit host GPU VA for this 64 KiB guest page, checking
+        // the per-lane 1-entry cache first to avoid redundant SRV loads.
         self.cur = lookup_block;
         let lc = lookup_block;
         let (k16, k8) = (self.s.m.i32(16), self.s.m.i32(0xFF));
@@ -350,53 +365,93 @@ impl<'a> Lower<'a> {
             .s
             .op(lc, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
+
+        let cache = self.s.bvh_va_cache();
+        let p_page = self.s.m.element(lc, cache, zero);
+        let cached_page = self.s.m.load(lc, p_page);
+        let cache_hit = self.s.m.cmp(lc, pred::EQ, page, cached_page);
+        self.s
+            .m
+            .terminate(lc, Term::CondBr(cache_hit, cache_hit_block, cache_miss_block));
+
+        // Cache hit: reuse `(cached_va_lo, cached_va_hi)` without touching `SLOT_MEMORY_VAS`.
+        self.cur = cache_hit_block;
+        let hit_p_lo = self.s.m.element(cache_hit_block, cache, one);
+        let hit_p_hi = self.s.m.element(cache_hit_block, cache, two);
+        let hit_va_lo = self.s.m.load(cache_hit_block, hit_p_lo);
+        let hit_va_hi = self.s.m.load(cache_hit_block, hit_p_hi);
+        self.s.m.terminate(cache_hit_block, Term::Br(check_block));
+
+        // Cache miss: load from `SLOT_MEMORY_VAS` and populate the per-lane cache.
+        self.cur = cache_miss_block;
         let vas = self.s.root_srv_handle(SLOT_MEMORY_VAS);
-        let (k3, iu, both, align) = (
-            self.s.m.i32(3),
+        let (iu, both, align) = (
             self.s.m.undef(i32t),
             self.s.m.i8(3),
             self.s.m.i32(4),
         );
-        let va_off = self.s.m.bin(lc, Bin::Shl, page, k3);
+        let va_off = self.s.m.bin(cache_miss_block, Bin::Shl, page, k3);
         let loaded = self.s.op(
-            lc,
+            cache_miss_block,
             "rawBufferLoad.f32",
             Attr::ReadOnly,
             self.s.t.res_ret,
             139,
             &[vas, va_off, iu, both, align],
         );
-        let f_lo = self.s.m.extract(lc, loaded, 0);
-        let va_lo = self.as_int(f_lo);
-        let f_hi = self.s.m.extract(lc, loaded, 1);
-        let va_hi = self.as_int(f_hi);
+        let f_lo = self.s.m.extract(cache_miss_block, loaded, 0);
+        let miss_va_lo = self.as_int(f_lo);
+        let f_hi = self.s.m.extract(cache_miss_block, loaded, 1);
+        let miss_va_hi = self.as_int(f_hi);
+        let miss_p_page = self.s.m.element(cache_miss_block, cache, zero);
+        self.s.m.store(cache_miss_block, miss_p_page, page);
+        let miss_p_lo = self.s.m.element(cache_miss_block, cache, one);
+        self.s.m.store(cache_miss_block, miss_p_lo, miss_va_lo);
+        let miss_p_hi = self.s.m.element(cache_miss_block, cache, two);
+        self.s.m.store(cache_miss_block, miss_p_hi, miss_va_hi);
+        self.s.m.terminate(cache_miss_block, Term::Br(check_block));
 
-        let mask16 = self.s.m.i32(0xFFFF);
-        let within = self.s.m.bin(lc, Bin::And, low, mask16);
-        let max_hi = self.s.m.i32(MEMORY_PAGES >> 16);
-        let in_dir = self.s.m.cmp(lc, pred::IULT, high, max_hi);
-        let va_or = self.s.m.bin(lc, Bin::Or, va_lo, va_hi);
-        let mapped = self.s.m.cmp(lc, pred::NE, va_or, zero);
-        let mask63 = self.s.m.i32(63);
-        let va_or_within = self.s.m.bin(lc, Bin::Or, va_lo, within);
-        let low6 = self.s.m.bin(lc, Bin::And, va_or_within, mask63);
-        let aligned = self.s.m.cmp(lc, pred::EQ, low6, zero);
-        let is_box32 = self.s.m.cmp(lc, pred::EQ, kind, k5);
-        let max_box32 = self.s.m.i32(0xFF80);
-        let max_node64 = self.s.m.i32(0xFFC0);
-        let max_within = self.s.m.select(lc, is_box32, max_box32, max_node64);
-        let fits_in_page = self.s.m.cmp(lc, pred::IULE, within, max_within);
-        let ok0 = self.s.m.bin(lc, Bin::And, mapped, in_dir);
-        let ok1 = self.s.m.bin(lc, Bin::And, aligned, fits_in_page);
-        let use_hw = self.s.m.bin(lc, Bin::And, ok0, ok1);
+        self.cur = check_block;
+        let cc = check_block;
+        let va_lo = self.s.m.phi(cc, i32t);
         self.s
             .m
-            .terminate(lc, Term::CondBr(use_hw, hw_block, sw_block));
+            .set_phi(va_lo, vec![(hit_va_lo, cache_hit_block), (miss_va_lo, cache_miss_block)]);
+        let va_hi = self.s.m.phi(cc, i32t);
+        self.s
+            .m
+            .set_phi(va_hi, vec![(hit_va_hi, cache_hit_block), (miss_va_hi, cache_miss_block)]);
+
+        let mask16 = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(cc, Bin::And, low, mask16);
+        let max_hi = self.s.m.i32(MEMORY_PAGES >> 16);
+        let in_dir = self.s.m.cmp(cc, pred::IULT, high, max_hi);
+        // Bit 0 of `va_lo` is `NEXT_PAGE_CONTIGUOUS`: mask it out of the 64-bit VA
+        // and allow contiguous straddling `BOX32` nodes (`within == 0xFFC0`) on HW.
+        let not1 = self.s.m.i32(!1u32);
+        let va_lo_addr = self.s.m.bin(cc, Bin::And, va_lo, not1);
+        let next_bit = self.s.m.bin(cc, Bin::And, va_lo, one);
+        let next_contig = self.s.m.cmp(cc, pred::NE, next_bit, zero);
+        let va_or = self.s.m.bin(cc, Bin::Or, va_lo_addr, va_hi);
+        let mapped = self.s.m.cmp(cc, pred::NE, va_or, zero);
+        let is_box32 = self.s.m.cmp(cc, pred::EQ, kind, k5);
+        let btrue = self.s.m.bool(true);
+        let not_contig = self.s.m.bin(cc, Bin::Xor, next_contig, btrue);
+        let need_box32_fit = self.s.m.bin(cc, Bin::And, is_box32, not_contig);
+        let max_box32 = self.s.m.i32(0xFF80);
+        let max_node64 = self.s.m.i32(0xFFC0);
+        let max_within = self.s.m.select(cc, need_box32_fit, max_box32, max_node64);
+        let fits_in_page = self.s.m.cmp(cc, pred::IULE, within, max_within);
+        let ok0 = self.s.m.bin(cc, Bin::And, mapped, in_dir);
+        let use_hw = self.s.m.bin(cc, Bin::And, ok0, fits_in_page);
+        self.s
+            .m
+            .terminate(cc, Term::CondBr(use_hw, hw_block, slow_block));
 
         // Hardware BVH4 intersection via AMD's shader-intrinsics magic UAV.
         self.cur = hw_block;
-        let node_lo = self.s.m.bin(hw_block, Bin::Add, va_lo, within);
-        let carry_bit = self.s.m.cmp(hw_block, pred::IULT, node_lo, va_lo);
+        let node_lo = self.s.m.bin(hw_block, Bin::Add, va_lo_addr, within);
+        let carry_bit = self.s.m.cmp(hw_block, pred::IULT, node_lo, va_lo_addr);
         let carry = self.s.m.cast(hw_block, Cast::ZExt, carry_bit, i32t);
         let node_hi = self.s.m.bin(hw_block, Bin::Add, va_hi, carry);
         let k29 = self.s.m.i32(29);
@@ -453,11 +508,50 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(hw_block, Term::Br(join));
 
-        // Software fallback for unmapped, partial, unaligned or page-straddling
-        // nodes (also records missing pages in `SLOT_FAULTS`).
-        self.cur = sw_block;
+        // Split `!use_hw` into `fault_block` (unmapped/out-of-directory) and
+        // `straddle_box32_block` (only non-contiguous straddling `BOX32`).
+        self.s.m.terminate(
+            slow_block,
+            Term::CondBr(ok0, straddle_box32_block, fault_block),
+        );
+
+        // Unmapped or out-of-directory node: record fault (if `in_dir`) and
+        // return `NONE` (box) or `MISS` (triangle) directly with zero SW BVH code.
+        self.cur = fault_block;
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let noting = self.begin_guarded(Some(in_dir));
+        let fc = self.cur;
+        debug_assert!(MEMORY_FAULTS.is_power_of_two());
+        let mask_faults = self.s.m.i32(MEMORY_FAULTS - 1);
+        let f_idx = self.s.m.bin(fc, Bin::And, page, mask_faults);
+        let f_zero = self.s.m.cmp(fc, pred::EQ, f_idx, zero);
+        let f_idx = self.s.m.select(fc, f_zero, one, f_idx);
+        let f_place = self.s.m.bin(fc, Bin::Shl, f_idx, two);
+        let void = self.s.t.void;
+        let mask1 = self.s.m.i8(1);
+        self.s.op(
+            fc,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, f_place, iu, page, iu, iu, iu, mask1, align],
+        );
+        self.end_guarded(noting, &[]);
+        let fault_end = self.cur;
+        let pair = self.s.m.bin(fault_end, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(fault_end, pred::EQ, pair, k4);
+        let none_v = self.s.m.i32(bvh::NONE);
+        let fault_res: [V; 4] = std::array::from_fn(|k| {
+            let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+            self.s.m.select(fault_end, is_box, none_v, miss)
+        });
+        self.s.m.terminate(fault_end, Term::Br(join));
+
+        // Non-contiguous straddling `BOX32` (`kind == 5 && within == 0xFFC0 && !next_contig`):
+        // box32-only software fallback (no triangle test, no box16).
+        self.cur = straddle_box32_block;
         let (handle, byte, sw_mapped) = self.bvh_memory(low, high, None);
-        let sw_head = self.cur;
         let at = NodeAt::Memory {
             handle,
             byte,
@@ -465,20 +559,9 @@ impl<'a> Lower<'a> {
             high,
             mapped: sw_mapped,
         };
-        let k4 = self.s.m.i32(4);
-        let pair = self.s.m.bin(sw_head, Bin::And, pointer, k6);
-        let is_box = self.s.m.cmp(sw_head, pred::EQ, pair, k4);
-        self.s
-            .m
-            .terminate(sw_head, Term::CondBr(is_box, sw_box_block, sw_tri_block));
-        self.cur = sw_box_block;
-        let sw_boxes = self.bvh_boxes(at, kind, ray, sort);
-        let sw_box_end = self.cur;
-        self.s.m.terminate(sw_box_end, Term::Br(join));
-        self.cur = sw_tri_block;
-        let sw_tri = self.bvh_triangle(at, kind, ray);
-        let sw_tri_end = self.cur;
-        self.s.m.terminate(sw_tri_end, Term::Br(join));
+        let straddle_res = self.bvh_boxes(at, None, ray, sort);
+        let straddle_end = self.cur;
+        self.s.m.terminate(straddle_end, Term::Br(join));
 
         self.cur = join;
         let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
@@ -490,8 +573,8 @@ impl<'a> Lower<'a> {
                 vec![
                     (other[k], head),
                     (hw_res[k], hw_block),
-                    (sw_boxes[k], sw_box_end),
-                    (sw_tri[k], sw_tri_end),
+                    (fault_res[k], fault_end),
+                    (straddle_res[k], straddle_end),
                 ],
             );
             results.push((phi, zero));
@@ -522,7 +605,7 @@ impl<'a> Lower<'a> {
             let at = self.s.m.select(c, inside, at, outside);
             return (handle, at, inside);
         }
-        let (handle, byte) = self.memory(low, high, guard, false);
+        let (handle, byte) = self.memory(low, high, guard, false, false);
         let mapped = self.page_there.expect("memory says");
         (handle, byte, mapped)
     }
@@ -598,9 +681,9 @@ impl<'a> Lower<'a> {
         let k8 = self.s.m.int_const(i64t, 8);
         let base = self.s.m.bin(c, Bin::Shl, base, k8);
         let p = self.join64(pointer, pointer_high.unwrap_or(zero));
-        let (k3, k6) = (self.s.m.int_const(i64t, 3), self.s.m.int_const(i64t, 6));
-        let p = self.s.m.bin(c, Bin::LShr, p, k3);
-        let p = self.s.m.bin(c, Bin::Shl, p, k6);
+        let (mask, k3) = (self.s.m.int_const(i64t, !7i64), self.s.m.int_const(i64t, 3));
+        let p = self.s.m.bin(c, Bin::And, p, mask);
+        let p = self.s.m.bin(c, Bin::Shl, p, k3);
         let a = self.s.m.bin(c, Bin::Add, base, p);
         self.s.flags |= flags::INT64;
         self.split64(a)
@@ -608,140 +691,160 @@ impl<'a> Lower<'a> {
 
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
-    fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
+    /// When `kind` is `None`, emits `BOX32`-only (used by `bvh_hw`'s
+    /// non-contiguous page-straddling fallback, with no `BOX16` half path).
+    fn bvh_boxes(&mut self, at: NodeAt, kind: Option<V>, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
         let children = self.bvh_node_words(at, None, 0, 4);
-        let k5 = self.s.m.i32(5);
-        let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
-        let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let join = self.s.m.new_block();
-        self.s
-            .m
-            .terminate(head, Term::CondBr(wide, wide_block, half_block));
-        // 32-bit floats: 24 dwords from byte 16.
-        self.cur = wide_block;
-        let k16 = self.s.m.i32(16);
-        let mut words = self.bvh_node_words(at, None, 16, 12);
-        let (wide_block, wide_last_mapped) = if fast_bvh_on()
-            && let NodeAt::Memory {
-                handle,
-                byte,
-                low,
-                high,
-                mapped,
-            } = at
-        {
-            // A 64-byte aligned BOX32 node straddles a 64 KiB page boundary only
-            // when `(low & 0xFFFF) >= 0xFF90` (`within > 0xFF80`). For the
-            // ~99.9% of nodes inside one page, reuse `(handle, byte + 64)`
-            // directly without a second `SLOT_MEMORY` / `SLOT_FAULTS` lookup.
-            let k_mask = self.s.m.i32(0xFFFF);
-            let k_lim = self.s.m.i32(0xFF90);
-            let within = self.s.m.bin(wide_block, Bin::And, low, k_mask);
-            let same_page = self.s.m.cmp(wide_block, pred::IULT, within, k_lim);
-            let same_blk = self.s.m.new_block();
-            let straddle_blk = self.s.m.new_block();
-            let wide_done = self.s.m.new_block();
+        let (coords, there) = if let Some(kind) = kind {
+            let k5 = self.s.m.i32(5);
+            let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
+            let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
+            let join = self.s.m.new_block();
             self.s
                 .m
-                .terminate(wide_block, Term::CondBr(same_page, same_blk, straddle_blk));
-
-            self.cur = same_blk;
-            let k64 = self.s.m.i32(64);
-            let byte_same = self.s.m.bin(same_blk, Bin::Add, byte, k64);
-            let second_same = NodeAt::Memory {
-                handle,
-                byte: byte_same,
-                low,
-                high,
-                mapped,
-            };
-            let words_same = self.bvh_node_words(second_same, None, 0, 12);
-            self.s.m.terminate(same_blk, Term::Br(wide_done));
-
-            self.cur = straddle_blk;
-            let second_strad = self.bvh_second_half(at);
-            let words_strad = self.bvh_node_words(second_strad, None, 0, 12);
-            let mapped_strad = match second_strad {
-                NodeAt::Memory { mapped, .. } => mapped,
-                NodeAt::Buffer { .. } => mapped,
-            };
-            let strad_end = self.cur;
-            self.s.m.terminate(strad_end, Term::Br(wide_done));
-
-            let i32t = self.s.t.i32;
-            for n in 0..12 {
-                let phi = self.s.m.phi(wide_done, i32t);
+                .terminate(head, Term::CondBr(wide, wide_block, half_block));
+            // 32-bit floats: 24 dwords from byte 16.
+            self.cur = wide_block;
+            let k16 = self.s.m.i32(16);
+            let mut words = self.bvh_node_words(at, None, 16, 12);
+            let (wide_block, wide_last_mapped) = if fast_bvh_on()
+                && let NodeAt::Memory {
+                    handle,
+                    byte,
+                    low,
+                    high,
+                    mapped,
+                } = at
+            {
+                // A 64-byte aligned BOX32 node straddles a 64 KiB page boundary only
+                // when `(low & 0xFFFF) >= 0xFF90` (`within > 0xFF80`). For the
+                // ~99.9% of nodes inside one page, reuse `(handle, byte + 64)`
+                // directly without a second `SLOT_MEMORY` / `SLOT_FAULTS` lookup.
+                let k_mask = self.s.m.i32(0xFFFF);
+                let k_lim = self.s.m.i32(0xFF90);
+                let within = self.s.m.bin(wide_block, Bin::And, low, k_mask);
+                let same_page = self.s.m.cmp(wide_block, pred::IULT, within, k_lim);
+                let same_blk = self.s.m.new_block();
+                let straddle_blk = self.s.m.new_block();
+                let wide_done = self.s.m.new_block();
                 self.s
                     .m
-                    .set_phi(phi, vec![(words_same[n], same_blk), (words_strad[n], strad_end)]);
-                words.push(phi);
+                    .terminate(wide_block, Term::CondBr(same_page, same_blk, straddle_blk));
+
+                self.cur = same_blk;
+                let k64 = self.s.m.i32(64);
+                let byte_same = self.s.m.bin(same_blk, Bin::Add, byte, k64);
+                let second_same = NodeAt::Memory {
+                    handle,
+                    byte: byte_same,
+                    low,
+                    high,
+                    mapped,
+                };
+                let words_same = self.bvh_node_words(second_same, None, 0, 12);
+                self.s.m.terminate(same_blk, Term::Br(wide_done));
+
+                self.cur = straddle_blk;
+                let second_strad = self.bvh_second_half(at);
+                let words_strad = self.bvh_node_words(second_strad, None, 0, 12);
+                let mapped_strad = match second_strad {
+                    NodeAt::Memory { mapped, .. } => mapped,
+                    NodeAt::Buffer { .. } => mapped,
+                };
+                let strad_end = self.cur;
+                self.s.m.terminate(strad_end, Term::Br(wide_done));
+
+                let i32t = self.s.t.i32;
+                for n in 0..12 {
+                    let phi = self.s.m.phi(wide_done, i32t);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(words_same[n], same_blk), (words_strad[n], strad_end)]);
+                    words.push(phi);
+                }
+                let i1t = self.s.m.type_of(mapped);
+                let last_phi = self.s.m.phi(wide_done, i1t);
+                self.s
+                    .m
+                    .set_phi(last_phi, vec![(mapped, same_blk), (mapped_strad, strad_end)]);
+                (wide_done, Some(last_phi))
+            } else {
+                let second = self.bvh_second_half(at);
+                words.extend(self.bvh_node_words(second, None, 0, 12));
+                let last_mapped = match second {
+                    NodeAt::Memory { mapped, .. } => Some(mapped),
+                    NodeAt::Buffer { .. } => None,
+                };
+                (self.cur, last_mapped)
+            };
+            self.cur = wide_block;
+            let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
+            // (The look for the second half goes on in another block.)
+            self.s.m.terminate(wide_block, Term::Br(join));
+            // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
+            // of a dword first.
+            self.cur = half_block;
+            let words = self.bvh_node_words(at, None, 16, 12);
+            let f32t = self.s.t.f32;
+            let mut halves = Vec::with_capacity(24);
+            for n in 0..24 {
+                let mut h = words[n / 2];
+                if n % 2 == 1 {
+                    h = self.s.m.bin(half_block, Bin::LShr, h, k16);
+                }
+                // The conversion reads the low 16 bits.
+                halves.push(self.s.op(
+                    half_block,
+                    "legacyF16ToF32",
+                    Attr::ReadNone,
+                    f32t,
+                    131,
+                    &[h],
+                ));
             }
-            let i1t = self.s.m.type_of(mapped);
-            let last_phi = self.s.m.phi(wide_done, i1t);
-            self.s
-                .m
-                .set_phi(last_phi, vec![(mapped, same_blk), (mapped_strad, strad_end)]);
-            (wide_done, Some(last_phi))
+            self.s.m.terminate(half_block, Term::Br(join));
+            self.cur = join;
+            // A page that is not there reads zeros, which are a child and a box:
+            // no child of it is hit. (The last two boxes of a 128-byte node are in
+            // its second half.)
+            let there = match (at, wide_last_mapped) {
+                (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
+                    let i1t = self.s.m.type_of(first);
+                    let mapped = self.s.m.phi(join, i1t);
+                    self.s
+                        .m
+                        .set_phi(mapped, vec![(last, wide_block), (first, half_block)]);
+                    let both = self.s.m.bin(join, Bin::And, first, mapped);
+                    Some([first, first, both, both])
+                }
+                _ => None,
+            };
+            let mut coords = Vec::with_capacity(24);
+            for n in 0..24 {
+                let phi = self.s.m.phi(join, f32t);
+                self.s
+                    .m
+                    .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
+                coords.push(phi);
+            }
+            (coords, there)
         } else {
+            // BOX32-only straddling path: 12 dwords from first page, 12 from second page.
+            let mut words = self.bvh_node_words(at, None, 16, 12);
             let second = self.bvh_second_half(at);
             words.extend(self.bvh_node_words(second, None, 0, 12));
-            let last_mapped = match second {
-                NodeAt::Memory { mapped, .. } => Some(mapped),
-                NodeAt::Buffer { .. } => None,
+            let c = self.cur;
+            let coords: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
+            let there = match (at, second) {
+                (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+                    let both = self.s.m.bin(c, Bin::And, first, last);
+                    Some([first, first, both, both])
+                }
+                _ => None,
             };
-            (self.cur, last_mapped)
+            (coords, there)
         };
-        self.cur = wide_block;
-        let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
-        // (The look for the second half goes on in another block.)
-        self.s.m.terminate(wide_block, Term::Br(join));
-        // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
-        // of a dword first.
-        self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
-        let f32t = self.s.t.f32;
-        let mut halves = Vec::with_capacity(24);
-        for n in 0..24 {
-            let mut h = words[n / 2];
-            if n % 2 == 1 {
-                h = self.s.m.bin(half_block, Bin::LShr, h, k16);
-            }
-            // The conversion reads the low 16 bits.
-            halves.push(self.s.op(
-                half_block,
-                "legacyF16ToF32",
-                Attr::ReadNone,
-                f32t,
-                131,
-                &[h],
-            ));
-        }
-        self.s.m.terminate(half_block, Term::Br(join));
-        self.cur = join;
-        // A page that is not there reads zeros, which are a child and a box:
-        // no child of it is hit. (The last two boxes of a 128-byte node are in
-        // its second half.)
-        let there = match (at, wide_last_mapped) {
-            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
-                let i1t = self.s.m.type_of(first);
-                let mapped = self.s.m.phi(join, i1t);
-                self.s
-                    .m
-                    .set_phi(mapped, vec![(last, wide_block), (first, half_block)]);
-                let both = self.s.m.bin(join, Bin::And, first, mapped);
-                Some([first, first, both, both])
-            }
-            _ => None,
-        };
-        let mut coords = Vec::with_capacity(24);
-        for n in 0..24 {
-            let phi = self.s.m.phi(join, f32t);
-            self.s
-                .m
-                .set_phi(phi, vec![(floats[n], wide_block), (halves[n], half_block)]);
-            coords.push(phi);
-        }
         // The inverse direction held finite ([`bvh::boxes`]).
         let (most, least) = (
             self.s.m.f32(f32::MAX.to_bits()),
@@ -751,7 +854,7 @@ impl<'a> Lower<'a> {
             let x = self.binary(35, x, least);
             self.binary(36, x, most)
         });
-        let c = join;
+        let c = self.cur;
         let (none, infinity, fzero) = (
             self.s.m.i32(bvh::NONE),
             self.s.m.f32(f32::INFINITY.to_bits()),
@@ -1087,5 +1190,89 @@ mod tests {
         TEST_FAST_BVH.set(prev_fast);
         TEST_NO_HIT.set(prev_miss);
         assert_ne!(fast_shader.dxil, slow_shader.dxil);
+    }
+
+    #[test]
+    fn bvh_hw_page_va_cache_fault_block_and_wave32_validate() {
+        use crate::native::{ResourceType, UsedResource};
+        // Two chained `image_bvh64_intersect_ray` calls so the per-lane 64 KiB
+        // page-VA cache stays live across the second lookup (not folded away).
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (UAV table entry)
+            0xBE98_03FF, 0x0000_0100, // s_mov_b32 s24, 0x100
+            0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+            0xBE9A_03C1, // s_mov_b32 s26, -1
+            0xBE9B_03FF, 0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+            0xF19C_9F07, 0x0006_0D01, 0x0504_0302, 0x0908_0706, 0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], v[1..12], s[24:27]
+            0x7E02_030D, // v_mov_b32 v1, v13 (second node pointer from first hit)
+            0xF19C_9F07, 0x0006_0D01, 0x0504_0302, 0x0908_0706, 0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], v[1..12], s[24:27]
+            0xE070_1000,
+            0x8002_0D00, // buffer_store_dword v13, v0, s[8:11], 0 offen
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 22,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let prev_miss = TEST_NO_HIT.replace(Some(false));
+        let prev_hw = crate::emit::lower::TEST_HW_BVH.replace(Some(0x22));
+        let prev_rdna = crate::emit::lower::TEST_RDNA.replace(Some(crate::emit::rdna::ALL));
+        let mut shader = lower_test_cs(&native);
+        crate::emit::lower::TEST_RDNA.set(prev_rdna);
+        crate::emit::lower::TEST_HW_BVH.set(prev_hw);
+        TEST_NO_HIT.set(prev_miss);
+
+        assert_eq!(
+            shader.wave_size,
+            Some(32),
+            "console Wave32 RT compute shader must emit explicit WaveSize(32) on RDNA"
+        );
+        assert!(shader.root_srvs.contains(&crate::emit::SLOT_MEMORY_VAS));
+        assert!(shader.root_uavs.contains(&crate::emit::SLOT_AMD_EXT));
+        assert!(shader.root_srvs.contains(&crate::emit::SLOT_MEMORY));
+        assert!(shader.root_uavs.contains(&crate::emit::SLOT_FAULTS));
+        let v_path = crate::emit::validator::Validator::default_path();
+        if let Ok(mut v) = crate::emit::validator::Validator::load(v_path.as_deref()) {
+            v.validate(&mut shader.dxil)
+                .expect("chained bvh_hw with live bvh_va_cache DXIL must validate");
+        } else {
+            eprintln!("dxil.dll not found at {v_path:?}");
+        }
     }
 }

@@ -1118,6 +1118,138 @@ fn amd_hw_bvh_matches_the_reference_on_the_gpu() {
     drop(guard);
 }
 
+/// Live GPU test of the chained `bvh_hw` per-lane 64 KiB page-VA cache (hitting
+/// the cached VA on the second intersection without re-reading `SLOT_MEMORY_VAS`)
+/// and the stripped `fault_block` (recording missing pages to `SLOT_FAULTS` with
+/// power-of-two slot masking and returning `bvh::NONE` / `bvh::MISS` directly).
+#[test]
+fn amd_hw_bvh_page_va_cache_and_fault_block_on_gpu() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; skipped");
+        return;
+    };
+    let Some(guard) = super::host::enable_amd_bvh(&host.device) else {
+        eprintln!("AMD IntersectBvhNode extension unavailable; skipped");
+        return;
+    };
+    let _reset = HwBvhReset;
+    super::lower::TEST_HW_BVH.set(Some(guard.opcode));
+
+    // Program with TWO sequential `image_bvh64_intersect_ray` calls so the
+    // per-lane `bvh_va_cache` stays live across both calls and exercises a
+    // cache hit on the second call (and `fault_block` on unmapped pages).
+    let words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF408_0302,
+        0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+        0x3428_0086, // v_lshlrev_b32 v20, 6, v0
+        0xE038_1000,
+        0x8002_0114, // buffer_load_dwordx4 v[1:4], v20, s[8:11], 0 offen
+        0xE038_1010,
+        0x8002_0514, // buffer_load_dwordx4 v[5:8], v20, s[8:11], 0 offen offset:16
+        0xE038_1020,
+        0x8002_0914, // buffer_load_dwordx4 v[9:12], v20, s[8:11], 0 offen offset:32
+        0xBE98_03FF,
+        0x0000_0000, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1 (BOX_SORT)
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF,
+        0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+        // Call 1 (cache miss -> populates `bvh_va_cache`):
+        0xF19C_9F07,
+        0x0006_0D01,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], v[1..12], s[24:27]
+        // Call 2 on the same page (`v1` unchanged -> hits `bvh_va_cache`):
+        0xF19C_9F07,
+        0x0006_0D01,
+        0x0504_0302,
+        0x0908_0706,
+        0x000C_0B0A, // image_bvh64_intersect_ray v[13:16], v[1..12], s[24:27]
+        0x342A_0084, // v_lshlrev_b32 v21, 4, v0
+        0xE078_1000,
+        0x8003_0D15, // buffer_store_dwordx4 v[13:16], v21, s[12:15], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let (shader, _) = build_compute_shader(&native(&words)).expect("chained hw bvh lowers");
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .expect("compute_pipeline with live bvh_va_cache");
+    let ud = hw_user_data(&shader);
+
+    const HW_BASE: u64 = 0x1_0000_0000;
+    const FIRST_PAGE: usize = (HW_BASE >> 16) as usize;
+    let (scene, batches) = scene();
+    // Build a batch with mapped box/tri cases + unmapped box (kind 5) and unmapped tri (kind 0).
+    let mut data = buffer(&scene, &batches[0], HW_BASE + u64::from(NODES));
+    // Overwrite thread 30 with an unmapped BOX32 on page `FIRST_PAGE + 5`,
+    // and thread 31 with an unmapped triangle on page `FIRST_PAGE + 6`.
+    let unmapped_box_ptr = ((HW_BASE + 5 * 0x1_0000) >> 3) | 5;
+    let unmapped_tri_ptr = (HW_BASE + 6 * 0x1_0000) >> 3;
+    let r30 = &mut data[30 * (RECORD / 4) as usize..][..2];
+    (r30[0], r30[1]) = (unmapped_box_ptr as u32, (unmapped_box_ptr >> 32) as u32);
+    let r31 = &mut data[31 * (RECORD / 4) as usize..][..2];
+    (r31[0], r31[1]) = (unmapped_tri_ptr as u32, (unmapped_tri_ptr >> 32) as u32);
+
+    let target_dwords = data.len().next_multiple_of(16_384).max(16_384);
+    data.resize(target_dwords, 0);
+    let roots = vec![
+        (0, Root::Constants(ud)),
+        (
+            1,
+            Root::MemoryVaTable {
+                first_page: FIRST_PAGE,
+                view_index: 0,
+            },
+        ),
+        (2, Root::Uav(1)),
+        (3, Root::Uav(super::MEMORY_FAULTS)),
+        (4, Root::View { srv: true, data: vec![0u32; 64] }),
+    ];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots,
+                views: &[
+                    View::Buffer {
+                        data: &data,
+                        stride: Stride::Raw,
+                    },
+                    View::RawUav(4 * THREADS),
+                    View::RawUav(16),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("chained hw bvh dispatch");
+
+    // Thread 0 (mapped box32) must match the reference after 2nd call hits bvh_va_cache.
+    let want0 = expected(&scene, &batches[0][0], true);
+    assert_eq!(&out[0][0..4], &want0, "mapped box32 mismatch after cache hit");
+    // Thread 30 (unmapped box32) must return [bvh::NONE; 4] via fault_block.
+    assert_eq!(
+        &out[0][30 * 4..30 * 4 + 4],
+        &[bvh::NONE; 4],
+        "unmapped box32 must return NONE"
+    );
+    // Thread 31 (unmapped triangle) must return bvh::MISS via fault_block.
+    assert_eq!(
+        &out[0][31 * 4..31 * 4 + 4],
+        &bvh::MISS.map(f32::to_bits),
+        "unmapped triangle must return MISS"
+    );
+    drop(guard);
+}
+
 /// Standalone GPU throughput benchmark comparing software `image_bvh64_intersect_ray`
 /// against hardware `IntersectBvhNode` (`opcode 0x22`) on a live AMD GPU.
 ///

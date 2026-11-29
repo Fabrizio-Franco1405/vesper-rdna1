@@ -823,12 +823,35 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count == 0 {
         return;
     }
-    let summary = super::summarize_barrier_groups(count, groups);
-    let [w1, w2] = summary.pack_words();
-    front(this).put(
-        BARRIER_GROUPS,
-        &[u64::from(count) | (u64::from(summary.flags) << 32), w1, w2],
+    let mut tex_transitions = Vec::new();
+    let mut buf_barriers = Vec::new();
+    let smart = super::smart_barriers();
+    let summary = super::summarize_barrier_groups_inner(
+        count,
+        groups,
+        smart.then_some(&mut tex_transitions),
+        smart.then_some(&mut buf_barriers),
     );
+    let [w1, w2] = summary.pack_words();
+    let header = u64::from(count) | (u64::from(summary.flags) << 32);
+    let counts = (tex_transitions.len() as u64) | ((buf_barriers.len() as u64) << 32);
+    if tex_transitions.is_empty() && buf_barriers.is_empty() {
+        front(this).put(BARRIER_GROUPS, &[header, w1, w2, 0]);
+    } else {
+        let mut tex_words = Vec::with_capacity(tex_transitions.len() * 2);
+        for &(res, state) in &tex_transitions {
+            tex_words.push(res as u64);
+            tex_words.push(u64::from(state));
+        }
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[header, w1, w2, counts],
+            &[
+                bytes_of(tex_words.as_ptr(), tex_words.len()),
+                bytes_of(buf_barriers.as_ptr(), buf_barriers.len()),
+            ],
+        );
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -968,6 +991,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     if stream.is_empty() {
         return (0, false);
     }
+    #[cfg(windows)]
+    let _batch = crate::descriptor::host::copies_guard();
     // SAFETY: `list` is this recording's uniquely-owned backing `Box<List>`,
     // live for the entire chunk with no concurrent thread mutating it.
     unsafe { super::with_chunk_state_lock(list, || translate_inner(list, stream, left)) }
@@ -1013,11 +1038,50 @@ fn translate_inner(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64,
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::apply_barrier_summary(
-                list,
-                w[0] as u32,
-                super::BarrierSummary::unpack_words((w[0] >> 32) as u8, w[1], w[2]),
-            ),
+            BARRIER_GROUPS => {
+                let summary = super::BarrierSummary::unpack_words((w[0] >> 32) as u8, w[1], w[2]);
+                let counts = w.get(3).copied().unwrap_or(0);
+                let tex_count = counts as u32 as usize;
+                let buf_count = (counts >> 32) as u32 as usize;
+                let tex_end = 4usize.saturating_add(tex_count.saturating_mul(2));
+                let mut tex_inline: [(This, u32); 16] = [(std::ptr::null(), 0); 16];
+                let mut tex_heap = Vec::new();
+                let tex_slice: &[(This, u32)] = if tex_count == 0 || tex_end > w.len() {
+                    &[]
+                } else if tex_count <= tex_inline.len() {
+                    for (k, slot) in tex_inline.iter_mut().enumerate().take(tex_count) {
+                        *slot = (w[4 + k * 2] as This, w[4 + k * 2 + 1] as u32);
+                    }
+                    &tex_inline[..tex_count]
+                } else {
+                    tex_heap.reserve(tex_count);
+                    for k in 0..tex_count {
+                        tex_heap.push((w[4 + k * 2] as This, w[4 + k * 2 + 1] as u32));
+                    }
+                    &tex_heap
+                };
+                let buf_end = tex_end.saturating_add(buf_count.saturating_mul(4));
+                let buf_slice: &[super::ScopedBufferBarrier] =
+                    if buf_count == 0 || buf_end > w.len() {
+                        &[]
+                    } else {
+                        let ptr: *const super::ScopedBufferBarrier = at(w, tex_end, buf_count);
+                        if ptr.is_null() {
+                            &[]
+                        } else {
+                            // SAFETY: `buf_count` `ScopedBufferBarrier` (32 bytes = 4 u64 words,
+                            // 8-byte aligned) written by `barrier_groups` at `w[tex_end..buf_end]`.
+                            unsafe { std::slice::from_raw_parts(ptr, buf_count) }
+                        }
+                    };
+                super::apply_barrier_summary_with_extras(
+                    list,
+                    w[0] as u32,
+                    summary,
+                    tex_slice,
+                    buf_slice,
+                );
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1258,17 +1322,48 @@ mod tests {
         let expected = super::summarize_barrier_groups(1, g.as_ptr().cast());
         assert!(expected.needs_sync());
 
+        let tex = [(0x1234_0000usize as This, 0xc0u32), (0x5678_0000usize as This, 0x800u32)];
+        let scoped = [super::ScopedBufferBarrier {
+            address: 0xdead_beef_0000,
+            size: 0x4000,
+            sync_before: 0x80,
+            sync_after: 0x888,
+            access_before: 0x10,
+            access_after: 0x280,
+        }];
+        let mut tex_words = Vec::with_capacity(tex.len() * 2);
+        for &(res, state) in &tex {
+            tex_words.push(res as u64);
+            tex_words.push(u64::from(state));
+        }
+
         let mut f = Front::default();
         f.recording = Some(Arc::new(Recording::new(0)));
         let [w1, w2] = expected.pack_words();
-        f.put(
+        let counts = (tex.len() as u64) | ((scoped.len() as u64) << 32);
+        f.put_with(
             BARRIER_GROUPS,
-            &[1u64 | (u64::from(expected.flags) << 32), w1, w2],
+            &[1u64 | (u64::from(expected.flags) << 32), w1, w2, counts],
+            &[
+                bytes_of(tex_words.as_ptr(), tex_words.len()),
+                bytes_of(scoped.as_ptr(), scoped.len()),
+            ],
         );
         let words = std::mem::take(&mut f.words);
         assert_eq!(words[0] & 0xffff, BARRIER_GROUPS);
-        let unpacked = super::BarrierSummary::unpack_words((words[1] >> 32) as u8, words[2], words[3]);
+        let w = &words[1..];
+        let unpacked = super::BarrierSummary::unpack_words((w[0] >> 32) as u8, w[1], w[2]);
         assert_eq!(unpacked, expected);
+        let tex_count = w[3] as u32 as usize;
+        let buf_count = (w[3] >> 32) as u32 as usize;
+        assert_eq!((tex_count, buf_count), (2, 1));
+        assert_eq!((w[4] as This, w[5] as u32), tex[0]);
+        assert_eq!((w[6] as This, w[7] as u32), tex[1]);
+        let tex_end = 4 + tex_count * 2;
+        let ptr: *const super::ScopedBufferBarrier = at(w, tex_end, buf_count);
+        // SAFETY: `scoped` was just serialized into `w[tex_end..]`.
+        let decoded_buf = unsafe { std::slice::from_raw_parts(ptr, buf_count) };
+        assert_eq!(decoded_buf, &scoped);
     }
 
     #[test]
