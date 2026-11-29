@@ -6896,11 +6896,6 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
-    // Zero CPU staging to match freshly zero-initialized D3D12 DEFAULT heap memory.
-    // SAFETY: `data` is a live mapping of `len` bytes just created by `shared_buffer`.
-    unsafe { std::ptr::write_bytes(data, 0, len as usize) };
-    let start = data as u64;
     let on_card = if room && BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len).or_else(|| {
             BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
@@ -6914,17 +6909,37 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
     };
     match on_card {
         Some(buffer) => {
-            crate::host::name(&staging, || format!("{label}, the CPU's side"));
+            // When `VESPER_SEND_OWN` is on, dirty ranges are copied into the
+            // upload ring on the CPU, so back the CPU side with plain zeroed
+            // virtual memory instead of pinning gigabytes of D3D12 SHARED GPU memory.
+            let plain = if crate::host::sends_own() { Plain::new(len as usize) } else { None };
+            let (staging, data) = match plain.as_ref() {
+                Some(p) => (None, p.0),
+                None => {
+                    let (staging, data) = match host.shared_buffer(len) {
+                        Some(pair) => pair,
+                        None => {
+                            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                            return None;
+                        }
+                    };
+                    // SAFETY: `data` is a live mapping of `len` bytes just created by `shared_buffer`.
+                    unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+                    crate::host::name(&staging, || format!("{label}, the CPU's side"));
+                    (Some(staging), data)
+                }
+            };
             crate::host::name(&buffer, || label.to_owned());
             WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+            let start = data as u64;
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, data, gpu, start, len);
             shadow.window = true;
             shadow.changes_only.store(true, Ordering::Relaxed);
             shadow.card = Some(Card {
-                staging: Some(staging),
-                plain: None,
+                staging,
+                plain,
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -6936,6 +6951,10 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
             Some(shadow)
         }
         None => {
+            let (staging, data) = host.shared_buffer(len)?;
+            // SAFETY: `data` is a live mapping of `len` bytes just created by `shared_buffer`.
+            unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+            let start = data as u64;
             crate::host::name(&staging, || format!("{label} (host)"));
             // SAFETY: a live buffer.
             let gpu = unsafe { staging.GetGPUVirtualAddress() };

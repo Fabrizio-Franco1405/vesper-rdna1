@@ -66,7 +66,7 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -85,8 +85,30 @@ const PAGE: u64 = 1 << 16;
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
 const PIECE: usize = 4096;
-/// Pages held, at most (3 GiB).
+/// Pages held, at most (default 1.5 GiB via `VESPER_BVH_MAX_MB`; up to 3 GiB).
+/// Keeping BVH arenas bounded below 2 GiB on 16 GB GPUs prevents VRAM exhaustion
+/// (`LOCAL 12.8/13.1 GiB` + PCIe `SHARED` overflow) while reclaiming unmapped and
+/// cold pages so new interiors/areas never hit the hard cap.
 const MOST: usize = 3 << 14;
+
+fn max_pages() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let mb = std::env::var("VESPER_BVH_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1536)
+            .clamp(512, 3072);
+        ((mb << 20) / PAGE) as usize
+    })
+}
+
+/// Frames an arena slot waits in quarantine after being unmapped from the
+/// directory/VA table before reuse so in-flight GPU rays never read overwritten bytes.
+const RETIRE_FRAMES: u64 = 4;
+/// Frames a non-packed page may sit untouched before cold reclamation when
+/// `pages.len()` exceeds 85% of `max_pages()`.
+const COLD_FRAMES: u64 = 300;
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -141,9 +163,11 @@ struct Held {
     copy: usize,
     /// The write-watch asking after which it was last taken (0: never).
     taken: u64,
-    /// The frame it was last looked at in, and the one it came in.
+    /// The frame it was last looked at in, the one it came in, and the last
+    /// frame a dispatch explicitly touched it.
     looked: u64,
     born: u64,
+    used: u64,
     /// Packed structures that have bytes in it, and whether it is held for
     /// them alone.
     owners: u32,
@@ -192,6 +216,9 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    /// Arena slots unmapped from the directory and waiting [`RETIRE_FRAMES`]
+    /// frames before returning to `free`: `(ready_frame, copy, at)`.
+    retiring: VecDeque<(u64, usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Title pages holding small builder-written buffers (e.g. BVH compacted
@@ -302,6 +329,7 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            retiring: VecDeque::new(),
             open: Default::default(),
             small_pages: Default::default(),
             faulted: 0,
@@ -445,6 +473,9 @@ impl Memory {
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
         if self.copy_of(page).is_some() {
+            if let Some(held) = self.pages.get_mut(&page) {
+                held.used = self.frame;
+            }
             return true;
         }
         if !self.possible(page) {
@@ -495,9 +526,13 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        let cap = max_pages().min(MOST);
+        if self.pages.len() >= cap {
+            self.reclaim_for_room(cap);
+        }
+        if self.pages.len() >= cap {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            ONCE.call_once(|| tracing::warn!(cap, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
@@ -512,6 +547,71 @@ impl Memory {
         };
         self.hold(page, at, copy);
         true
+    }
+
+    /// Returns quarantined arena slots whose `RETIRE_FRAMES` GPU flight window
+    /// has elapsed back to `self.free`.
+    fn drain_retiring(&mut self) {
+        let now = self.frame;
+        while let Some(&(ready, copy, at)) = self.retiring.front() {
+            if ready > now {
+                break;
+            }
+            self.retiring.pop_front();
+            self.free.push((copy, at));
+        }
+    }
+
+    /// Unmaps `page` from the directory/VA table and quarantines its arena slot
+    /// for [`RETIRE_FRAMES`] frames before reuse.
+    fn retire_page(&mut self, page: u64) {
+        let Some(held) = self.pages.remove(&page) else {
+            return;
+        };
+        self.clear_dir(page);
+        self.clear_va(page);
+        self.retiring.push_back((self.frame.saturating_add(RETIRE_FRAMES), held.copy, held.at));
+    }
+
+    /// Emergency sweep when `pages.len()` reaches `cap`: reclaims unmapped and
+    /// cold non-packed pages so new interiors/areas never hit the hard cap.
+    fn reclaim_for_room(&mut self, cap: usize) {
+        self.drain_retiring();
+        if self.pages.len() < cap {
+            return;
+        }
+        let frame = self.frame;
+        let target = cap * 85 / 100;
+        let mut to_retire = Vec::new();
+        for (&page, held) in &self.pages {
+            if held.owners > 0 {
+                continue;
+            }
+            let unmapped = !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize);
+            let cold = frame.saturating_sub(held.used) >= COLD_FRAMES;
+            if unmapped || cold {
+                to_retire.push((unmapped, held.used, page));
+            }
+        }
+        // Unmapped pages first, then oldest unused pages.
+        to_retire.sort_unstable_by_key(|&(unmapped, used, _)| (!unmapped, used));
+        let mut freed = 0usize;
+        for (_, _, page) in to_retire {
+            if self.pages.len() <= target {
+                break;
+            }
+            self.retire_page(page);
+            freed += 1;
+        }
+        if freed > 0 {
+            tracing::info!(
+                frame,
+                freed,
+                held = self.pages.len(),
+                cap,
+                "title memory by address: reclaimed unmapped/cold BVH arena pages"
+            );
+        }
     }
 
     /// Another arena's pages, backed directly by `Card::staging` via
@@ -533,7 +633,10 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(
+            page,
+            Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, used: self.frame, owners: 0, theirs: false },
+        );
         self.order.push(page);
         let offset = at as u64 - self.copies[copy].span().0;
         self.set_dir_open(page, copy, offset);
@@ -541,17 +644,14 @@ impl Memory {
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
-    /// given back.
+    /// given back (after [`RETIRE_FRAMES`] quarantine).
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                self.clear_dir(page);
-                self.clear_va(page);
+                self.retire_page(page);
             }
         }
         self.stats.gone += 1;
@@ -566,9 +666,14 @@ impl Memory {
         }
     }
 
-    /// Looks at some of the pages and packed structures again, batching
-    /// contiguous pages into coalesced `watch::writes` queries.
+    /// Looks at some of the pages and packed structures again, reclaiming
+    /// unmapped title pages (and cold non-packed pages above 85% of `max_pages`)
+    /// and batching live pages into coalesced `watch::writes` queries.
     fn look_again(&mut self) {
+        self.drain_retiring();
+        let cap = max_pages().min(MOST);
+        let reclaim_cold = self.pages.len() >= cap * 85 / 100;
+        let frame = self.frame;
         let count = self.order.len().div_ceil(SWEEP);
         let mut batch = Vec::with_capacity(count);
         for _ in 0..count {
@@ -577,7 +682,18 @@ impl Memory {
             }
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
-            if self.pages.contains_key(&page) {
+            if let Some(held) = self.pages.get(&page) {
+                let unowned = held.owners == 0;
+                let unmapped = unowned && !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize);
+                let cold = unowned && reclaim_cold && frame.saturating_sub(held.used) >= COLD_FRAMES;
+                if unmapped || cold {
+                    self.retire_page(page);
+                    self.order.swap_remove(self.sweep);
+                    if self.order.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
                 batch.push(page);
             } else {
                 self.order.swap_remove(self.sweep);
@@ -1227,7 +1343,8 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    let cap = max_pages().min(MOST);
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() + m.retiring.len() < cap && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

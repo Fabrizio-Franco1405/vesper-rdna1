@@ -167,6 +167,7 @@ pub(crate) fn scrub_on() -> bool {
 }
 
 /// Maximum HDR channel value kept by [`scrub_2d`] (`VESPER_HDR_SCRUB_MAX`;
+/// `0` = pure NaN/Inf-only scrubbing with zero clamping of finite values;
 /// default `256.0` preserves sunlit clouds/water glints while stopping runaway whiteouts).
 #[allow(dead_code)]
 fn hdr_cap() -> f32 {
@@ -175,7 +176,7 @@ fn hdr_cap() -> f32 {
         std::env::var("VESPER_HDR_SCRUB_MAX")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(256.0)
     })
 }

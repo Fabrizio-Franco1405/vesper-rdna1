@@ -2101,8 +2101,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
+            // Character skin/decoration bakes (`PS_BakeDecorations`) run once and
+            // permanently bake whatever is uploaded: allow them up to 95% VRAM
+            // budget so faces/arms are never baked black under transient pressure.
+            let pct = if crate::texture::BAKING.get() { 95 } else { room_percent() };
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+                < budget / 100 * pct
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2153,6 +2157,9 @@ pub(crate) fn targets_room_kept() -> u64 {
 #[cfg(windows)]
 pub(crate) fn room_lately() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    if crate::texture::BAKING.get() {
+        return room(crate::host::host().and_then(|h| h.video_memory()));
+    }
     // The tenth of a second of the last asking, counted from 1, and its
     // answer in the lowest bit.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
