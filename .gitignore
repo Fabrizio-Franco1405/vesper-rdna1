@@ -24,6 +24,7 @@
 /extracted/
 /cache/
 /out/
+/telemetry/
 
 # Executables, libraries, symbols
 *.exe

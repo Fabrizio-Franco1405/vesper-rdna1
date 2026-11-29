@@ -16,10 +16,12 @@ for /f "delims==" %%A in ('set VESPER_ 2^>nul') do (
 )
 
 set "ROOT_DIR=%~dp0.."
+for %%I in ("%ROOT_DIR%") do set "ROOT_DIR=%%~fI"
 set "VESPER_EXE=%ROOT_DIR%\target\release\vesper.exe"
 set "AGILITY_DLL=%ROOT_DIR%\target\release\D3D12\D3D12Core.dll"
-set "TITLE_EXE=%~1"
-if "%TITLE_EXE%"=="" set "TITLE_EXE=D:\path\to\your\title.exe"
+set "TELEMETRY_SCRIPT=%ROOT_DIR%\scripts\collect_telemetry.ps1"
+set "TELEMETRY_ROOT=%ROOT_DIR%\telemetry"
+set "LAST_EXE_FILE=%TELEMETRY_ROOT%\.last_title_exe.txt"
 
 if not exist "%VESPER_EXE%" (
     echo ERROR: Missing %VESPER_EXE%
@@ -27,31 +29,50 @@ if not exist "%VESPER_EXE%" (
     pause
     exit /b 1
 )
+if not exist "%AGILITY_DLL%" (
+    echo NOTE: Agility SDK D3D12Core.dll not found at %AGILITY_DLL%; falling back to inbox D3D12.
+)
+
+set "TITLE_EXE=%~1"
+if "%TITLE_EXE%"=="" (
+    if exist "%LAST_EXE_FILE%" (
+        for /f "usebackq delims=" %%E in ("%LAST_EXE_FILE%") do (
+            if not defined TITLE_EXE set "TITLE_EXE=%%E"
+        )
+    )
+)
+if not exist "%TITLE_EXE%" set "TITLE_EXE="
+if "%TITLE_EXE%"=="" (
+    echo.
+    echo Enter full path to your title executable ^(or drag-and-drop it onto scripts\launch.cmd^):
+    set /p "TITLE_EXE=> "
+)
+if defined TITLE_EXE set "TITLE_EXE=%TITLE_EXE:"=%"
 if not exist "%TITLE_EXE%" (
     echo ERROR: Missing title executable: %TITLE_EXE%
     echo Usage: scripts\launch.cmd "D:\path\to\your\title.exe"
     pause
     exit /b 1
 )
-if not exist "%AGILITY_DLL%" (
-    echo NOTE: Agility SDK D3D12Core.dll not found at %AGILITY_DLL%; falling back to inbox D3D12.
-)
+if not exist "%TELEMETRY_ROOT%" mkdir "%TELEMETRY_ROOT%"
+> "%LAST_EXE_FILE%" (echo %TITLE_EXE%)
 
 echo.
 echo ============================================================================
-echo   Vesper v0.9.0-rdna4-gpu-perf (RX 9070 XT / 32 GB RAM Console-Parity)
+echo   Vesper v0.9.0-rdna4-gpu-perf (RX 9070 XT / Console-Parity Dev Build)
 echo   100%% Native Res + RDNA 4 HW BVH4 RT + Agility SDK 1.614.1 + ReBAR Staging
 echo ============================================================================
-echo   [1] Console 1440p + RX 9070 XT HW RT (Borderless): 100%% Native, Zero Cuts [Default]
-echo   [2] Console 1080p + RX 9070 XT HW RT (Borderless): 100%% Native + Full HW RT
-echo   [3] Native 1440p Series X - Non-RT Fast Mode     : 100%% Native, Clean Outdoor Lighting
-echo   [4] Series S Native (Borderless)                 : Lowest RAM Footprint, Zero Clamps
-echo   [5] 1080p Series X + FSR 4.1.2 Quality           : Optional FidelityFX Upscale
+echo   [1] 1440p Native + HW RT + Telemetry + DRED (auto-zips logs)   [Default]
+echo   [2] 1080p Native + HW RT + Telemetry + DRED (auto-zips logs)
+echo   [3] 1440p Native + HW RT (Normal Play - No Telemetry Log)
+echo   [4] 1440p Native Series X - Non-RT Fast Mode + Telemetry
+echo   [5] Series S Native (Lowest RAM) + Telemetry
+echo   [6] 1080p Series X + FSR 4.1.2 Quality + Telemetry
 echo.
 echo   TIP: Enable Windows Developer Mode on Win11 23H2 (auto on 24H2+) for ReBAR GPU Upload Heaps.
 echo   HOTKEYS: ~ Vesper Menu  ^|  F3 Cycle HUD (Basic / Advanced / Off)  ^|  F2 Toggle Mouse Look
 echo.
-choice /C 12345 /N /T 5 /D 1 /M "Select launch mode [1-5] (auto-starts [1] in 5s): "
+choice /C 123456 /N /T 5 /D 1 /M "Select launch mode [1-6] (auto-starts [1] in 5s): "
 set "MODE=%ERRORLEVEL%"
 
 rem --- Core scheduling, command-list threading, enhanced barriers & RX 9070 XT tuning ---
@@ -82,7 +103,7 @@ set "VESPER_VIEW_THREADS=4"
 set "VESPER_UPLOAD_SKIP_CLEAN=1"
 set "VESPER_D3D12_LOW_PRIORITY=0"
 set "VESPER_SUBMIT_FRAMES=2"
-set "VESPER_LIST_POOL_MAX=128"
+set "VESPER_LIST_POOL_MAX=384"
 set "VESPER_MERGE_LISTS=192"
 set "VESPER_COPY_QUEUE=0"
 set "VESPER_PIPELINE_WAIT_ONCE=1"
@@ -97,7 +118,7 @@ set "VESPER_ASK_SPREAD=0"
 set "VESPER_JOIN_PARTS=16"
 set "VESPER_DSTORAGE_IO=direct"
 
-rem --- Memory, ReBAR Staging, In-Place Hot Regions & Anti-Stutter Pacing (16 GB VRAM / 32 GB RAM) ---
+rem --- Memory, ReBAR Staging, In-Place Hot Regions & Anti-Stutter Pacing ---
 set "VESPER_RESIDENCY=1"
 set "VESPER_PRESSURE_PHYSICAL=1"
 set "VESPER_PRESSURE_FREE_MB=1536"
@@ -174,6 +195,10 @@ rem Vesper HUD + interactive ~ Control Center Menu + PC keyboard & mouse mapping
 set "VESPER_PANEL=1"
 set "VESPER_KBM_PC=1"
 
+set "DO_TELEMETRY="
+set "RUN_DIR="
+set "LOG_FILE="
+
 if "%MODE%"=="1" (
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=2560x1440"
@@ -181,6 +206,10 @@ if "%MODE%"=="1" (
     set "VESPER_BVH_BUILDER=1"
     set "VESPER_HW_BVH=1"
     set "VESPER_BVH_NO_HIT=0"
+    set "NO_COLOR=1"
+    set "VESPER_PIX_MARKERS=1"
+    set "VESPER_D3D12_DRED=light"
+    set "DO_TELEMETRY=1"
 ) else if "%MODE%"=="2" (
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=1920x1080"
@@ -188,7 +217,18 @@ if "%MODE%"=="1" (
     set "VESPER_BVH_BUILDER=1"
     set "VESPER_HW_BVH=1"
     set "VESPER_BVH_NO_HIT=0"
+    set "NO_COLOR=1"
+    set "VESPER_PIX_MARKERS=1"
+    set "VESPER_D3D12_DRED=light"
+    set "DO_TELEMETRY=1"
 ) else if "%MODE%"=="3" (
+    set "CONSOLE=series-x"
+    set "VESPER_OUTPUT=2560x1440"
+    set "VESPER_BORDERLESS=1"
+    set "VESPER_BVH_BUILDER=1"
+    set "VESPER_HW_BVH=1"
+    set "VESPER_BVH_NO_HIT=0"
+) else if "%MODE%"=="4" (
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=2560x1440"
     set "VESPER_BORDERLESS=1"
@@ -199,7 +239,11 @@ if "%MODE%"=="1" (
     set "VESPER_AMBIENT_AIR=0.10"
     set "VESPER_AMBIENT_REFLECT=1.0"
     set "VESPER_AMBIENT_FLOOR=0.01"
-) else if "%MODE%"=="4" (
+    set "NO_COLOR=1"
+    set "VESPER_PIX_MARKERS=1"
+    set "VESPER_D3D12_DRED=light"
+    set "DO_TELEMETRY=1"
+) else if "%MODE%"=="5" (
     set "CONSOLE=series-s"
     set "VESPER_OUTPUT="
     set "VESPER_FSR_4K="
@@ -211,7 +255,11 @@ if "%MODE%"=="1" (
     set "VESPER_AMBIENT_AIR=0.10"
     set "VESPER_AMBIENT_REFLECT=1.0"
     set "VESPER_AMBIENT_FLOOR=0.01"
-) else if "%MODE%"=="5" (
+    set "NO_COLOR=1"
+    set "VESPER_PIX_MARKERS=1"
+    set "VESPER_D3D12_DRED=light"
+    set "DO_TELEMETRY=1"
+) else if "%MODE%"=="6" (
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=1920x1080"
     set "VESPER_FSR_4K=quality"
@@ -223,16 +271,46 @@ if "%MODE%"=="1" (
     set "VESPER_AMBIENT_AIR=0.10"
     set "VESPER_AMBIENT_REFLECT=1.0"
     set "VESPER_AMBIENT_FLOOR=0.01"
+    set "NO_COLOR=1"
+    set "VESPER_PIX_MARKERS=1"
+    set "VESPER_D3D12_DRED=light"
+    set "DO_TELEMETRY=1"
+)
+
+if defined DO_TELEMETRY (
+    if exist "%TELEMETRY_SCRIPT%" (
+        for /f "usebackq delims=" %%R in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%TELEMETRY_SCRIPT%" -Init -RootDir "%ROOT_DIR%" -Mode "%MODE%" -Console "%CONSOLE%" -Output "%VESPER_OUTPUT%" -HwBvh "%VESPER_HW_BVH%"`) do set "RUN_DIR=%%R"
+    )
+)
+if defined RUN_DIR (
+    set "LOG_FILE=%RUN_DIR%\drive_telemetry.log"
+    set "VESPER_FRAME_CSV=%RUN_DIR%\drive_frames.csv"
+    set VESPER_ > "%RUN_DIR%\env.txt" 2>nul
 )
 
 echo.
 echo Launching mode %MODE% (--console %CONSOLE%)...
 pushd "%ROOT_DIR%"
-"%VESPER_EXE%" run "%TITLE_EXE%" --execute --console %CONSOLE%
+if defined LOG_FILE (
+    echo Telemetry  : ENABLED ^(auto-zips report on exit^)
+    echo Run folder : %RUN_DIR%
+    "%VESPER_EXE%" run "%TITLE_EXE%" --execute --console %CONSOLE% 2>"%LOG_FILE%"
+) else (
+    "%VESPER_EXE%" run "%TITLE_EXE%" --execute --console %CONSOLE%
+)
 set "EXIT_CODE=%ERRORLEVEL%"
 popd
 
-if not "%EXIT_CODE%"=="0" (
+if defined RUN_DIR (
+    echo.
+    if exist "%TELEMETRY_SCRIPT%" (
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%TELEMETRY_SCRIPT%" -Finalize -RootDir "%ROOT_DIR%" -RunDir "%RUN_DIR%" -ExitCode %EXIT_CODE%
+    ) else (
+        echo Telemetry saved under: %RUN_DIR%
+    )
+    echo.
+    pause
+) else if not "%EXIT_CODE%"=="0" (
     echo.
     echo Runtime exited with code %EXIT_CODE%.
     pause
