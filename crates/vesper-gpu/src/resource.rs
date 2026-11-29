@@ -402,10 +402,21 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`.
+#[cfg(windows)]
+const DEPTH_AND_UNORDERED: u32 = 6;
+
+/// Lock-free check for whether a texture described by `desc` can possibly have
+/// a colour twin ([`twin_texture`] unconditionally returns `None` otherwise).
+#[cfg(windows)]
+fn may_have_twin(desc: &ResourceDesc) -> bool {
+    desc.dimension != BUFFER && desc.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
+}
+
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
-    if this.is_null() {
+    if this.is_null() || !may_have_twin(&resource(this).desc) {
         return None;
     }
     hosted(this, true).and_then(|made| made.1)
@@ -416,7 +427,7 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
+    if this.is_null() || !may_have_twin(&resource(this).desc) {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
@@ -431,7 +442,7 @@ pub(crate) fn twin_resource<'a>(
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
+    if this.is_null() || !may_have_twin(&resource(this).desc) {
         return None;
     }
     let (_, twin) = hosted(this, true)?;
@@ -460,12 +471,11 @@ fn twin_texture(
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
-    const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
     // R32 and R16 typeless: the families of the depth formats of one plane.
     const ONE_PLANE: [u32; 2] = [39, 53];
-    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
+    if !may_have_twin(desc) {
         return None;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1566,8 +1576,8 @@ fn dead_sweep() -> bool {
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1707,7 +1717,7 @@ pub(crate) fn relaxed_alias_target(
     let fmt = pc_format(if view_format != 0 { view_format } else { d.format });
     let (other, o_fmt) = {
         const DEPTH: u32 = 0x2;
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         let other = *targets.get(&address)? as This;
         let o = resource(other);
         let same = one(&o.desc)
@@ -1773,8 +1783,8 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    // Under the table's shared read lock: a texture leaves it under a write lock before it is freed.
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
@@ -2438,6 +2448,89 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 #[cfg(windows)]
 const EMPTY_PRESSURE_SWEEP_COOLDOWN_MS: u64 = 2_000;
 
+/// Phase-1 unmapped cursor window per sweep (capped to keep `walked()` <= 1–2 ms).
+#[cfg(windows)]
+const SWEEP_UNMAPPED_PART: usize = 1024;
+
+/// Maximum unmapped probe candidates collected per sweep for off-lock `VirtualQuery`.
+#[cfg(windows)]
+const SWEEP_MAX_PROBES: usize = 256;
+
+/// Phase-1 live cursor window per sweep unless `VESPER_TEXTURE_SWEEP=whole`.
+#[cfg(windows)]
+const SWEEP_LIVE_PART: usize = 8192;
+
+/// Phase-3 commit batch size per short `walked()` lock acquisition.
+#[cfg(windows)]
+const SWEEP_COMMIT_BATCH: usize = 32;
+
+/// Phase-3 per-candidate commit under a short `walked()` lock:
+/// - Checks `all.contains(&at)` first for lifetime / UAF safety (`Drop for Resource`
+///   removes `at` under `HOSTED` and `TEXTURES` before freeing).
+/// - For unmapped probes (`expected_data = Some(ptr)`), checks `r.data() as usize == ptr`
+///   for ABA safety.
+/// - Uses non-blocking `r.host.made.try_write()` so `vesper-list-*` readers never
+///   stall `walked()`.
+///
+/// Returns the detached `HostTexture` to be retired by the caller **outside** `walked()`.
+#[cfg(windows)]
+fn try_evict_locked(
+    all: &mut std::collections::BTreeSet<usize>,
+    at: usize,
+    expected_data: Option<usize>,
+    need_ms: u64,
+    idle_frames: u64,
+) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    if !all.contains(&at) {
+        return None;
+    }
+    // SAFETY: `at` is verified live in `all` under `walked()`; `Drop for Resource`
+    // removes `at` under this lock before freeing.
+    let r = unsafe { &*(at as *const Resource) };
+    if let Some(exp) = expected_data
+        && r.data() as usize != exp
+    {
+        return None;
+    }
+    let used = r.host.used.load(Relaxed);
+    if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+        return None;
+    }
+    if !crate::host::long_ago(used, need_ms, idle_frames) {
+        return None;
+    }
+    let mut made = match r.host.made.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let idle = made.as_ref().is_some_and(|(host, _)| {
+        crate::host::long_ago(r.host.used.load(Relaxed), need_ms, idle_frames)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1
+    });
+    let gone = if idle {
+        // Under the lock: the next use must not find the staging
+        // state of the texture let go (it says "uploaded").
+        crate::texture::unstage(at as This);
+        r.host.wanted.store(u32::MAX, Relaxed);
+        r.host.used.store(0, Relaxed);
+        r.host.gone.store(true, Relaxed);
+        r.host.has_made.store(false, Release);
+        made.take()
+    } else {
+        None
+    };
+    drop(made);
+    gone.map(|(host, _)| {
+        if hosted_walk() {
+            all.remove(&at);
+        }
+        host
+    })
+}
+
 #[cfg(windows)]
 fn encode_pressure_backoff(until_ms: u64, idle_ms: u64) -> u64 {
     (until_ms << 16) | idle_ms.min(u16::MAX as u64)
@@ -2533,157 +2626,162 @@ pub(crate) fn let_go_idle() {
     }
     let run_live = pressure_needed && !skip_pressure;
     let began = std::time::Instant::now();
-    let mut all = walked();
-    let mut let_go: Vec<usize> = Vec::new();
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut dxgi_bytes = 0;
-    // With a limit, the longest idle first (only when live pressure eviction is needed).
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if run_live && most != u64::MAX {
-        for &at in all.iter() {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
-        by_age.sort_unstable();
-    }
-    // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VESPER_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
+
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VESPER_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if !run_live || most != u64::MAX {
-        0
-    } else if whole || idle_ms < 60_000 {
-        usize::MAX
-    } else {
-        PART
-    };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
-    // Separate bounded round-robin cursor for unmapped placed-texture
-    // reclamation: runs unconditionally on EVERY sweep (including when VRAM
-    // < 80%) and evicts dead unmapped textures BEFORE live textures.
     let pressured_sweep = (most > 0 && most != u64::MAX) || texture_most > 0 || idle_ms < 60_000;
-    let unmapped_part: usize = if pressured_sweep { 2048 } else { 1024 };
-    let max_probes: usize = 512;
     let unmapped_idle_ms: u64 = if pressured_sweep { 5_000 } else { 15_000 };
     static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let mut unmapped_candidates: Vec<usize> = Vec::new();
-    if dead_on {
-        let ufrom = UNMAPPED_FROM.load(Relaxed);
-        let mut ulooked = 0usize;
-        let mut probes = 0usize;
-        let mut next_cursor = 0usize;
-        for &at in all.range(ufrom..).take(unmapped_part) {
-            ulooked += 1;
-            next_cursor = at + 1;
-            // SAFETY: as below, `all` holds the walk lock.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0
-                && fills(&r.desc)
-                && !r.data().is_null()
-                && !crate::texture::host_wrote(at)
-                && crate::host::long_ago(used, unmapped_idle_ms, IDLE_FRAMES)
-            {
-                probes += 1;
-                if !crate::texture::committed(r.data().cast_const(), 1) {
-                    unmapped_candidates.push(at);
-                }
-                if probes >= max_probes {
-                    break;
-                }
-            }
-        }
-        UNMAPPED_FROM.store(if ulooked == unmapped_part || probes >= max_probes { next_cursor } else { 0 }, Relaxed);
-    }
-    for (at, unmapped) in unmapped_candidates
-        .iter()
-        .map(|&at| (at, true))
-        .chain(by_age.iter().map(|&(_, at)| (at, false)))
-        .chain(all.range(from..).take(part).copied().map(|at| (at, false)))
+
+    // Phase 1 — Short snapshot under `walked()` (<= 1–2 ms):
+    // Collect candidate pointers using cheap lock-free checks only; never run
+    // `VirtualQuery`, `sort_unstable()`, blocking `made.write()`, or COM drops
+    // while holding `walked()`.
+    let mut unmapped_probes: Vec<(usize, usize)> = Vec::new();
+    let mut by_age: Vec<(u64, usize)> = Vec::new();
+    let mut live_completed_pass = true;
     {
-        if !unmapped && dxgi_bytes >= most && bytes >= texture_most {
-            break;
+        let all = walked();
+        if dead_on {
+            let ufrom = UNMAPPED_FROM.load(Relaxed);
+            let mut ulooked = 0usize;
+            let mut next_cursor = 0usize;
+            for &at in all.range(ufrom..).take(SWEEP_UNMAPPED_PART) {
+                ulooked += 1;
+                next_cursor = at.saturating_add(1);
+                // SAFETY: `all` holds the walk lock; `Drop for Resource` removes `at` before freeing.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0
+                    && fills(&r.desc)
+                    && !r.data().is_null()
+                    && !crate::texture::host_wrote(at)
+                    && crate::host::long_ago(used, unmapped_idle_ms, IDLE_FRAMES)
+                {
+                    unmapped_probes.push((at, r.data() as usize));
+                    if unmapped_probes.len() >= SWEEP_MAX_PROBES {
+                        break;
+                    }
+                }
+            }
+            UNMAPPED_FROM.store(
+                if ulooked == SWEEP_UNMAPPED_PART || unmapped_probes.len() >= SWEEP_MAX_PROBES {
+                    next_cursor
+                } else {
+                    0
+                },
+                Relaxed,
+            );
         }
-        if !unmapped {
-            looked += 1;
-            if part == PART {
-                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+        if run_live {
+            let live_limit = if whole { usize::MAX } else { SWEEP_LIVE_PART };
+            let from = if whole { 0 } else { FROM.load(Relaxed) };
+            let mut looked = 0usize;
+            let mut next_from = 0usize;
+            for &at in all.range(from..).take(live_limit) {
+                looked += 1;
+                next_from = at.saturating_add(1);
+                // SAFETY: `all` holds the walk lock; `Drop for Resource` removes `at` before freeing.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                if used != 0
+                    && fills(&r.desc)
+                    && !crate::texture::host_wrote(at)
+                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
+            }
+            if !whole {
+                let wrapped = looked < live_limit;
+                live_completed_pass = wrapped;
+                FROM.store(if wrapped { 0 } else { next_from }, Relaxed);
             }
         }
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
-        let r = unsafe { &*(at as *const Resource) };
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
-            continue;
+        // `all` (`walked()`) is dropped here BEFORE Phase 2.
+    }
+
+    // Phase 2 — Unlocked probes & sort (0 ms `walked()` lock):
+    let mut candidates: Vec<(usize, Option<usize>)> =
+        Vec::with_capacity(unmapped_probes.len() + by_age.len());
+    for (at, data_ptr) in unmapped_probes {
+        if !crate::texture::committed(data_ptr as *const u8, 1) {
+            candidates.push((at, Some(data_ptr)));
         }
-        let need_ms = if unmapped { unmapped_idle_ms } else { idle_ms };
-        if !crate::host::long_ago(used, need_ms, IDLE_FRAMES) {
-            continue;
+    }
+    if !by_age.is_empty() {
+        by_age.sort_unstable();
+        for (_, at) in by_age {
+            candidates.push((at, None));
         }
-        let gone = {
-            let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), need_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                r.host.used.store(0, Relaxed);
-                r.host.gone.store(true, Relaxed);
-                r.host.has_made.store(false, Relaxed);
-                made.take()
-            } else {
-                None
+    }
+
+    // Phase 3 — Bounded batch commit (`SWEEP_COMMIT_BATCH = 32` per short `walked()` lock)
+    // + unlocked `crate::host::retire()` outside `walked()`.
+    if !candidates.is_empty() {
+        let mut to_retire_budgeted: Vec<(std::sync::Arc<HostTexture>, RetiringTextureBytes)> =
+            Vec::with_capacity(SWEEP_COMMIT_BATCH);
+        let mut to_retire_plain: Vec<std::sync::Arc<HostTexture>> =
+            Vec::with_capacity(SWEEP_COMMIT_BATCH);
+        let mut done_live = false;
+        for chunk in candidates.chunks(SWEEP_COMMIT_BATCH) {
+            to_retire_budgeted.clear();
+            to_retire_plain.clear();
+            {
+                let mut all = walked();
+                for &(at, expected_data) in chunk {
+                    let unmapped = expected_data.is_some();
+                    if !unmapped && dxgi_bytes >= most && bytes >= texture_most {
+                        done_live = true;
+                        break;
+                    }
+                    let need_ms = if unmapped { unmapped_idle_ms } else { idle_ms };
+                    if let Some(host) =
+                        try_evict_locked(&mut all, at, expected_data, need_ms, IDLE_FRAMES)
+                    {
+                        let backing = host.backing_bytes();
+                        KINDS[2].fetch_add(1, Relaxed);
+                        KINDS[3].fetch_add(backing, Relaxed);
+                        if unmapped {
+                            DEAD_GONE[0].fetch_add(1, Relaxed);
+                            DEAD_GONE[1].fetch_add(backing, Relaxed);
+                        }
+                        went += 1;
+                        bytes += backing;
+                        dxgi_bytes += host.bytes;
+                        if first.is_none() {
+                            first = Some(at);
+                        }
+                        if limit.is_some() {
+                            RETIRING_TEXTURE_BYTES.fetch_add(backing, Relaxed);
+                            // The host copy drops before its pending byte count.
+                            to_retire_budgeted.push((host, RetiringTextureBytes(backing)));
+                        } else {
+                            to_retire_plain.push(host);
+                        }
+                    }
+                }
             }
-        };
-        if let Some((host, _)) = gone {
-            let_go.push(at);
-            let backing = host.backing_bytes();
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(backing, Relaxed);
-            if unmapped {
-                DEAD_GONE[0].fetch_add(1, Relaxed);
-                DEAD_GONE[1].fetch_add(backing, Relaxed);
+            // `all` (`walked()`) is dropped here — retire COM objects off-lock!
+            for item in to_retire_budgeted.drain(..) {
+                crate::host::retire(item);
             }
-            went += 1;
-            bytes += backing;
-            dxgi_bytes += host.bytes;
-            if first.is_none() {
-                first = Some(at);
-            }
-            if limit.is_some() {
-                RETIRING_TEXTURE_BYTES.fetch_add(backing, Relaxed);
-                // The host copy drops before its pending byte count.
-                crate::host::retire((host, RetiringTextureBytes(backing)));
-            } else {
+            for host in to_retire_plain.drain(..) {
                 crate::host::retire(host);
             }
+            if done_live {
+                break;
+            }
         }
     }
-    if hosted_walk() {
-        for at in let_go {
-            all.remove(&at);
-        }
-    }
-    drop(all);
+
     if run_live && most != u64::MAX {
-        let next = if went == 0 {
+        let next = if went == 0 && live_completed_pass {
             encode_pressure_backoff(
                 crate::host::now_ms().saturating_add(EMPTY_PRESSURE_SWEEP_COOLDOWN_MS),
                 idle_ms,
@@ -3402,7 +3500,7 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             TARGETS_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
         }
@@ -3431,7 +3529,7 @@ impl Drop for Resource {
             HOSTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&address);
             HOSTED_NEW.lock().unwrap_or_else(|e| e.into_inner()).retain(|&a| a != address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -5394,5 +5492,132 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn twin_fast_path_skips_lock_for_non_depth_uav_resources() {
+        let mut d = buffer(256);
+        assert!(!may_have_twin(&d));
+        d.flags = DEPTH_AND_UNORDERED;
+        assert!(!may_have_twin(&d), "buffers never have depth twins");
+
+        let mut tex = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert!(!may_have_twin(&tex));
+        tex.flags = 2; // ALLOW_DEPTH_STENCIL only
+        assert!(!may_have_twin(&tex));
+        tex.flags = 4; // ALLOW_UNORDERED_ACCESS only
+        assert!(!may_have_twin(&tex));
+        tex.flags = 1 | 4; // ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS
+        assert!(!may_have_twin(&tex));
+        tex.flags = DEPTH_AND_UNORDERED; // ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+        assert!(may_have_twin(&tex));
+
+        // Create a real plain 2D texture and hold its `made.write()` lock on
+        // the current thread: if `twin*()` attempted to lock `made`, this
+        // would self-deadlock immediately.
+        let null = std::ptr::null();
+        let mut res = null;
+        tex.flags = 0;
+        let hr = create_committed(
+            null,
+            &PROPERTIES,
+            0,
+            &tex,
+            0,
+            null.cast(),
+            &RESOURCE_IIDS[0],
+            &mut res,
+        );
+        assert_eq!(hr, S_OK);
+        let r = resource(res);
+        let _write_guard = r.host.made.write().unwrap();
+        assert!(twin(res).is_none());
+        assert!(twin_resource(res).is_none());
+        assert!(twin_plane_resource(res).is_none());
+        drop(_write_guard);
+        assert_eq!(slot::<Release>(res, 0x10)(res), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn three_phase_sweep_uaf_aba_and_nonblocking_try_write() {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        assert_eq!(SWEEP_UNMAPPED_PART, 1024);
+        assert_eq!(SWEEP_MAX_PROBES, 256);
+        assert_eq!(SWEEP_COMMIT_BATCH, 32);
+
+        // 1. UAF safety: an address absent from `all` is skipped before any dereference.
+        let mut set = BTreeSet::new();
+        assert!(try_evict_locked(&mut set, 0xDEAD_BEEF, None, 0, 0).is_none());
+        assert!(try_evict_locked(&mut set, 0xDEAD_BEEF, Some(0x1234), 0, 0).is_none());
+
+        // 2. Create a real texture, mark it old, and verify ABA mismatch &
+        //    non-blocking `try_write()` when a reader holds `r.host.made.read()`.
+        let null = std::ptr::null();
+        let mut res = null;
+        let tex = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 32,
+            height: 32,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let hr = create_committed(
+            null,
+            &PROPERTIES,
+            0,
+            &tex,
+            0,
+            null.cast(),
+            &RESOURCE_IIDS[0],
+            &mut res,
+        );
+        assert_eq!(hr, S_OK);
+        let at = res as usize;
+        let r = resource(res);
+        // Set a very old non-zero moment (frame 0, ms 1).
+        r.host.used.store(1, Relaxed);
+        set.insert(at);
+
+        // ABA mismatch: expected data pointer differs -> skipped immediately.
+        let wrong_data = (r.data() as usize).wrapping_add(0x1000);
+        assert!(try_evict_locked(&mut set, at, Some(wrong_data), 0, 0).is_none());
+        assert!(set.contains(&at));
+
+        // Reader holds `r.host.made.read()` -> `try_write()` returns WouldBlock
+        // immediately instead of blocking `walked()`.
+        let _reader = r.host.made.read().unwrap();
+        assert!(try_evict_locked(&mut set, at, Some(r.data() as usize), 0, 0).is_none());
+        assert!(try_evict_locked(&mut set, at, None, 0, 0).is_none());
+        drop(_reader);
+
+        // TARGETS_AT supports concurrent shared readers without blocking.
+        let r1 = TARGETS_AT.read().unwrap();
+        let r2 = TARGETS_AT.read().unwrap();
+        let _ = (r1.len(), r2.len());
+        drop((r1, r2));
+
+        assert_eq!(slot::<Release>(res, 0x10)(res), 0);
     }
 }

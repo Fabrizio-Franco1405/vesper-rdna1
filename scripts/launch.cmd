@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Vesper v0.7.0-lossless-30fps - Windows x64 DX12 Runtime Launcher
+title Vesper v0.7.5-clean-stutter-fix - Windows x64 DX12 Runtime Launcher
 
 rem Run as your normal Windows user (not Administrator) so GPU shader caches stay consistent.
 
@@ -39,7 +39,7 @@ if not exist "%AGILITY_DLL%" (
 
 echo.
 echo ============================================================================
-echo   Vesper v0.7.0-lossless-30fps (RX 9070 XT / 32 GB RAM Console-Parity)
+echo   Vesper v0.7.5-clean-stutter-fix (RX 9070 XT / 32 GB RAM Console-Parity)
 echo   100%% Native Res + RDNA 4 HW BVH4 RT + Agility SDK 1.614.1 + ReBAR Staging
 echo ============================================================================
 echo   [1] Console 1440p + RX 9070 XT HW RT (Borderless): 100%% Native, Zero Cuts [Default]
@@ -83,10 +83,11 @@ set "VESPER_UPLOAD_SKIP_CLEAN=1"
 set "VESPER_D3D12_LOW_PRIORITY=0"
 set "VESPER_SUBMIT_FRAMES=2"
 set "VESPER_LIST_POOL_MAX=128"
-set "VESPER_MERGE_LISTS=96"
+set "VESPER_MERGE_LISTS=192"
 set "VESPER_COPY_QUEUE=0"
 set "VESPER_PIPELINE_WAIT_ONCE=1"
 set "VESPER_PIPELINE_MESH_WAIT_MS=16"
+set "VESPER_LIBRARY_STORE_LATER=1"
 set "VESPER_PIPELINE_WORKERS=4"
 set "VESPER_PIPELINE_LOWEST=1"
 set "VESPER_LIST_THREADS=8"

@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -409,6 +409,97 @@ struct Library {
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
+    /// Newly compiled PSOs deferred while a save holds `saving.write()`,
+    /// drained under `saving.write()` by [`drain_pending`].
+    /// Strict lock order: `saving` -> `pending` (never reverse).
+    pending: Mutex<Vec<(HSTRING, ID3D12PipelineState)>>,
+}
+
+/// Whether newly compiled PSOs defer `StorePipeline` into `Library::pending`
+/// when `save()` holds `saving.write()`, instead of blocking PSO return behind
+/// a multi-second library serialization (`VESPER_LIBRARY_STORE_LATER=0` reverts
+/// to blocking `saving.read()`).
+fn store_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
+}
+
+/// Runs `store_now` under `saving.read()` (incrementing `added` on `true`), or
+/// when `defer` is enabled and `saving` is write-locked, queues `make_pending()`
+/// into `pending` and returns immediately without blocking. Returns `true` if
+/// deferred.
+fn store_or_defer<T>(
+    saving: &RwLock<()>,
+    pending: &Mutex<Vec<T>>,
+    added: &AtomicU64,
+    defer: bool,
+    make_pending: impl FnOnce() -> T,
+    store_now: impl FnOnce() -> bool,
+) -> bool {
+    if defer {
+        match saving.try_read() {
+            Ok(_stores) => {
+                if store_now() {
+                    added.fetch_add(1, Ordering::Relaxed);
+                }
+                false
+            }
+            Err(TryLockError::Poisoned(e)) => {
+                let _stores = e.into_inner();
+                if store_now() {
+                    added.fetch_add(1, Ordering::Relaxed);
+                }
+                false
+            }
+            Err(TryLockError::WouldBlock) => {
+                pending.lock().unwrap_or_else(|e| e.into_inner()).push(make_pending());
+                true
+            }
+        }
+    } else {
+        let _stores = saving.read().unwrap_or_else(|e| e.into_inner());
+        if store_now() {
+            added.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+}
+
+/// Swaps out all deferred items from `pending` (releasing the `pending` lock
+/// before invoking `store_batch`) and adds the stored count to `added`.
+/// Caller MUST hold `saving.write()`.
+fn drain_pending_with<T>(
+    pending: &Mutex<Vec<T>>,
+    added: &AtomicU64,
+    store_batch: impl FnOnce(Vec<T>) -> u64,
+) -> u64 {
+    let batch = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+    if batch.is_empty() {
+        return 0;
+    }
+    let stored = store_batch(batch);
+    if stored > 0 {
+        added.fetch_add(stored, Ordering::Relaxed);
+    }
+    stored
+}
+
+/// Stores any PSOs queued in `library.pending` while a save held `saving.write()`.
+/// Caller MUST hold `library.saving.write()`.
+fn drain_pending(library: &Library) {
+    drain_pending_with(&library.pending, &library.added, |batch| {
+        let _all = one_call();
+        let _call = call("store", "deferred pipelines");
+        let mut stored = 0u64;
+        for (wide, pso) in batch {
+            // SAFETY: caller holds `library.saving.write()` and `pso` is a live
+            // pipeline; a name already stored is refused, leaving the library as it was.
+            if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+                stored += 1;
+            }
+        }
+        stored
+    });
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
@@ -486,6 +577,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     _blob: blob,
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
+                    pending: Mutex::new(Vec::new()),
                 });
             }
             Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
@@ -502,6 +594,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         _blob: Blob::None,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
+        pending: Mutex::new(Vec::new()),
     })
 }
 
@@ -569,14 +662,23 @@ pub(crate) fn pipeline(
         )
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    storing.next("pipeline: store a PSO in the driver library");
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    let deferred = store_or_defer(
+        &library.saving,
+        &library.pending,
+        &library.added,
+        store_later(),
+        || (wide.clone(), pso.clone()),
+        || {
+            let _all = one_call();
+            let _call = call("store", name);
+            storing.next("pipeline: store a PSO in the driver library");
+            // SAFETY: a live pipeline; a name already stored (a description that
+            // differs) is refused, which leaves the library as it was.
+            unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok()
+        },
+    );
+    if deferred {
+        storing.next("pipeline: deferred PSO store while library save runs");
     }
     Ok(pso)
 }
@@ -605,16 +707,18 @@ pub(crate) fn save(now: bool) {
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
     let bytes = {
-        let _all = one_call();
         // No store between asking the size and writing; loads go on.
+        // Strict lock order: `saving` -> `pending` / `one_call`.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+        drain_pending(library);
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;
         }
-        if added == 0 {
+        let written = if added == 0 {
             0
         } else {
+            let _all = one_call();
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
@@ -622,12 +726,18 @@ pub(crate) fn save(now: bool) {
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
+                drop(_all);
+                drain_pending(library);
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             size
-        }
+        };
+        // Store any PSOs queued while `serialise()` ran so they enter the live
+        // library immediately and increment `library.added` for the next save.
+        drain_pending(library);
+        written
     };
     // Through `used`: a process that asked for none yet (`vesper shaders`)
     // must not write the earlier runs' list over with nothing.
@@ -944,5 +1054,103 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn store_later_queues_without_blocking_while_save_holds_write_lock() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let saving = Arc::new(RwLock::new(()));
+        let pending: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let added = Arc::new(AtomicU64::new(0));
+        let stored_immediately = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        // Uncontended path stores immediately without touching `pending`.
+        let deferred = store_or_defer(
+            &saving,
+            &pending,
+            &added,
+            true,
+            || "never".to_owned(),
+            || {
+                stored_immediately.lock().unwrap().push("pso-0".to_owned());
+                true
+            },
+        );
+        assert!(!deferred);
+        assert_eq!(added.load(Ordering::Relaxed), 1);
+        assert!(pending.lock().unwrap().is_empty());
+
+        // Hold `saving.write()` (simulating a multi-second `serialise()`), and
+        // verify another thread defers into `pending` immediately without blocking.
+        let write_guard = saving.write().unwrap();
+        let (s2, p2, a2) = (Arc::clone(&saving), Arc::clone(&pending), Arc::clone(&added));
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut deferred_count = 0usize;
+            for i in 1..=3 {
+                let name = format!("pso-{i}");
+                let was_deferred = store_or_defer(
+                    &s2,
+                    &p2,
+                    &a2,
+                    true,
+                    || name.clone(),
+                    || panic!("must not call store_now while saving.write() is held"),
+                );
+                if was_deferred {
+                    deferred_count += 1;
+                }
+            }
+            (deferred_count, start.elapsed())
+        });
+        let (deferred_count, elapsed) = handle.join().unwrap();
+        assert_eq!(deferred_count, 3);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "deferred store blocked while write lock was held: {elapsed:?}"
+        );
+        assert_eq!(added.load(Ordering::Relaxed), 1);
+        assert_eq!(pending.lock().unwrap().len(), 3);
+
+        // Simulate `save()` completing `serialise()` (resetting `added` to 0)
+        // and draining `pending` while still holding `saving.write()`.
+        added.store(0, Ordering::Relaxed);
+        let mut drained = Vec::new();
+        let count = drain_pending_with(&pending, &added, |batch| {
+            let mut ok = 0u64;
+            for name in batch {
+                // Only `pso-1` and `pso-3` succeed; `pso-2` simulates a refused duplicate.
+                if name != "pso-2" {
+                    drained.push(name);
+                    ok += 1;
+                }
+            }
+            ok
+        });
+        drop(write_guard);
+
+        assert_eq!(count, 2);
+        assert_eq!(drained, vec!["pso-1", "pso-3"]);
+        // Drained PSOs increment `added` so the next/shutdown save persists them.
+        assert_eq!(added.load(Ordering::Relaxed), 2);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drain_pending_before_save_counts_items_into_added() {
+        let saving = RwLock::new(());
+        let pending: Mutex<Vec<&'static str>> = Mutex::new(vec!["pre-1", "pre-2"]);
+        let added = AtomicU64::new(0);
+
+        let _alone = saving.write().unwrap();
+        let drained = drain_pending_with(&pending, &added, |batch| batch.len() as u64);
+        assert_eq!(drained, 2);
+        assert_eq!(added.load(Ordering::Relaxed), 2);
+        assert!(pending.lock().unwrap().is_empty());
+        // Second drain with nothing queued is a no-op.
+        assert_eq!(drain_pending_with(&pending, &added, |_| 99), 0);
+        assert_eq!(added.load(Ordering::Relaxed), 2);
     }
 }

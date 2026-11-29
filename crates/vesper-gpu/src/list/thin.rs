@@ -37,12 +37,24 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
-/// Keep room for the old pool's usual 1,024 chunks, with a byte ceiling
-/// for buffers that grew while they were recording.
-const MAX_SPARE_CHUNKS: usize = 1024;
-const MAX_SPARE_WORDS: usize = (16 * 1024 * 1024) / size_of::<u64>();
+/// Default words after which a stream is handed to the translating threads
+/// (`VESPER_THIN_CHUNK`, default `4096`).
+const CHUNK: usize = 4096;
+/// Keep room for spare chunks, with a byte ceiling for buffers that grew while
+/// they were recording.
+const MAX_SPARE_CHUNKS: usize = 512;
+const MAX_SPARE_WORDS: usize = (32 * 1024 * 1024) / size_of::<u64>();
+
+/// Configured chunk size in `u64` words (`VESPER_THIN_CHUNK`, default [`CHUNK`]).
+fn chunk_words() -> usize {
+    static WORDS: OnceLock<usize> = OnceLock::new();
+    *WORDS.get_or_init(|| {
+        std::env::var("VESPER_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(CHUNK, |n| n.clamp(64, 65536))
+    })
+}
 
 /// Whether list calls are only written down (`VESPER_PARALLEL_LISTS=1`; needs the line
 /// of submissions, which it turns on).
@@ -189,7 +201,7 @@ impl Front {
         self.words.extend_from_slice(args);
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -214,7 +226,7 @@ impl Front {
         self.words[at] = op | len << 16;
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= chunk_words() {
             self.hand_over();
         }
     }
@@ -224,7 +236,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = held(&WORDS).take().unwrap_or_else(|| Vec::with_capacity(chunk_words() + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -271,7 +283,7 @@ impl SpareWords {
     fn give(&mut self, mut words: Vec<u64>) {
         let capacity = words.capacity();
         if self.chunks.len() < MAX_SPARE_CHUNKS
-            && capacity <= 16 * CHUNK
+            && capacity <= 16 * chunk_words()
             && capacity <= MAX_SPARE_WORDS - self.capacity
         {
             words.clear();
