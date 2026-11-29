@@ -22,6 +22,7 @@ pub(crate) mod config;
 pub(crate) mod gpu_detile;
 mod heat;
 pub(crate) mod reaper;
+pub(crate) mod telemetry;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -6745,7 +6746,10 @@ impl Host {
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             let t_ask = std::time::Instant::now();
-            crate::watch::ask_once(&ranges);
+            {
+                let _pix = telemetry::pix_scope(0xff_33_99_ff, c"vesper:ask_once");
+                crate::watch::ask_once(&ranges);
+            }
             PREP_SPLIT_US[0].fetch_add(t_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             split.part(0);
@@ -6778,10 +6782,13 @@ impl Host {
         place::forward_fills(runs, &air);
         stage.next("submit: refreshes ahead of writes");
         let t_front = std::time::Instant::now();
-        if refresh_front() {
-            batch.refresh_front(runs, &parts);
-        } else if ahead_of_writes() {
-            batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+        {
+            let _pix = telemetry::pix_scope(0xff_33_cc_66, c"vesper:front");
+            if refresh_front() {
+                batch.refresh_front(runs, &parts);
+            } else if ahead_of_writes() {
+                batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            }
         }
         PREP_SPLIT_US[1].fetch_add(t_front.elapsed().as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the lists' steps");
@@ -6850,13 +6857,19 @@ impl Host {
             #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
             for (_run, list) in runs.iter().enumerate() {
                 let t0 = std::time::Instant::now();
-                let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+                let uploads = {
+                    let _pix = telemetry::pix_scope(0xff_ff_aa_33, c"vesper:deferred");
+                    list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)))
+                };
                 let t1 = std::time::Instant::now();
                 deferred_us += (t1 - t0).as_micros() as u64;
-                if let Some(prelude) = list.prelude(&uploads) {
-                    #[cfg(feature = "diagnostics")]
-                    marks.push((lists.len(), crate::copystat::Timed::Prelude));
-                    lists.push(Some(prelude));
+                {
+                    let _pix = telemetry::pix_scope(0xff_aa_66_ff, c"vesper:prelude");
+                    if let Some(prelude) = list.prelude(&uploads) {
+                        #[cfg(feature = "diagnostics")]
+                        marks.push((lists.len(), crate::copystat::Timed::Prelude));
+                        lists.push(Some(prelude));
+                    }
                 }
                 prelude_us += t1.elapsed().as_micros() as u64;
                 #[cfg(feature = "diagnostics")]
@@ -7009,7 +7022,9 @@ impl Host {
                 }
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            telemetry::add_frame_prep_us(prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -7106,7 +7121,9 @@ impl Host {
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        telemetry::add_frame_prep_us(prep_us);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -10650,6 +10667,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        telemetry::record_frame(crate::draw::drawn());
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "vesper_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -10781,6 +10799,7 @@ impl Meter {
             if !five {
                 return;
             }
+                telemetry::os_health_line();
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

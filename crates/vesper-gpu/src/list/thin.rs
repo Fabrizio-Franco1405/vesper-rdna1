@@ -1012,6 +1012,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
 
 #[cfg_attr(test, allow(dead_code))]
 fn translate_inner(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let _pix = crate::host::telemetry::pix_scope(0xff_33_cc_ff, c"vesper:list::thin");
     let (mut i, mut calls, mut closed) = (0, 0u64, false);
     let mut skip = left();
     while i < stream.len() {

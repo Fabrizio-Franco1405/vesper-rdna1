@@ -480,6 +480,7 @@ fn source_offsets(base_offset: u64, rel_offset: u64, source_gpu_va: u64, from_bo
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+    let _pix = crate::host::telemetry::pix_scope(0xff_ff_55_00, c"vesper:SEND_OWN");
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside

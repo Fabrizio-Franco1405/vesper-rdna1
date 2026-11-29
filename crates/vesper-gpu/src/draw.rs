@@ -3428,7 +3428,7 @@ impl State {
         let (per_frame, span) = if catchup && on_time >= 1024 && !pressured {
             (
                 per_frame.saturating_add(per_frame / 2),
-                span.saturating_add(span / 2).min(std::time::Duration::from_millis(16)),
+                span.saturating_add(span / 2).min(std::time::Duration::from_millis(6)),
             )
         } else {
             (per_frame, span)

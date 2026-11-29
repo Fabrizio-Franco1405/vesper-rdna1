@@ -2617,9 +2617,11 @@ struct Guards {
     /// when something was there again: never guarded, copied every time.
     foreign: BTreeSet<usize>,
     /// Blocks (first, past the last) the kernel writes now
-    /// ([`kernel_writing`]). Not in the sets above, and left as they are by
-    /// [`guard`], which reports them written.
+    /// ([`kernel_writing`]), and blocks the runtime has unmapped in a change
+    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
+    /// left as they are by [`guard`], which reports them written.
     kernel: Vec<(usize, usize)>,
+    changing: Vec<(usize, usize)>,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
@@ -2629,44 +2631,6 @@ struct Guards {
     /// is ([`hot_rest`]). Behind a lock of its own: faults note in it holding
     /// [`GUARDS`] shared.
     opened: Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>,
-}
-
-/// Blocks the runtime is currently unmapping/remapping inside a [`Remapping`]
-/// guard. Kept outside [`GUARDS`] so [`title_memory_unmapping`],
-/// [`title_memory_remapped`], and [`Remapping::drop`] do not need the exclusive
-/// [`GUARDS`] write lock on every 64 KiB page during open-world streaming.
-static CHANGING_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-/// Fast-path flag (`SeqCst` paired with `BUSY` claims) so [`Guards::left_alone`]
-/// avoids locking [`CHANGING_RANGES`] when no remapping has recorded ranges.
-static CHANGING_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn changing_push(first: usize, last: usize) {
-    if first >= last {
-        return;
-    }
-    let mut ranges = CHANGING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    match ranges.last_mut() {
-        Some(before) if before.1 == first => before.1 = last,
-        _ => ranges.push((first, last)),
-    }
-    CHANGING_NONEMPTY.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
-fn changing_clear() {
-    let mut ranges = CHANGING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    ranges.clear();
-    CHANGING_NONEMPTY.store(false, std::sync::atomic::Ordering::SeqCst);
-}
-
-fn changing_contains(block: usize) -> bool {
-    if !CHANGING_NONEMPTY.load(std::sync::atomic::Ordering::SeqCst) {
-        return false;
-    }
-    CHANGING_RANGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(first, last)| (first..last).contains(&block))
 }
 
 /// When a write fault opened a block, and how often it had been written again
@@ -2724,8 +2688,7 @@ impl Opened {
 
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().any(|&(first, last)| (first..last).contains(&block))
-            || changing_contains(block)
+        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2779,6 +2742,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     held: Blocks::new(),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
+    changing: Vec::new(),
     aliased: Blocks::new(),
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
 });
@@ -3223,10 +3187,6 @@ fn protect_claimed(g: &Guards, from: usize, to: usize) {
         let mut start = None;
         for block in chunk_start..chunk_end {
             if claims.try_one(block) {
-                // Re-check after `BUSY.try_set` (`SeqCst`) so any concurrent
-                // `title_memory_unmapping`/`title_memory_remapped` that pushed
-                // into `CHANGING_RANGES` before seeing `BUSY` is guaranteed to
-                // be observed here.
                 if g.left_alone(block) || g.protected.contains(block) {
                     if let Some(s) = start.take() {
                         protect_run(g, s, block, &mut claims);
@@ -3246,6 +3206,7 @@ fn protect_claimed(g: &Guards, from: usize, to: usize) {
 }
 
 fn protect_run(g: &Guards, from: usize, to: usize, claims: &mut Claims) {
+    let _pix = crate::host::telemetry::pix_scope(0xff_e0_50_50, c"vesper:VirtualProtect");
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
     protect_here(g, from, to);
@@ -3870,13 +3831,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
-    if CHANGING.get().0 {
-        CHANGING.set((true, true));
-        for &other in &others {
-            changing_push(other / BLOCK, other / BLOCK + 1);
-        }
-    }
-    let g = guards();
+    let mut g = guards();
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
@@ -3886,6 +3841,10 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     open(&g, at, at.saturating_add(len));
     for other in others {
         open(&g, other, other + BLOCK);
+        if CHANGING.get().0 {
+            CHANGING.set((true, true));
+            g.changing.push((other / BLOCK, other / BLOCK + 1));
+        }
     }
 }
 
@@ -3912,7 +3871,7 @@ impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
-            changing_clear();
+            guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -4104,15 +4063,6 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     invalidate_reservations(at, len);
     crate::texback::remapped(at, len);
-    if CHANGING.get().0 && len != 0 {
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        CHANGING.set((true, true));
-        changing_push(first, last);
-        if let Some(g) = title_memory_changed_if_noted(at, len) {
-            open(&g, at, at.saturating_add(len));
-        }
-        return;
-    }
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -4125,19 +4075,15 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     invalidate_reservations(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let in_remapping = CHANGING.get().0;
-    if in_remapping && len != 0 {
+    let mut g = title_memory_changed(at, len);
+    if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
-        changing_push(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        match g.changing.last_mut() {
+            Some(before) if before.1 == first => before.1 = last,
+            _ => g.changing.push((first, last)),
+        }
     }
-    let g = if in_remapping {
-        let Some(g) = title_memory_changed_if_noted(at, len) else {
-            return;
-        };
-        g
-    } else {
-        title_memory_changed(at, len)
-    };
     let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.protected.remove(block);
@@ -4229,38 +4175,6 @@ fn forget_views(first: usize, last: usize) {
     }
 }
 
-/// Fast path of [`title_memory_changed`] for callers inside a [`Remapping`]
-/// whose range is already in [`CHANGING_RANGES`]: checks under [`guards_shared`]
-/// and `BUSY`/`PROTECTED` whether any block in `[at, at + len)` is noted or
-/// currently claimed, skipping the exclusive [`GUARDS`] write lock when none is.
-fn title_memory_changed_if_noted(at: usize, len: usize) -> Option<std::sync::RwLockWriteGuard<'static, Guards>> {
-    // A placed texture there arrives, goes or changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
-    // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
-    // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
-    if len == 0 {
-        return None;
-    }
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    {
-        let gs = guards_shared();
-        let any = PROTECTED.any(first, last)
-            || BUSY.any(first, last)
-            || gs.protected.range(first..last).next().is_some()
-            || gs.absent.range(first..last).next().is_some()
-            || gs.foreign.range(first..last).next().is_some()
-            || gs.aliased.range(first..last).next().is_some();
-        if !any {
-            return None;
-        }
-    }
-    let mut g = guards();
-    clear_guards_range(&mut g, first..last);
-    Some(g)
-}
-
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
@@ -4273,11 +4187,6 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::title_memory_freeing(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
-    clear_guards_range(&mut g, range);
-    g
-}
-
-fn clear_guards_range(g: &mut Guards, range: std::ops::Range<usize>) {
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);
@@ -4293,6 +4202,7 @@ fn clear_guards_range(g: &mut Guards, range: std::ops::Range<usize>) {
     for block in aliased {
         g.aliased.remove(block);
     }
+    g
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -6714,7 +6624,7 @@ mod reservation_tests {
     }
 
     #[test]
-    fn views_mapped_marks_views_and_remapping_tracks_changing_ranges() {
+    fn views_mapped_marks_views_and_unmapping_clears_guards() {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
@@ -6738,13 +6648,11 @@ mod reservation_tests {
             {
                 let _remapping = title_memory_remapping();
                 title_memory_remapped(v, N * BLOCK);
-                assert!(changing_contains(v / BLOCK));
                 crate::inplace::title_memory_view(v, N * BLOCK, section as usize, 0);
                 if light() {
                     assert!(VIEWS.all(v / BLOCK, v / BLOCK + N), "title_memory_view must mark VIEWS");
                 }
             }
-            assert!(!changing_contains(v / BLOCK), "Remapping::drop must clear CHANGING_RANGES");
             {
                 let g = guards();
                 protect(&g, v / BLOCK, v / BLOCK + N);
@@ -6753,11 +6661,12 @@ mod reservation_tests {
             {
                 let _remapping = title_memory_remapping();
                 title_memory_unmapping(v, N * BLOCK);
-                assert!(changing_contains(v / BLOCK));
-                assert!(!guards_shared().protected.contains(v / BLOCK));
+                let gs = guards_shared();
+                assert!(gs.left_alone(v / BLOCK));
+                assert!(!gs.protected.contains(v / BLOCK));
                 assert!(!VIEWS.any(v / BLOCK, v / BLOCK + N));
             }
-            assert!(!changing_contains(v / BLOCK));
+            assert!(!guards_shared().left_alone(v / BLOCK), "Remapping::drop must clear changing");
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: v as *mut _ });
             crate::inplace::title_memory_section_gone(section as usize);
             CloseHandle(section);
