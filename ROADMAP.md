@@ -8,8 +8,8 @@
 
 ## How Contributors Can Help Today
 
-1. **Submit Driving Telemetry & Benchmarks (#1 Priority):** Download the latest release or build `main`, pre-warm shaders & pipelines in **`VesperLauncher.exe`** (**Warm Cache** tab), run **Benchmark** (7-scene suite) or **Play** (**1440p Native · HW RT**), and open a **[Telemetry & Benchmark Report](.github/ISSUE_TEMPLATE/telemetry_report.yml)** with `summary.txt` + `vesper_report_<run>.zip`.
-2. **Test on hardware we don't have:** [#14](https://github.com/monte-alt/vesper/issues/14) needs Series X driving runs on GeForce RTX, Intel Arc and RDNA 2/3. Include the build, driver and resolved preset. Anyone with one of these cards can contribute a run without opening a task claim.
+1. **Submit AMD Radeon Driving Telemetry & Benchmarks (#1 Priority):** Download the latest release or build `main`, pre-warm shaders & pipelines in **`VesperLauncher.exe`** (**Warm Cache** tab), run **Benchmark** (7-scene suite) or **Play** (**1440p Native · HW RT**), and open a **[Telemetry & Benchmark Report](.github/ISSUE_TEMPLATE/telemetry_report.yml)** with `summary.txt` + `vesper_report_<run>.zip`.
+2. **Test on AMD Radeon GPUs:** [#14](https://github.com/monte-alt/vesper/issues/14) needs Series X driving runs on Radeon RX 6000, 7000 and 9000 series cards. Include the build, driver and resolved preset. Anyone with one of these cards can contribute a run without opening a task claim.
 3. **Independent Peer Review:** Audit open PRs against our [6-Point Peer Review Rubric](CONTRIBUTING.md#3-the-3-independent-peer-review-gate). **3 independent `APPROVED` reviews** are required before maintainer review (`@monte-alt`).
 
 ### Claiming Rules (Prevents Merge Conflicts)
@@ -35,7 +35,7 @@
 
 | Task | Where help is useful |
 |---|---|
-| **VSP-21 · Cross-hardware testing** ([#14](https://github.com/monte-alt/vesper/issues/14)) | Collect a warmed Series X native 1440p HW RT baseline on RTX, Arc or RDNA 2/3. Compare one setting at a time on the same route. Record p50, p99, frames over 100 ms and any visual errors. A preset change needs a repeatable result on the affected card. |
+| **VSP-21 · AMD Radeon testing** ([#14](https://github.com/monte-alt/vesper/issues/14)) | Collect a warmed Series X native 1440p HW RT baseline on an AMD Radeon GPU. Compare one setting at a time on the same route. Record p50, p99, frames over 100 ms and any visual errors. A preset change needs a repeatable result on the affected card. |
 | **VSP-03 · Split lazy memory sections** ([claim #4](https://github.com/monte-alt/vesper/issues/4), [PR #17](https://github.com/monte-alt/vesper/pull/17)) | Claimed. Independent testers can replay the same drive on current main with the patch applied, using the same binary for both settings. Reverse the order of the 0 and 64 MiB runs. Scope is `crates/vesper-hle/src/modules/xmem.rs`. |
 | **VSP-17 · Convolution audio** ([claim #21](https://github.com/monte-alt/vesper/issues/21), [PR #23](https://github.com/monte-alt/vesper/pull/23)) | Claimed. Verify a previously silent caller on the same scene before and after the patch. Scope is `crates/vesper-hle/src/modules/dsp.rs`. |
 | **VSP-19 · Descriptor memory growth** ([claim #24](https://github.com/monte-alt/vesper/issues/24), [PR #25](https://github.com/monte-alt/vesper/pull/25)) | Claimed. Check that long-lived descriptors still resolve after idle eviction and slot reuse. Compare table growth on drives of equal duration. Scope is `crates/vesper-gpu/src/descriptor.rs`. |
