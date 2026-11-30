@@ -4,10 +4,12 @@ param(
     [switch]$Finalize,
     [string]$RootDir = "",
     [string]$RunDir = "",
+    [string]$Profile = "",
     [string]$Mode = "",
     [string]$Console = "",
     [string]$Output = "",
     [string]$HwBvh = "",
+    [string]$VesperExe = "",
     [int]$ExitCode = 0
 )
 
@@ -38,6 +40,63 @@ function Get-Mean {
     $sum = 0.0
     foreach ($v in $Values) { $sum += $v }
     return [math]::Round(($sum / $Values.Count), 2)
+}
+
+function Resolve-VesperExe {
+    param([string]$RootPath, [string]$PreferredExe)
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($PreferredExe) { $candidates.Add($PreferredExe) }
+    if ($RootPath) {
+        $candidates.Add((Join-Path $RootPath "target\release\vesper.exe"))
+        $candidates.Add((Join-Path $RootPath "target\diag\vesper.exe"))
+        $candidates.Add((Join-Path $RootPath "vesper.exe"))
+    }
+    $candidates.Add((Join-Path $PSScriptRoot "vesper.exe"))
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) {
+            return (Resolve-Path $c).Path
+        }
+    }
+    return $null
+}
+
+function Protect-TelemetryText {
+    param(
+        [string]$Text,
+        [string]$RootPath = "",
+        [string]$RunPath = ""
+    )
+    if (-not $Text) { return $Text }
+    $out = $Text
+
+    $pathTokens = @(
+        @{ Val = $env:VESPER_GAME_DIR; Tag = "<GAME_DIR>" },
+        @{ Val = $env:VESPER_CONFIG; Tag = "<CONFIG_DIR>" },
+        @{ Val = $env:VESPER_CACHE_DIR; Tag = "<CACHE_DIR>" },
+        @{ Val = $env:VESPER_DATA_DIR; Tag = "<DATA_DIR>" },
+        @{ Val = $env:VESPER_FIDELITYFX_DIR; Tag = "<FIDELITYFX_DIR>" },
+        @{ Val = $RunPath; Tag = "<RUN_DIR>" },
+        @{ Val = $RootPath; Tag = "<VESPER_ROOT>" },
+        @{ Val = $env:LOCALAPPDATA; Tag = "<LOCALAPPDATA>" },
+        @{ Val = $env:APPDATA; Tag = "<APPDATA>" },
+        @{ Val = $env:TEMP; Tag = "<TEMP>" },
+        @{ Val = $env:TMP; Tag = "<TEMP>" },
+        @{ Val = $env:USERPROFILE; Tag = "<USERPROFILE>" }
+    )
+    foreach ($tok in $pathTokens) {
+        if ($tok.Val -and $tok.Val.Trim().Length -gt 0) {
+            $rx = [regex]::Escape($tok.Val.Trim())
+            $out = [regex]::Replace($out, $rx, $tok.Tag, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        }
+    }
+
+    $out = [regex]::Replace($out, '(?i)([A-Za-z]:)?\\Users\\[^\\\/\r\n"'']+', '\Users\<user>')
+    $out = [regex]::Replace($out, '(?i)([A-Za-z]:)?/Users/[^/\r\n"'']+', '/Users/<user>')
+    if ($env:USERNAME -and $env:USERNAME.Length -gt 1) {
+        $rxUser = [regex]::Escape($env:USERNAME)
+        $out = [regex]::Replace($out, "(?i)(?<=\\|/)$rxUser(?=\\|/|$)", "<user>")
+    }
+    return $out
 }
 
 function Get-HostHardware {
@@ -100,6 +159,9 @@ if ($Init) {
         $RootDir = (Resolve-Path $RootDir).Path
     }
 
+    $effectiveProfile = if ($Profile) { $Profile } elseif ($Mode) { $Mode } else { "unknown" }
+    $effectiveMode = if ($Mode) { $Mode } else { $effectiveProfile }
+
     $sha = "nogit"
     $branch = "unknown"
     $dirty = $false
@@ -112,14 +174,18 @@ if ($Init) {
         if ($LASTEXITCODE -eq 0 -and $gitStatus) { $dirty = $true }
     } catch {}
 
-    $exePath = Join-Path $RootDir "target\release\vesper.exe"
+    $exePath = Resolve-VesperExe -RootPath $RootDir -PreferredExe $VesperExe
     $exeSha = "missing"
     $exeSizeMb = 0.0
-    if (Test-Path $exePath) {
+    $agilityDll = $false
+    if ($exePath -and (Test-Path $exePath)) {
         $exeSha = (Get-FileHash $exePath -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
         $exeSizeMb = [math]::Round(((Get-Item $exePath).Length / 1MB), 2)
+        $exeDir = Split-Path $exePath -Parent
+        $agilityDll = (Test-Path (Join-Path $exeDir "D3D12\D3D12Core.dll")) -or (Test-Path (Join-Path $RootDir "target\release\D3D12\D3D12Core.dll"))
+    } else {
+        $agilityDll = Test-Path (Join-Path $RootDir "target\release\D3D12\D3D12Core.dll")
     }
-    $agilityDll = Test-Path (Join-Path $RootDir "target\release\D3D12\D3D12Core.dll")
 
     $runId = "$(Get-Date -Format 'yyyyMMdd-HHmmss')_$sha"
     $dir = Join-Path $RootDir "telemetry\runs\$runId"
@@ -127,7 +193,8 @@ if ($Init) {
 
     $meta = [ordered]@{
         run_id = $runId
-        mode = $Mode
+        profile = $effectiveProfile
+        mode = $effectiveMode
         console = $Console
         output = $Output
         hw_bvh = $HwBvh
@@ -158,6 +225,8 @@ if ($Finalize) {
     $runId = Split-Path $RunDir -Leaf
     if (-not $RootDir) {
         $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+    } else {
+        $RootDir = (Resolve-Path $RootDir).Path
     }
 
     $metaPath = Join-Path $RunDir "meta.json"
@@ -168,28 +237,45 @@ if ($Finalize) {
         } catch {}
     }
 
+    $resolvedProfile = if ($Profile) {
+        $Profile
+    } elseif ($meta -and $meta.PSObject.Properties["profile"] -and $meta.profile) {
+        [string]$meta.profile
+    } elseif ($meta -and $meta.PSObject.Properties["mode"] -and $meta.mode) {
+        [string]$meta.mode
+    } elseif ($Mode) {
+        $Mode
+    } else {
+        "unknown"
+    }
+
     $envPath = Join-Path $RunDir "env.txt"
-    $envMap = @{}
     if (Test-Path $envPath) {
-        $redactKeys = @("VESPER_GAME_DIR", "VESPER_CONFIG", "VESPER_CACHE_DIR", "VESPER_DATA_DIR", "VESPER_FIDELITYFX_DIR")
+        $redactKeys = @(
+            "VESPER_GAME_DIR",
+            "VESPER_CONFIG",
+            "VESPER_CACHE_DIR",
+            "VESPER_DATA_DIR",
+            "VESPER_FIDELITYFX_DIR",
+            "VESPER_LOG_DIR",
+            "VESPER_DUMP_DIR"
+        )
         $sanitized = New-Object System.Collections.Generic.List[string]
         foreach ($line in (Get-Content $envPath -Encoding UTF8)) {
             $idx = $line.IndexOf("=")
             if ($idx -gt 0) {
                 $k = $line.Substring(0, $idx).Trim()
                 $v = $line.Substring($idx + 1).Trim()
-                if ($k -in $redactKeys) {
-                    $sanitized.Add("$k=<redacted>")
-                    $envMap[$k] = "<redacted>"
-                } elseif ($k -eq "VESPER_FRAME_CSV") {
+                if ($k -eq "VESPER_FRAME_CSV") {
                     $sanitized.Add("$k=drive_frames.csv")
-                    $envMap[$k] = "drive_frames.csv"
+                } elseif (($k -in $redactKeys) -or ($k -match '_(DIR|PATH|FILE|EXE)$')) {
+                    $sanitized.Add("$k=<redacted>")
                 } else {
-                    $sanitized.Add($line)
-                    $envMap[$k] = $v
+                    $cleanV = Protect-TelemetryText -Text $v -RootPath $RootDir -RunPath $RunDir
+                    $sanitized.Add("$k=$cleanV")
                 }
             } elseif ($line.Trim().Length -gt 0) {
-                $sanitized.Add($line)
+                $sanitized.Add((Protect-TelemetryText -Text $line -RootPath $RootDir -RunPath $RunDir))
             }
         }
         $sanitized | Set-Content $envPath -Encoding UTF8
@@ -207,7 +293,7 @@ if ($Finalize) {
 
         $reader = [System.IO.StreamReader]::new($csvPath, [System.Text.Encoding]::UTF8)
         try {
-            $header = $reader.ReadLine()
+            $null = $reader.ReadLine()
             while (-not $reader.EndOfStream) {
                 $row = $reader.ReadLine()
                 if (-not $row) { continue }
@@ -354,7 +440,7 @@ if ($Finalize) {
                 if ($line.Contains("no room for more; they wait")) { $noRoomCount++ }
                 if ($line.Contains("filled with nobody telling")) { $nobodyCount++ }
                 if (($line.Contains(" ERROR ") -or $line.Contains("device-removed data") -or $line.Contains("page fault at ") -or $line.Contains("breadcrumbs") -or $line.StartsWith("Vesper:")) -and $errors.Count -lt 15) {
-                    $errors.Add($line)
+                    $errors.Add((Protect-TelemetryText -Text $line -RootPath $RootDir -RunPath $RunDir))
                 }
 
                 $m = $splitRx.Match($line)
@@ -458,6 +544,7 @@ if ($Finalize) {
 
     $summaryObj = [ordered]@{
         run_id = $runId
+        profile = $resolvedProfile
         exit_code = $ExitCode
         meta = $meta
         csv = $csvStats
@@ -465,47 +552,121 @@ if ($Finalize) {
     }
     $summaryObj | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $RunDir "summary.json") -Encoding UTF8
 
-    $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine("============================================================================")
-    if ($meta) {
-        $gitSha = if ($meta.git) { $meta.git.sha } else { "unknown" }
-        $gitBranch = if ($meta.git) { $meta.git.branch } else { "unknown" }
-        $exeShort = if ($meta.exe) { $meta.exe.sha256_short } else { "unknown" }
-        [void]$sb.AppendLine("VESPER TELEMETRY REPORT | run $runId | git $gitSha ($gitBranch) | exe $exeShort")
-        [void]$sb.AppendLine("MODE: $($meta.mode) | CONSOLE: $($meta.console) | OUTPUT: $($meta.output) | HW_BVH: $($meta.hw_bvh) | EXIT_CODE: $ExitCode")
-        if ($meta.host) {
-            $cpuStr = if ($meta.host.cpu) { "$($meta.host.cpu.name) ($($meta.host.cpu.cores)C/$($meta.host.cpu.threads)T)" } else { "unknown CPU" }
-            $ramStr = if ($meta.host.ram) { "$($meta.host.ram.total_gb) GB @ $($meta.host.ram.mhz -join '/') MHz" } else { "unknown RAM" }
-            $gpuStr = if ($meta.host.gpus) { ($meta.host.gpus | ForEach-Object { "$($_.name) [$($_.driver)]" }) -join "; " } else { "unknown GPU" }
-            [void]$sb.AppendLine("HOST: $cpuStr | $ramStr | $gpuStr")
-        }
-    } else {
-        [void]$sb.AppendLine("VESPER TELEMETRY REPORT | run $runId | EXIT_CODE: $ExitCode")
-    }
-    [void]$sb.AppendLine("----------------------------------------------------------------------------")
-    if ($csvStats.present) {
-        [void]$sb.AppendLine("[CSV] $($csvStats.gameplay_frames) gameplay / $($csvStats.total_frames) total frames ($($csvStats.duration_s)s) | avg=$($csvStats.avg_fps) FPS")
-        [void]$sb.AppendLine("      p50=$($csvStats.p50_ms) ms ($($csvStats.p50_fps) FPS) | p95=$($csvStats.p95_ms) ms | p99=$($csvStats.p99_ms) ms (1% low $($csvStats.low_1pct_fps) FPS) | max=$($csvStats.max_ms) ms")
-        [void]$sb.AppendLine("      >33.3ms=$($csvStats.pct_gt_33ms)% | >100ms=$($csvStats.pct_gt_100ms)% ($($csvStats.count_gt_100ms)f) | longest >100ms streak=$($csvStats.longest_streak_frames)f ($($csvStats.longest_streak_ms) ms)")
-        [void]$sb.AppendLine("      phys_free_mb start=$($csvStats.phys_free_start_mb) MB | min=$($csvStats.phys_free_min_mb) MB")
-    } else {
-        [void]$sb.AppendLine("[CSV] No frame CSV data recorded.")
-    }
-    if ($logStats.present) {
-        [void]$sb.AppendLine("[LOG] windows=$($logStats.gameplay_windows) (dense>=5k=$($logStats.dense_windows_5k), slow>=150ms=$($logStats.slow_windows_150ms)) | win_fps med=$($logStats.window_fps_med) | gpu_busy mean=$($logStats.gpu_busy_mean)% (fast=$($logStats.gpu_busy_fast_med)%, slow=$($logStats.gpu_busy_slow_med)%)")
-        [void]$sb.AppendLine("      prep med (ms): ask_once=$($logStats.prep_ask_once_med), front=$($logStats.prep_front_med), deferred=$($logStats.prep_deferred_med), prelude=$($logStats.prep_prelude_med), card_before=$($logStats.prep_card_before_med) | thin_med=$($logStats.thin_ms_med) ms")
-        [void]$sb.AppendLine("      queues/os: due_tex_max=$($logStats.max_due_tex) (age $($logStats.max_due_age_frames)f) | ws_peak=$($logStats.os_ws_peak_mb) MB | priv_peak=$($logStats.os_priv_peak_mb) MB | spins_max=$($logStats.claims_spins_max)")
-        [void]$sb.AppendLine("      anomalies: dropped_pso=$($logStats.dropped_pso_max) | dropped_ind=$($logStats.dropped_ind_max) | pressure=$($logStats.mem_pressure_events) | no_room=$($logStats.no_room_events) | nobody=$($logStats.nobody_telling_events)")
-        if ($logStats.errors.Count -gt 0) {
-            [void]$sb.AppendLine("[ERRORS / CRASH DATA]")
-            foreach ($e in $logStats.errors) {
-                [void]$sb.AppendLine("  $e")
-            }
-        }
-    }
-    [void]$sb.AppendLine("============================================================================")
+    $gitSha = if ($meta -and $meta.git -and $meta.git.sha) { $meta.git.sha } else { "unknown" }
+    $gitBranch = if ($meta -and $meta.git -and $meta.git.branch) { $meta.git.branch } else { "unknown" }
+    $gitDirty = if ($meta -and $meta.git -and $meta.git.dirty) { " (dirty)" } else { "" }
+    $exeShort = if ($meta -and $meta.exe -and $meta.exe.sha256_short) { $meta.exe.sha256_short } else { "unknown" }
 
-    $summaryText = $sb.ToString()
+    $cpuStr = "unknown CPU"
+    $ramStr = "unknown RAM"
+    $gpuStr = "unknown GPU"
+    $osStr = "unknown OS"
+    if ($meta -and $meta.host) {
+        if ($meta.host.cpu) {
+            $cpuStr = "$($meta.host.cpu.name) ($($meta.host.cpu.cores)C/$($meta.host.cpu.threads)T)"
+        }
+        if ($meta.host.ram) {
+            $mhzStr = if ($meta.host.ram.mhz -and $meta.host.ram.mhz.Count -gt 0) { " @ $($meta.host.ram.mhz -join '/') MHz" } else { "" }
+            $ramStr = "$($meta.host.ram.total_gb) GB$mhzStr"
+        }
+        if ($meta.host.gpus) {
+            $gpuStr = ($meta.host.gpus | ForEach-Object { "$($_.name) [$($_.driver)]" }) -join "; "
+        }
+        if ($meta.host.os) {
+            $osStr = "$($meta.host.os.caption) (build $($meta.host.os.build))"
+        }
+    }
+
+    $durFramesVal = if ($csvStats.present) {
+        "$($csvStats.duration_s) s / $($csvStats.gameplay_frames) gameplay ($($csvStats.total_frames) total)"
+    } else {
+        "N/A (no frame CSV)"
+    }
+    $p50Val = if ($csvStats.present) {
+        "$($csvStats.p50_fps) FPS ($($csvStats.p50_ms) ms)"
+    } else {
+        "N/A"
+    }
+    $p95Val = if ($csvStats.present) {
+        "$($csvStats.p95_ms) ms"
+    } else {
+        "N/A"
+    }
+    $p99Val = if ($csvStats.present) {
+        "$($csvStats.p99_ms) ms / $($csvStats.low_1pct_fps) FPS"
+    } else {
+        "N/A"
+    }
+    $gt100Val = if ($csvStats.present) {
+        "$($csvStats.pct_gt_100ms)% ($($csvStats.count_gt_100ms) frames)"
+    } else {
+        "N/A"
+    }
+    $streakVal = if ($csvStats.present) {
+        if ($csvStats.longest_streak_frames -gt 0) {
+            "$($csvStats.longest_streak_frames) frames ($($csvStats.longest_streak_ms) ms @ $($csvStats.longest_streak_start_s) s)"
+        } else {
+            "0 frames (0 ms)"
+        }
+    } else {
+        "N/A"
+    }
+    $gpuBusyVal = if ($logStats.present) {
+        "$($logStats.gpu_busy_fast_med)% / $($logStats.gpu_busy_slow_med)% (mean $($logStats.gpu_busy_mean)%)"
+    } else {
+        "N/A"
+    }
+    $ramFreeMin = if ($csvStats.present -and $null -ne $csvStats.phys_free_min_mb) {
+        "$($csvStats.phys_free_min_mb) MB"
+    } elseif ($logStats.present -and $null -ne $logStats.os_phys_free_min_mb) {
+        "$($logStats.os_phys_free_min_mb) MB"
+    } else {
+        "N/A"
+    }
+    $privPeak = if ($logStats.present -and $null -ne $logStats.os_priv_peak_mb) {
+        "$($logStats.os_priv_peak_mb) MB"
+    } else {
+        "N/A"
+    }
+    $ramVal = "$ramFreeMin free min / $privPeak private peak"
+    $anomVal = if ($logStats.present) {
+        "pressure=$($logStats.mem_pressure_events), no_room=$($logStats.no_room_events), dropped_pso=$($logStats.dropped_pso_max), dropped_ind=$($logStats.dropped_ind_max)"
+    } else {
+        "N/A"
+    }
+
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("### Vesper Telemetry Report -- ``$resolvedProfile``")
+    [void]$sb.AppendLine("- **Run:** ``$runId`` | **Exit Code:** ``$ExitCode`` | **Output:** ``$(if ($meta -and $meta.output) { $meta.output } else { 'unknown' })`` | **HW BVH:** ``$(if ($meta -and $meta.hw_bvh) { $meta.hw_bvh } else { 'unknown' })``")
+    [void]$sb.AppendLine("- **Build:** ``vesper`` ``$gitSha`` (``$gitBranch``$gitDirty) | exe ``$exeShort``")
+    [void]$sb.AppendLine("- **System:** $gpuStr | $cpuStr | $ramStr | $osStr")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("| Metric | Value |")
+    [void]$sb.AppendLine("| --- | --- |")
+    [void]$sb.AppendLine("| Duration / Frames | $durFramesVal |")
+    [void]$sb.AppendLine("| p50 Median FPS (ms) | $p50Val |")
+    [void]$sb.AppendLine("| p95 Frame Time | $p95Val |")
+    [void]$sb.AppendLine("| p99 Frame Time / 1% Low | $p99Val |")
+    [void]$sb.AppendLine("| Frames > 100 ms % | $gt100Val |")
+    [void]$sb.AppendLine("| Longest > 100 ms Streak | $streakVal |")
+    [void]$sb.AppendLine("| GPU Busy (fast / slow) | $gpuBusyVal |")
+    [void]$sb.AppendLine("| RAM Free Min / Private Peak | $ramVal |")
+    [void]$sb.AppendLine("| Anomalies (pressure / no_room / dropped) | $anomVal |")
+    if ($logStats.present -and $logStats.errors.Count -gt 0) {
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("<details><summary>Errors / Crash Data ($($logStats.errors.Count) lines)</summary>")
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine('```text')
+        foreach ($e in $logStats.errors) {
+            [void]$sb.AppendLine($e)
+        }
+        [void]$sb.AppendLine('```')
+        [void]$sb.AppendLine("</details>")
+    }
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("Visual Notes: <clean / any texture, lighting, or crash notes>")
+
+    $summaryText = Protect-TelemetryText -Text $sb.ToString() -RootPath $RootDir -RunPath $RunDir
     $summaryText | Set-Content (Join-Path $RunDir "summary.txt") -Encoding UTF8
     Write-Host ""
     Write-Host $summaryText
@@ -528,7 +689,7 @@ if ($Finalize) {
         Compress-Archive -Path $toZip.ToArray() -DestinationPath $zipPath -CompressionLevel Optimal -Force
         $zipMb = [math]::Round(((Get-Item $zipPath).Length / 1MB), 2)
         Write-Host "READY TO SEND: $zipPath ($zipMb MB)" -ForegroundColor Green
-        Write-Host "Send the zip file above + 1-2 lines describing visuals/stutters." -ForegroundColor Cyan
+        Write-Host "Paste summary.txt + attach the zip above to the pinned Telemetry issue: https://github.com/monte-alt/vesper/issues" -ForegroundColor Cyan
         if ($env:NO_EXPLORER -ne "1" -and (Test-Path $zipPath)) {
             try { Start-Process explorer.exe -ArgumentList "/select,`"$zipPath`"" } catch {}
         }

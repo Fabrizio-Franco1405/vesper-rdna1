@@ -1,68 +1,168 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 476" width="1100" height="476" role="img" aria-label="Vesper Performance Progression Chart">
-  <rect width="1100" height="476" rx="16" fill="#0b0f1a" stroke="#262b44" stroke-width="1.5"/>
-  <text x="34" y="38" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="19" font-weight="700" fill="#f8fafc">Frame Rate &amp; Tail Latency Progression</text>
-  <text x="34" y="60" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" fill="#94a3b8">AMD Radeon RX 9070 XT (16 GB) · Ryzen 7 5800X3D · 32 GB RAM · Solid bar = Avg FPS, Cap = Peak FPS</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 440" width="1100" height="440" role="img" aria-label="Vesper Verified Driving Telemetry Progression">
+  <defs>
+    <linearGradient id="bgObsidian" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#08090c"/>
+      <stop offset="55%" stop-color="#0d0f14"/>
+      <stop offset="100%" stop-color="#111318"/>
+    </linearGradient>
+    <linearGradient id="panelBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#13161e"/>
+      <stop offset="100%" stop-color="#0d0f15"/>
+    </linearGradient>
+    <linearGradient id="chromeTrack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141821"/>
+      <stop offset="100%" stop-color="#1b202b"/>
+    </linearGradient>
+    <linearGradient id="barP0" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#363d49"/>
+      <stop offset="100%" stop-color="#525a66"/>
+    </linearGradient>
+    <linearGradient id="barP1A" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4c5463"/>
+      <stop offset="100%" stop-color="#6f798a"/>
+    </linearGradient>
+    <linearGradient id="barP1B" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#646d7d"/>
+      <stop offset="100%" stop-color="#96a0b0"/>
+    </linearGradient>
+    <linearGradient id="barChrome" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7b8494"/>
+      <stop offset="35%" stop-color="#e6eaf0"/>
+      <stop offset="68%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#c8ced8"/>
+    </linearGradient>
+    <linearGradient id="topSpecular" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
 
-  <!-- Gridlines: x=320 (0 FPS) to x=800 (30 FPS), 16 px per FPS -->
-  <g stroke="#1e253b" stroke-width="1">
-    <line x1="320" y1="84" x2="320" y2="424"/>
-    <line x1="480" y1="84" x2="480" y2="424"/>
-    <line x1="640" y1="84" x2="640" y2="424"/>
+  <!-- Outer Frame -->
+  <rect x="0.75" y="0.75" width="1098.5" height="438.5" rx="16" fill="url(#bgObsidian)" stroke="#2b303b" stroke-width="1"/>
+  <line x1="28" y1="1.5" x2="1072" y2="1.5" stroke="url(#topSpecular)" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="34" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="15.5" font-weight="700" letter-spacing="1.2" fill="#f3f5f8">VERIFIED DRIVING TELEMETRY · SERIES X NATIVE 1440P (HW RT)</text>
+  <text x="28" y="54" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12" font-weight="500" fill="#8f98a8">RX 9070 XT 16 GB · Ryzen 7 5800X3D · 32 GB DDR4 · Same Open-World Route</text>
+  <line x1="28" y1="67" x2="1072" y2="67" stroke="#232833" stroke-width="0.75"/>
+
+  <!-- Panel 1 (Top Left): p95 Frame Time -->
+  <g transform="translate(28, 79)">
+    <rect x="0" y="0" width="514" height="166" rx="12" fill="url(#panelBg)" stroke="#262b36" stroke-width="0.85"/>
+    <text x="18" y="21" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#d8dee8">p95 FRAME TIME (MS, LOWER IS BETTER)</text>
+    <line x1="18" y1="30" x2="496" y2="30" stroke="#222731" stroke-width="0.75"/>
+
+    <g font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11">
+      <text x="18" y="46" fill="#9aa3b2">Phase 0 [8daed29]</text>
+      <text x="496" y="46" text-anchor="end" fill="#9aa3b2">216.4 ms</text>
+      <rect x="18" y="51" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="51" width="431.0" height="7" rx="3.5" fill="url(#barP0)"/>
+
+      <text x="18" y="76" fill="#aeb7c6">Phase 1A [04e1a70]</text>
+      <text x="496" y="76" text-anchor="end" fill="#aeb7c6">176.4 ms</text>
+      <rect x="18" y="81" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="81" width="351.3" height="7" rx="3.5" fill="url(#barP1A)"/>
+
+      <text x="18" y="106" fill="#c8ced8">Phase 1B [52bda3b]</text>
+      <text x="496" y="106" text-anchor="end" fill="#c8ced8">154.2 ms</text>
+      <rect x="18" y="111" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="111" width="307.1" height="7" rx="3.5" fill="url(#barP1B)"/>
+
+      <text x="18" y="136" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="136" text-anchor="end" font-weight="700" fill="#ffffff">131.3 ms (-39.3%)</text>
+      <rect x="18" y="141" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="141" width="261.5" height="7" rx="3.5" fill="url(#barChrome)"/>
+    </g>
   </g>
-  <line x1="800" y1="80" x2="800" y2="428" stroke="#10b981" stroke-width="1.5" stroke-dasharray="6,5"/>
-  <text x="800" y="76" text-anchor="middle" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#34d399">30 FPS Target (33.3 ms)</text>
-  <g font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="11" fill="#64748b" text-anchor="middle">
-    <text x="320" y="446">0 FPS</text>
-    <text x="480" y="446">10 FPS</text>
-    <text x="640" y="446">20 FPS</text>
-    <text x="800" y="446">30 FPS</text>
+
+  <!-- Panel 2 (Top Right): p99 Frame Time / 1% Low -->
+  <g transform="translate(558, 79)">
+    <rect x="0" y="0" width="514" height="166" rx="12" fill="url(#panelBg)" stroke="#262b36" stroke-width="0.85"/>
+    <text x="18" y="21" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#d8dee8">p99 FRAME TIME / 1% LOW</text>
+    <line x1="18" y1="30" x2="496" y2="30" stroke="#222731" stroke-width="0.75"/>
+
+    <g font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11">
+      <text x="18" y="46" fill="#9aa3b2">Phase 0 [8daed29]</text>
+      <text x="496" y="46" text-anchor="end" fill="#9aa3b2">436.1 ms (2.29 FPS)</text>
+      <rect x="18" y="51" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="51" width="434.3" height="7" rx="3.5" fill="url(#barP0)"/>
+
+      <text x="18" y="76" fill="#aeb7c6">Phase 1A [04e1a70]</text>
+      <text x="496" y="76" text-anchor="end" fill="#aeb7c6">313.6 ms (3.19 FPS)</text>
+      <rect x="18" y="81" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="81" width="312.3" height="7" rx="3.5" fill="url(#barP1A)"/>
+
+      <text x="18" y="106" fill="#c8ced8">Phase 1B [52bda3b]</text>
+      <text x="496" y="106" text-anchor="end" fill="#c8ced8">233.9 ms (4.28 FPS)</text>
+      <rect x="18" y="111" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="111" width="232.9" height="7" rx="3.5" fill="url(#barP1B)"/>
+
+      <text x="18" y="136" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="136" text-anchor="end" font-weight="700" fill="#ffffff">221.4 ms (4.52 FPS · +97.4%)</text>
+      <rect x="18" y="141" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="141" width="220.5" height="7" rx="3.5" fill="url(#barChrome)"/>
+    </g>
   </g>
 
-  <!-- Row 1: Stock Baseline 4.44 avg / 11.5 max -->
-  <text x="308" y="106" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Stock Baseline (4K diag)</text>
-  <rect x="320" y="90" width="184.0" height="22" rx="4" fill="#334155"/>
-  <rect x="320" y="90" width="71.0" height="22" rx="4" fill="#64748b"/>
-  <text x="844" y="106" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">4.44 avg / 11.5 max · 1,456 ms p95</text>
+  <!-- Panel 3 (Bottom Left): Frames > 100 ms & Longest Freeze -->
+  <g transform="translate(28, 259)">
+    <rect x="0" y="0" width="514" height="166" rx="12" fill="url(#panelBg)" stroke="#262b36" stroke-width="0.85"/>
+    <text x="18" y="21" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#d8dee8">FRAMES &gt; 100 MS &amp; LONGEST FREEZE</text>
+    <line x1="18" y1="30" x2="496" y2="30" stroke="#222731" stroke-width="0.75"/>
 
-  <!-- Row 2: Phase 4 Tuned 9.62 avg / 15.3 max -->
-  <text x="308" y="148" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Phase 4 Tuned (1440p FSR)</text>
-  <rect x="320" y="132" width="244.8" height="22" rx="4" fill="#7c2d12"/>
-  <rect x="320" y="132" width="153.9" height="22" rx="4" fill="#6366f1"/>
-  <text x="844" y="148" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">9.62 avg / 15.3 max · 201 ms p95</text>
+    <g font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11">
+      <text x="18" y="46" fill="#9aa3b2">Phase 0 [8daed29]</text>
+      <text x="496" y="46" text-anchor="end" fill="#9aa3b2">23.52% (12.26 s)</text>
+      <rect x="18" y="51" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="51" width="432.4" height="7" rx="3.5" fill="url(#barP0)"/>
 
-  <!-- Row 3: Phase 5 GNU + Agility 11.76 avg / 18.7 max -->
-  <text x="308" y="190" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Phase 5 Agility 1.614 (1440p)</text>
-  <rect x="320" y="174" width="299.2" height="22" rx="4" fill="#9a3412"/>
-  <rect x="320" y="174" width="188.2" height="22" rx="4" fill="#7c3aed"/>
-  <text x="844" y="190" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">11.76 avg / 18.7 max · 192 ms p95</text>
+      <text x="18" y="76" fill="#aeb7c6">Phase 1A [04e1a70]</text>
+      <text x="496" y="76" text-anchor="end" fill="#aeb7c6">20.94% (6.73 s)</text>
+      <rect x="18" y="81" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="81" width="385.0" height="7" rx="3.5" fill="url(#barP1A)"/>
 
-  <!-- Row 4: Phase 6 MSVC + In-Place 1080p 14.85 avg / 22.8 max -->
-  <text x="308" y="232" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Phase 6 MSVC + In-Place (1080p)</text>
-  <rect x="320" y="216" width="364.8" height="22" rx="4" fill="#ea580c"/>
-  <rect x="320" y="216" width="237.6" height="22" rx="4" fill="#8b5cf6"/>
-  <text x="844" y="232" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">14.85 avg / 22.8 max · 175 ms p95</text>
+      <text x="18" y="106" fill="#c8ced8">Phase 1B [52bda3b]</text>
+      <text x="496" y="106" text-anchor="end" fill="#c8ced8">20.17% (3.12 s)</text>
+      <rect x="18" y="111" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="111" width="370.8" height="7" rx="3.5" fill="url(#barP1B)"/>
 
-  <!-- Row 5: Phase 6 MSVC + In-Place Series S 18.72 avg / 22.9 max -->
-  <text x="308" y="274" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" fill="#cbd5e1">Phase 6 MSVC + In-Place (Series S)</text>
-  <rect x="320" y="258" width="366.4" height="22" rx="4" fill="#f59e0b"/>
-  <rect x="320" y="258" width="299.5" height="22" rx="4" fill="#a855f7"/>
-  <text x="844" y="274" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#e2e8f0">18.72 avg / 22.9 max · 78.6 ms p95</text>
+      <text x="18" y="136" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="136" text-anchor="end" font-weight="700" fill="#ffffff">11.29% (1.27 s · -89.7%)</text>
+      <rect x="18" y="141" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="141" width="207.6" height="7" rx="3.5" fill="url(#barChrome)"/>
+    </g>
+  </g>
 
-  <!-- Row 6: v0.5.0 GDKX 1080p Native 27.17 avg / 30.0 med / 32.0 max -->
-  <text x="308" y="316" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#f8fafc">v0.5.0 GDKX (1080p Native)</text>
-  <rect x="320" y="300" width="512.0" height="22" rx="4" fill="#f59e0b"/>
-  <rect x="320" y="300" width="434.7" height="22" rx="4" fill="#38bdf8"/>
-  <text x="844" y="316" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#bae6fd">27.17 avg / 30.0 med · 56.1 ms p95</text>
+  <!-- Panel 4 (Bottom Right): Median FPS (p50) -->
+  <g transform="translate(558, 259)">
+    <rect x="0" y="0" width="514" height="166" rx="12" fill="url(#panelBg)" stroke="#262b36" stroke-width="0.85"/>
+    <text x="18" y="21" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.8" fill="#d8dee8">MEDIAN FPS (p50)</text>
+    <text x="496" y="21" text-anchor="end" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="10.5" font-weight="600" fill="#7b8494">SCALE: 0 – 30.0 FPS TARGET</text>
+    <line x1="18" y1="30" x2="496" y2="30" stroke="#222731" stroke-width="0.75"/>
 
-  <!-- Row 7: v0.5.0 GDKX 1440p Native Baseline 26.52 avg / 30.0 med / 30.7 max -->
-  <text x="308" y="358" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#f8fafc">v0.5.0 GDKX (1440p Native)</text>
-  <rect x="320" y="342" width="491.2" height="22" rx="4" fill="#f59e0b"/>
-  <rect x="320" y="342" width="424.3" height="22" rx="4" fill="#818cf8"/>
-  <text x="844" y="358" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#c7d2fe">26.52 avg / 30.0 med · 53.8 ms p95</text>
+    <g font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11">
+      <text x="18" y="46" fill="#9aa3b2">Phase 0 [8daed29]</text>
+      <text x="496" y="46" text-anchor="end" fill="#9aa3b2">18.27 FPS</text>
+      <rect x="18" y="51" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="51" width="291.1" height="7" rx="3.5" fill="url(#barP0)"/>
 
-  <!-- Row 8: v0.5.0 GDKX + ReBAR Staging 1440p Native 28.55 avg / 30.0 med / 31.0 max -->
-  <text x="308" y="400" text-anchor="end" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#6ee7b7">v0.5.0 GDKX + ReBAR (1440p Native)</text>
-  <rect x="320" y="384" width="496.0" height="22" rx="4" fill="#fbbf24"/>
-  <rect x="320" y="384" width="456.8" height="22" rx="4" fill="#10b981"/>
-  <text x="844" y="400" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#6ee7b7">28.55 avg / 30.0 med · 51.0 ms p95</text>
+      <text x="18" y="76" fill="#aeb7c6">Phase 1A [04e1a70]</text>
+      <text x="496" y="76" text-anchor="end" fill="#aeb7c6">18.26 FPS</text>
+      <rect x="18" y="81" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="81" width="290.9" height="7" rx="3.5" fill="url(#barP1A)"/>
+
+      <text x="18" y="106" fill="#c8ced8">Phase 1B [52bda3b]</text>
+      <text x="496" y="106" text-anchor="end" fill="#c8ced8">16.71 FPS</text>
+      <rect x="18" y="111" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="111" width="266.2" height="7" rx="3.5" fill="url(#barP1B)"/>
+
+      <text x="18" y="136" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="136" text-anchor="end" font-weight="700" fill="#ffffff">20.69 FPS (48.3 ms · Target 30.0 FPS)</text>
+      <rect x="18" y="141" width="478" height="7" rx="3.5" fill="url(#chromeTrack)"/>
+      <rect x="18" y="141" width="329.7" height="7" rx="3.5" fill="url(#barChrome)"/>
+    </g>
+    <!-- 30.0 FPS right-edge target tick -->
+    <line x1="496" y1="49" x2="496" y2="150" stroke="#646d7d" stroke-width="1" stroke-dasharray="2,2"/>
+  </g>
 </svg>

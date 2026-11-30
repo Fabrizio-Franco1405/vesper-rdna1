@@ -1,82 +1,140 @@
 @echo off
 setlocal EnableExtensions
-title Vesper v0.9.0-rdna4-gpu-perf - Windows x64 DX12 Runtime Launcher
+title Vesper - Windows x64 DX12 Runtime Launcher
 
 rem Run as your normal Windows user (not Administrator) so GPU shader caches stay consistent.
 
-rem Clear inherited VESPER_* settings except path configuration variables
+rem Clear inherited VESPER_* settings except user path / diagnostic configuration variables
 for /f "delims==" %%A in ('set VESPER_ 2^>nul') do (
     if /i not "%%A"=="VESPER_CONFIG" (
     if /i not "%%A"=="VESPER_GAME_DIR" (
     if /i not "%%A"=="VESPER_CACHE_DIR" (
     if /i not "%%A"=="VESPER_DATA_DIR" (
     if /i not "%%A"=="VESPER_FIDELITYFX_DIR" (
+    if /i not "%%A"=="VESPER_PIX_MARKERS" (
+    if /i not "%%A"=="VESPER_FRAME_CSV" (
+    if /i not "%%A"=="VESPER_NO_TELEMETRY" (
         set "%%A="
-    )))))
+    ))))))))
 )
 
 set "ROOT_DIR=%~dp0.."
 for %%I in ("%ROOT_DIR%") do set "ROOT_DIR=%%~fI"
-set "VESPER_EXE=%ROOT_DIR%\target\release\vesper.exe"
-set "AGILITY_DLL=%ROOT_DIR%\target\release\D3D12\D3D12Core.dll"
+
+rem Portable auto-discovery of vesper.exe: target\release -> target\diag -> sibling
+set "VESPER_EXE="
+if exist "%ROOT_DIR%\target\release\vesper.exe" (
+    set "VESPER_EXE=%ROOT_DIR%\target\release\vesper.exe"
+) else if exist "%ROOT_DIR%\target\diag\vesper.exe" (
+    set "VESPER_EXE=%ROOT_DIR%\target\diag\vesper.exe"
+) else if exist "%~dp0vesper.exe" (
+    set "VESPER_EXE=%~dp0vesper.exe"
+) else if exist "%ROOT_DIR%\vesper.exe" (
+    set "VESPER_EXE=%ROOT_DIR%\vesper.exe"
+)
+
+if not defined VESPER_EXE (
+    echo ERROR: Could not locate vesper.exe in target\release, target\diag, or sibling directory.
+    echo Build it first with: cargo build --release --locked --bin vesper
+    pause
+    exit /b 1
+)
+
+set "VESPER_DIR="
+for %%I in ("%VESPER_EXE%") do set "VESPER_DIR=%%~dpI"
+set "AGILITY_DLL=%VESPER_DIR%D3D12\D3D12Core.dll"
+if not exist "%AGILITY_DLL%" set "AGILITY_DLL=%ROOT_DIR%\target\release\D3D12\D3D12Core.dll"
+if not exist "%AGILITY_DLL%" (
+    echo NOTE: Agility SDK D3D12Core.dll not found; falling back to inbox D3D12.
+)
+
 set "TELEMETRY_SCRIPT=%ROOT_DIR%\scripts\collect_telemetry.ps1"
 set "TELEMETRY_ROOT=%ROOT_DIR%\telemetry"
 set "LAST_EXE_FILE=%TELEMETRY_ROOT%\.last_title_exe.txt"
 
-if not exist "%VESPER_EXE%" (
-    echo ERROR: Missing %VESPER_EXE%
-    echo Build it first with: cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --bin vesper
-    pause
-    exit /b 1
-)
-if not exist "%AGILITY_DLL%" (
-    echo NOTE: Agility SDK D3D12Core.dll not found at %AGILITY_DLL%; falling back to inbox D3D12.
-)
+rem Parse CLI arguments (--no-telemetry and optional title executable path)
+set "TITLE_EXE="
+set "TELEMETRY=1"
+if /i "%VESPER_NO_TELEMETRY%"=="1" set "TELEMETRY=0"
 
-set "TITLE_EXE=%~1"
-if "%TITLE_EXE%"=="" (
+:parse_args
+if "%~1"=="" goto :args_done
+if /i "%~1"=="--no-telemetry" (
+    set "TELEMETRY=0"
+    shift
+    goto :parse_args
+)
+if not defined TITLE_EXE set "TITLE_EXE=%~1"
+shift
+goto :parse_args
+:args_done
+
+if not defined TITLE_EXE (
     if exist "%LAST_EXE_FILE%" (
         for /f "usebackq delims=" %%E in ("%LAST_EXE_FILE%") do (
             if not defined TITLE_EXE set "TITLE_EXE=%%E"
         )
     )
 )
-if not exist "%TITLE_EXE%" set "TITLE_EXE="
-if "%TITLE_EXE%"=="" (
+if defined TITLE_EXE set "TITLE_EXE=%TITLE_EXE:"=%"
+if defined TITLE_EXE if not exist "%TITLE_EXE%" set "TITLE_EXE="
+if not defined TITLE_EXE (
     echo.
     echo Enter full path to your title executable ^(or drag-and-drop it onto scripts\launch.cmd^):
     set /p "TITLE_EXE=> "
 )
 if defined TITLE_EXE set "TITLE_EXE=%TITLE_EXE:"=%"
-if not exist "%TITLE_EXE%" (
-    echo ERROR: Missing title executable: %TITLE_EXE%
-    echo Usage: scripts\launch.cmd "D:\path\to\your\title.exe"
+if not defined TITLE_EXE (
+    echo ERROR: No title executable specified.
+    echo Usage: scripts\launch.cmd "D:\path\to\title.exe" [--no-telemetry]
     pause
     exit /b 1
 )
+if not exist "%TITLE_EXE%" (
+    echo ERROR: Missing title executable: %TITLE_EXE%
+    echo Usage: scripts\launch.cmd "D:\path\to\title.exe" [--no-telemetry]
+    pause
+    exit /b 1
+)
+
 if not exist "%TELEMETRY_ROOT%" mkdir "%TELEMETRY_ROOT%"
 > "%LAST_EXE_FILE%" (echo %TITLE_EXE%)
 
+:menu
+set "TELEM_BANNER=[OFF - Plain Play] (Press T to toggle ON)"
+if "%TELEMETRY%"=="1" set "TELEM_BANNER=[ON - Preferred]  (Press T to toggle OFF for plain play)"
+
 echo.
 echo ============================================================================
-echo   Vesper v0.9.0-rdna4-gpu-perf (RX 9070 XT / Console-Parity Dev Build)
-echo   100%% Native Res + RDNA 4 HW BVH4 RT + Agility SDK 1.614.1 + ReBAR Staging
+echo   Vesper - Windows x64 DX12 Runtime Launcher
+echo   Primary Focus: Native Xbox Series X 1440p (30 FPS target ^| No upscaling/frame-gen until native 30 FPS)
+echo   Telemetry    : %TELEM_BANNER%
 echo ============================================================================
-echo   [1] 1440p Native + HW RT + Telemetry + DRED (auto-zips logs)   [Default]
-echo   [2] 1080p Native + HW RT + Telemetry + DRED (auto-zips logs)
-echo   [3] 1440p Native + HW RT (Normal Play - No Telemetry Log)
-echo   [4] 1440p Native Series X - Non-RT Fast Mode + Telemetry
-echo   [5] Series S Native (Lowest RAM) + Telemetry
-echo   [6] 1080p Series X + FSR 4.1.2 Quality + Telemetry
+echo   [1] Xbox Series X -- 1440p Native  (2560x1440, HW RT - Primary Focus / Reference) [Default]
+echo   [2] Xbox Series X -- 1080p Native  (1920x1080, HW RT)
+echo   [3] Xbox Series S -- 1440p Native  (2560x1440, Non-RT - Best-effort; focus is Series X)
+echo   [4] Xbox Series S -- 1080p Native  (1920x1080, Non-RT - Best-effort; focus is Series X)
+echo   [5] Warm Shaders ^& Pipelines      (Runs shaders + warm with Series X [1] env)
+echo   [T] Toggle Telemetry ON / OFF
 echo.
 echo   TIP: Enable Windows Developer Mode on Win11 23H2 (auto on 24H2+) for ReBAR GPU Upload Heaps.
 echo   HOTKEYS: ~ Vesper Menu  ^|  F3 Cycle HUD (Basic / Advanced / Off)  ^|  F2 Toggle Mouse Look
 echo.
-choice /C 123456 /N /T 5 /D 1 /M "Select launch mode [1-6] (auto-starts [1] in 5s): "
-set "MODE=%ERRORLEVEL%"
+choice /C 12345T /N /T 8 /D 1 /M "Select option [1-5, T] (auto-starts [1] in 8s): "
+set "CHOICE_LVL=%ERRORLEVEL%"
+if "%CHOICE_LVL%"=="6" (
+    if "%TELEMETRY%"=="1" (
+        set "TELEMETRY=0"
+    ) else (
+        set "TELEMETRY=1"
+    )
+    goto :menu
+)
+set "MODE=%CHOICE_LVL%"
 
-rem --- Core scheduling, command-list threading, enhanced barriers & RX 9070 XT tuning ---
-set "VESPER_PRESET=rx9070xt"
+rem --- Core stability, threading, command lists, mesh launch & auto hardware preset ---
+set "VESPER_PRESET=auto"
+set "VESPER_FSR_4K="
 set "VESPER_MESH_LAUNCH=1"
 set "VESPER_ENHANCED_CLAMP=1"
 set "VESPER_COALESCE_BARRIERS=1"
@@ -191,111 +249,113 @@ set "VESPER_AMBIENT_REFLECT=0"
 set "VESPER_AMBIENT_SETTLE=250,3,2.0"
 set "VESPER_AMBIENT_FLOOR=0.0"
 
-rem Vesper HUD + interactive ~ Control Center Menu + PC keyboard & mouse mapping
+rem --- Vesper HUD + interactive ~ Control Center Menu + PC keyboard & mouse mapping ---
 set "VESPER_PANEL=1"
 set "VESPER_KBM_PC=1"
-
-set "DO_TELEMETRY="
-set "RUN_DIR="
-set "LOG_FILE="
+set "VESPER_METER_OCCLUDED=1"
 
 if "%MODE%"=="1" (
+    set "PROFILE=series-x-1440p-native"
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=2560x1440"
+    set "VESPER_RENDER_SCALE=1.0"
     set "VESPER_BORDERLESS=1"
     set "VESPER_BVH_BUILDER=1"
     set "VESPER_HW_BVH=1"
     set "VESPER_BVH_NO_HIT=0"
-    set "NO_COLOR=1"
-    set "VESPER_PIX_MARKERS=1"
-    set "VESPER_D3D12_DRED=light"
-    set "DO_TELEMETRY=1"
+    set "VESPER_MEMORY_CARD_MB=1792"
+    set "VESPER_CARD_WINDOWS_MB=1536"
+    set "VESPER_WINDOW_BUDGET_MB=1024"
 ) else if "%MODE%"=="2" (
+    set "PROFILE=series-x-1080p-native"
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=1920x1080"
+    set "VESPER_RENDER_SCALE=1.0"
     set "VESPER_BORDERLESS=1"
     set "VESPER_BVH_BUILDER=1"
     set "VESPER_HW_BVH=1"
     set "VESPER_BVH_NO_HIT=0"
-    set "NO_COLOR=1"
-    set "VESPER_PIX_MARKERS=1"
-    set "VESPER_D3D12_DRED=light"
-    set "DO_TELEMETRY=1"
+    set "VESPER_MEMORY_CARD_MB=1792"
+    set "VESPER_CARD_WINDOWS_MB=1536"
+    set "VESPER_WINDOW_BUDGET_MB=1024"
 ) else if "%MODE%"=="3" (
+    set "PROFILE=series-s-1440p-native"
+    set "CONSOLE=series-s"
+    set "VESPER_OUTPUT=2560x1440"
+    set "VESPER_RENDER_SCALE=1.0"
+    set "VESPER_BORDERLESS=1"
+    set "VESPER_BVH_BUILDER=0"
+    set "VESPER_HW_BVH=0"
+    set "VESPER_BVH_NO_HIT=1"
+    set "VESPER_AMBIENT=0.8"
+    set "VESPER_AMBIENT_AIR=0.10"
+    set "VESPER_AMBIENT_REFLECT=1.0"
+    set "VESPER_AMBIENT_FLOOR=0.01"
+    set "VESPER_MEMORY_CARD_MB=1280"
+    set "VESPER_CARD_WINDOWS_MB=1024"
+    set "VESPER_WINDOW_BUDGET_MB=768"
+) else if "%MODE%"=="4" (
+    set "PROFILE=series-s-1080p-native"
+    set "CONSOLE=series-s"
+    set "VESPER_OUTPUT=1920x1080"
+    set "VESPER_RENDER_SCALE=1.0"
+    set "VESPER_BORDERLESS=1"
+    set "VESPER_BVH_BUILDER=0"
+    set "VESPER_HW_BVH=0"
+    set "VESPER_BVH_NO_HIT=1"
+    set "VESPER_AMBIENT=0.8"
+    set "VESPER_AMBIENT_AIR=0.10"
+    set "VESPER_AMBIENT_REFLECT=1.0"
+    set "VESPER_AMBIENT_FLOOR=0.01"
+    set "VESPER_MEMORY_CARD_MB=1280"
+    set "VESPER_CARD_WINDOWS_MB=1024"
+    set "VESPER_WINDOW_BUDGET_MB=768"
+) else if "%MODE%"=="5" (
+    set "PROFILE=warm-series-x-1440p-native"
     set "CONSOLE=series-x"
     set "VESPER_OUTPUT=2560x1440"
+    set "VESPER_RENDER_SCALE=1.0"
     set "VESPER_BORDERLESS=1"
     set "VESPER_BVH_BUILDER=1"
     set "VESPER_HW_BVH=1"
     set "VESPER_BVH_NO_HIT=0"
-) else if "%MODE%"=="4" (
-    set "CONSOLE=series-x"
-    set "VESPER_OUTPUT=2560x1440"
-    set "VESPER_BORDERLESS=1"
-    set "VESPER_BVH_BUILDER=0"
-    set "VESPER_HW_BVH=0"
-    set "VESPER_BVH_NO_HIT=1"
-    set "VESPER_AMBIENT=0.8"
-    set "VESPER_AMBIENT_AIR=0.10"
-    set "VESPER_AMBIENT_REFLECT=1.0"
-    set "VESPER_AMBIENT_FLOOR=0.01"
-    set "NO_COLOR=1"
-    set "VESPER_PIX_MARKERS=1"
-    set "VESPER_D3D12_DRED=light"
-    set "DO_TELEMETRY=1"
-) else if "%MODE%"=="5" (
-    set "CONSOLE=series-s"
-    set "VESPER_OUTPUT="
-    set "VESPER_FSR_4K="
-    set "VESPER_BORDERLESS=1"
-    set "VESPER_BVH_BUILDER=0"
-    set "VESPER_HW_BVH=0"
-    set "VESPER_BVH_NO_HIT=1"
-    set "VESPER_AMBIENT=0.8"
-    set "VESPER_AMBIENT_AIR=0.10"
-    set "VESPER_AMBIENT_REFLECT=1.0"
-    set "VESPER_AMBIENT_FLOOR=0.01"
-    set "NO_COLOR=1"
-    set "VESPER_PIX_MARKERS=1"
-    set "VESPER_D3D12_DRED=light"
-    set "DO_TELEMETRY=1"
-) else if "%MODE%"=="6" (
-    set "CONSOLE=series-x"
-    set "VESPER_OUTPUT=1920x1080"
-    set "VESPER_FSR_4K=quality"
-    set "VESPER_BORDERLESS=1"
-    set "VESPER_BVH_BUILDER=0"
-    set "VESPER_HW_BVH=0"
-    set "VESPER_BVH_NO_HIT=1"
-    set "VESPER_AMBIENT=0.8"
-    set "VESPER_AMBIENT_AIR=0.10"
-    set "VESPER_AMBIENT_REFLECT=1.0"
-    set "VESPER_AMBIENT_FLOOR=0.01"
-    set "NO_COLOR=1"
-    set "VESPER_PIX_MARKERS=1"
-    set "VESPER_D3D12_DRED=light"
-    set "DO_TELEMETRY=1"
+    set "VESPER_MEMORY_CARD_MB=1792"
+    set "VESPER_CARD_WINDOWS_MB=1536"
+    set "VESPER_WINDOW_BUDGET_MB=1024"
+    goto :do_warmup
 )
 
-if defined DO_TELEMETRY (
+if /i "%CONSOLE%"=="series-s" (
+    echo.
+    echo NOTE: Series S profile is best-effort. Active development focus is Xbox Series X 1440p native.
+)
+
+set "RUN_DIR="
+set "RUN_ID="
+set "LOG_FILE="
+if "%TELEMETRY%"=="1" (
+    set "NO_COLOR=1"
+    set "VESPER_D3D12_DRED=light"
     if exist "%TELEMETRY_SCRIPT%" (
-        for /f "usebackq delims=" %%R in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%TELEMETRY_SCRIPT%" -Init -RootDir "%ROOT_DIR%" -Mode "%MODE%" -Console "%CONSOLE%" -Output "%VESPER_OUTPUT%" -HwBvh "%VESPER_HW_BVH%"`) do set "RUN_DIR=%%R"
+        for /f "usebackq delims=" %%R in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%TELEMETRY_SCRIPT%" -Init -RootDir "%ROOT_DIR%" -Profile "%PROFILE%" -Mode "%MODE%" -Console "%CONSOLE%" -Output "%VESPER_OUTPUT%" -HwBvh "%VESPER_HW_BVH%" -VesperExe "%VESPER_EXE%"`) do set "RUN_DIR=%%R"
     )
 )
 if defined RUN_DIR (
+    for %%I in ("%RUN_DIR%") do set "RUN_ID=%%~nxI"
     set "LOG_FILE=%RUN_DIR%\drive_telemetry.log"
     set "VESPER_FRAME_CSV=%RUN_DIR%\drive_frames.csv"
     set VESPER_ > "%RUN_DIR%\env.txt" 2>nul
 )
 
 echo.
-echo Launching mode %MODE% (--console %CONSOLE%)...
+echo Launching %PROFILE% (--console %CONSOLE%, output %VESPER_OUTPUT%)...
 pushd "%ROOT_DIR%"
 if defined LOG_FILE (
     echo Telemetry  : ENABLED ^(auto-zips report on exit^)
     echo Run folder : %RUN_DIR%
-    "%VESPER_EXE%" run "%TITLE_EXE%" --execute --console %CONSOLE% 2>"%LOG_FILE%"
+    "%VESPER_EXE%" run "%TITLE_EXE%" --execute --console %CONSOLE% >"%LOG_FILE%" 2>&1
 ) else (
+    echo Telemetry  : OFF ^(Plain Play^)
     "%VESPER_EXE%" run "%TITLE_EXE%" --execute --console %CONSOLE%
 )
 set "EXIT_CODE=%ERRORLEVEL%"
@@ -305,9 +365,10 @@ if defined RUN_DIR (
     echo.
     if exist "%TELEMETRY_SCRIPT%" (
         powershell -NoProfile -ExecutionPolicy Bypass -File "%TELEMETRY_SCRIPT%" -Finalize -RootDir "%ROOT_DIR%" -RunDir "%RUN_DIR%" -ExitCode %EXIT_CODE%
-    ) else (
-        echo Telemetry saved under: %RUN_DIR%
     )
+    echo Summary    : %RUN_DIR%\summary.txt
+    echo Report ZIP : %TELEMETRY_ROOT%\vesper_report_%RUN_ID%.zip
+    echo Share report in the pinned Telemetry issue: https://github.com/monte-alt/vesper/issues
     echo.
     pause
 ) else if not "%EXIT_CODE%"=="0" (
@@ -315,3 +376,35 @@ if defined RUN_DIR (
     echo Runtime exited with code %EXIT_CODE%.
     pause
 )
+exit /b %EXIT_CODE%
+
+:do_warmup
+set "TITLE_DIR="
+for %%I in ("%TITLE_EXE%") do set "TITLE_DIR=%%~dpI"
+if not "%TITLE_DIR:~3%"=="" if "%TITLE_DIR:~-1%"=="\" set "TITLE_DIR=%TITLE_DIR:~0,-1%"
+
+echo.
+echo ============================================================================
+echo   Warming Shaders ^& Pipelines (Series X [1] 1440p Native Env)
+echo ============================================================================
+echo   NOTE: Warmup only needs to be run once per Vesper build or env change.
+echo.
+pushd "%ROOT_DIR%"
+echo [1/2] Translating shaders in title directory...
+"%VESPER_EXE%" shaders "%TITLE_DIR%"
+set "EXIT_CODE=%ERRORLEVEL%"
+if "%EXIT_CODE%"=="0" (
+    echo.
+    echo [2/2] Pre-warming compiled pipelines...
+    "%VESPER_EXE%" warm
+    set "EXIT_CODE=%ERRORLEVEL%"
+)
+popd
+echo.
+if "%EXIT_CODE%"=="0" (
+    echo Warmup complete. You only need to re-run this after a new build or env change.
+) else (
+    echo Warmup exited with code %EXIT_CODE%.
+)
+pause
+exit /b %EXIT_CODE%

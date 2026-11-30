@@ -1,12 +1,12 @@
 name: Hardware Benchmark Report
-description: Share reproducible FPS, frame-time, VRAM, and RAM measurements on your GPU/CPU.
-title: "[BENCH] <GPU> - <Avg/Med FPS>"
+description: Share reproducible native 1440p/1080p driving metrics from your GPU/CPU.
+title: "[BENCH] <GPU> - <Profile> (<p50 FPS> / <p95 ms>)"
 labels: ["benchmark"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please do **not** upload proprietary assets, screenshots containing third-party artwork, or third-party studio/franchise names.
+        Please do **not** upload proprietary assets, screenshots containing third-party artwork, or third-party studio/franchise names. For standard driving runs, consider using the **Telemetry Report** template with `summary.txt` and `vesper_report_<run_id>.zip`.
   - type: input
     id: specs
     attributes:
@@ -17,14 +17,14 @@ body:
   - type: input
     id: revision
     attributes:
-      label: Commit Hash & Launch Preset
-      placeholder: "main @ xxxxxxx, launch.cmd [1] 1080p NO-FSR"
+      label: Commit Hash & Launch Profile
+      placeholder: "main @ 45635f9, launch.cmd [1] Series X 1440p Native"
     validations:
       required: true
   - type: textarea
     id: metrics
     attributes:
-      label: Measured Metrics & Notes
-      description: Include Avg FPS, Med FPS, Max FPS, p95 ms, GPU Busy %, Peak Private RAM, and Peak VRAM.
+      label: Measured Metrics & Telemetry Zip
+      description: Paste `summary.txt` or report p50 FPS/ms, p95 ms, p99 (1% low), >100 ms %, max >100 ms streak, GPU busy fast/slow %, and Peak Private RAM. Optionally drag-and-drop `telemetry\vesper_report_<run_id>.zip`.
     validations:
       required: true

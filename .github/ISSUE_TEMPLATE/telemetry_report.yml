@@ -1,0 +1,49 @@
+name: Telemetry Report
+description: Submit a driving telemetry summary and auto-bundled report zip from scripts\launch.cmd.
+title: "[TELEMETRY] <GPU> - <Profile> (<p50 FPS> / <p95 ms>)"
+labels: ["telemetry"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Clean-Room Policy:** Do **not** attach proprietary executables, memory dumps, keys, screenshots, or third-party studio/franchise/title names. Logs, `summary.txt`, and `telemetry\vesper_report_<run_id>.zip` only.
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Launch Profile (`scripts\launch.cmd`)
+      description: Select the profile you ran for this telemetry capture.
+      options:
+        - "[1] Series X — 1440p Native (HW RT · Primary Focus)"
+        - "[2] Series X — 1080p Native (HW RT)"
+        - "[3] Series S — 1440p Native (Non-RT · Best-Effort)"
+        - "[4] Series S — 1080p Native (Non-RT · Best-Effort)"
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Paste `telemetry\runs\<run_id>\summary.txt`
+      description: Paste the full contents of `summary.txt` generated when the run exited.
+      render: text
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ### Attach Auto-Bundled Report Zip
+        Drag and drop `telemetry\vesper_report_<run_id>.zip` directly into this issue (or a comment below). It contains sanitized `meta.json`, `env.txt`, `summary.txt`, `summary.json`, `drive_frames.csv`, and `drive_telemetry.log`.
+  - type: textarea
+    id: notes
+    attributes:
+      label: Visual, Stutter, or Crash Notes (1–3 lines)
+      description: Note whether you ran `[5]` shader/pipeline warmup beforehand, any stutters/visual glitches, or if a crash occurred.
+      placeholder: "Warmed with [5] first; drove ~8 min at 1440p native. Clean visuals, brief hitch entering dense intersection."
+    validations:
+      required: false
+  - type: checkboxes
+    id: clean_room
+    attributes:
+      label: Telemetry-Only Confirmation
+      options:
+        - label: This report contains telemetry/logs only (zero proprietary assets, dumps, keys, screenshots, or third-party studio/franchise names).
+          required: true

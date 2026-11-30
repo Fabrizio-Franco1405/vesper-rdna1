@@ -1,43 +1,103 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 240" width="1100" height="240" role="img" aria-label="Vesper DirectX 12 Compatibility Runtime">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 220" width="1100" height="220" role="img" aria-label="Vesper DirectX 12 Compatibility Runtime">
   <defs>
-    <linearGradient id="bgLight" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f8fafc"/>
-      <stop offset="60%" stop-color="#eef2ff"/>
-      <stop offset="100%" stop-color="#fff7ed"/>
+    <linearGradient id="bgAnodized" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f6f7f9"/>
+      <stop offset="55%" stop-color="#f0f2f5"/>
+      <stop offset="100%" stop-color="#e9ecf1"/>
     </linearGradient>
-    <linearGradient id="accentVLight" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#4f46e5"/>
-      <stop offset="55%" stop-color="#9333ea"/>
-      <stop offset="100%" stop-color="#ea580c"/>
+    <linearGradient id="borderSilver" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="40%" stop-color="#cbd2dc"/>
+      <stop offset="100%" stop-color="#b4becb"/>
     </linearGradient>
-    <linearGradient id="horizonLight" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#4f46e5" stop-opacity="0"/>
-      <stop offset="50%" stop-color="#9333ea" stop-opacity="0.5"/>
-      <stop offset="100%" stop-color="#ea580c" stop-opacity="0"/>
+    <linearGradient id="topSpecularLight" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="mercuryRibbonLight" x1="0" y1="0.2" x2="1" y2="0.8">
+      <stop offset="0%" stop-color="#646d7d" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#47505e" stop-opacity="0.22"/>
+      <stop offset="50%" stop-color="#1c2028" stop-opacity="0.30"/>
+      <stop offset="75%" stop-color="#646d7d" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#949eab" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="mercuryRibbonLightSub" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#949eab" stop-opacity="0"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="70%" stop-color="#7b8494" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#949eab" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="emblemWellLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#eef1f5"/>
+      <stop offset="100%" stop-color="#e2e6ed"/>
+    </linearGradient>
+    <linearGradient id="vFacetLeftLight" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#0f1116"/>
+      <stop offset="45%" stop-color="#2c333f"/>
+      <stop offset="100%" stop-color="#47505e"/>
+    </linearGradient>
+    <linearGradient id="vFacetRightLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#47505e"/>
+      <stop offset="55%" stop-color="#6b7585"/>
+      <stop offset="100%" stop-color="#1c2028"/>
+    </linearGradient>
+    <linearGradient id="wordmarkGunmetal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f1116"/>
+      <stop offset="55%" stop-color="#1c2028"/>
+      <stop offset="100%" stop-color="#47505e"/>
+    </linearGradient>
+    <linearGradient id="pillFillLight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e7ebf0"/>
     </linearGradient>
   </defs>
-  <rect width="1100" height="240" rx="18" fill="url(#bgLight)" stroke="#cbd5e1" stroke-width="1.5"/>
-  <g opacity="0.22" stroke="#6366f1" stroke-width="1">
-    <line x1="0" y1="185" x2="1100" y2="185"/>
-    <line x1="720" y1="0" x2="1100" y2="240"/>
-    <line x1="840" y1="0" x2="1100" y2="165"/>
+
+  <!-- Canvas -->
+  <rect x="0.75" y="0.75" width="1098.5" height="218.5" rx="16" fill="url(#bgAnodized)" stroke="#cbd2dc" stroke-width="1"/>
+  <line x1="28" y1="1.75" x2="1072" y2="1.75" stroke="url(#topSpecularLight)" stroke-width="1"/>
+
+  <!-- Architectural Hairlines -->
+  <g stroke="#cbd2dc" stroke-width="0.75" opacity="0.8">
+    <line x1="0" y1="176" x2="1100" y2="176"/>
+    <line x1="780" y1="1" x2="1040" y2="219"/>
+    <line x1="870" y1="1" x2="1100" y2="195"/>
   </g>
-  <rect x="44" y="184" width="1012" height="2" fill="url(#horizonLight)"/>
-  <g transform="translate(68, 52)">
-    <rect x="0" y="0" width="112" height="112" rx="24" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.5"/>
-    <polygon points="24,26 42,26 56,74 70,26 88,26 63,92 49,92" fill="url(#accentVLight)"/>
-    <polygon points="56,12 59,20 67,23 59,26 56,34 53,26 45,23 53,20" fill="#f59e0b"/>
+
+  <!-- Flowing Liquid-Mercury Specular Ribbons -->
+  <path d="M 18 148 C 180 62, 340 166, 560 96 C 760 34, 930 132, 1086 58"
+        fill="none" stroke="url(#mercuryRibbonLight)" stroke-width="2.2"/>
+  <path d="M 18 162 C 210 88, 370 184, 590 116 C 790 54, 945 144, 1086 78"
+        fill="none" stroke="url(#mercuryRibbonLightSub)" stroke-width="1.2"/>
+
+  <!-- Sculpted Gunmetal V Emblem -->
+  <g transform="translate(46, 48)">
+    <rect x="0" y="0" width="124" height="124" rx="24" fill="url(#emblemWellLight)" stroke="#bfc7d4" stroke-width="1"/>
+    <rect x="4" y="4" width="116" height="116" rx="20" fill="none" stroke="#ffffff" stroke-opacity="0.85" stroke-width="0.75"/>
+    <path d="M 14 84 C 36 44, 86 92, 110 38" fill="none" stroke="url(#mercuryRibbonLight)" stroke-width="2"/>
+    <polygon points="28,30 47,30 62,80 62,98 53,98" fill="url(#vFacetLeftLight)"/>
+    <polygon points="96,30 77,30 62,80 62,98 71,98" fill="url(#vFacetRightLight)"/>
+    <line x1="62" y1="80" x2="62" y2="98" stroke="#ffffff" stroke-opacity="0.6" stroke-width="0.85"/>
+    <polygon points="28,30 47,30 62,80 77,30 96,30 71,98 53,98" fill="none" stroke="#0f1116" stroke-opacity="0.25" stroke-width="0.75"/>
   </g>
-  <text x="208" y="108" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="54" font-weight="800" letter-spacing="8" fill="#0f172a">VESPER</text>
-  <text x="210" y="142" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="18" font-weight="500" fill="#475569">DirectX 12 Compatibility &amp; Renderer-Porting Runtime for Windows x64</text>
-  <g transform="translate(210, 198)" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="600">
-    <rect x="0" y="-14" width="88" height="24" rx="12" fill="#e0e7ff" stroke="#a5b4fc"/>
-    <text x="44" y="2" text-anchor="middle" fill="#3730a3">Rust 2024</text>
-    <rect x="100" y="-14" width="166" height="24" rx="12" fill="#f3e8ff" stroke="#d8b4fe"/>
-    <text x="183" y="2" text-anchor="middle" fill="#6b21a8">DX12 Agility 1.614.1</text>
-    <rect x="278" y="-14" width="150" height="24" rx="12" fill="#ffedd5" stroke="#fdba74"/>
-    <text x="353" y="2" text-anchor="middle" fill="#9a3412">AMD RDNA 4 Tuned</text>
-    <rect x="440" y="-14" width="92" height="24" rx="12" fill="#d1fae5" stroke="#6ee7b7"/>
-    <text x="486" y="2" text-anchor="middle" fill="#065f46">GPL-3.0</text>
+
+  <!-- Wordmark & Subtitle -->
+  <text x="202" y="96" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="52" font-weight="800" letter-spacing="11" fill="url(#wordmarkGunmetal)">VESPER</text>
+  <text x="204" y="128" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="16" font-weight="500" letter-spacing="0.4" fill="#47505e">DirectX 12 Compatibility Runtime · Windows x64</text>
+
+  <!-- Monochrome Metallic Spec Pills -->
+  <g transform="translate(204, 152)" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.2">
+    <rect x="0" y="0" width="266" height="28" rx="14" fill="url(#pillFillLight)" stroke="#b8c0cd" stroke-width="0.85"/>
+    <text x="133" y="18" text-anchor="middle" fill="#0f1116">Target: Native Series X 1440p · 30 FPS</text>
+
+    <rect x="276" y="0" width="264" height="28" rx="14" fill="url(#pillFillLight)" stroke="#cbd2dc" stroke-width="0.85"/>
+    <text x="408" y="18" text-anchor="middle" fill="#2a313c">No Upscaling / Frame Gen Until 30 FPS</text>
+
+    <rect x="550" y="0" width="224" height="28" rx="14" fill="url(#pillFillLight)" stroke="#cbd2dc" stroke-width="0.85"/>
+    <text x="662" y="18" text-anchor="middle" fill="#2a313c">Rust 2024 · DX12 Agility 1.614.1</text>
+
+    <rect x="784" y="0" width="76" height="28" rx="14" fill="url(#pillFillLight)" stroke="#cbd2dc" stroke-width="0.85"/>
+    <text x="822" y="18" text-anchor="middle" fill="#47505e">GPL-3.0</text>
   </g>
 </svg>

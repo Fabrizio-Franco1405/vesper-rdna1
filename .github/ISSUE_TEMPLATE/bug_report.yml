@@ -6,18 +6,18 @@ body:
   - type: markdown
     attributes:
       value: |
-        Do **not** attach proprietary executables, memory dumps, keys, or screenshots. Logs with addresses/flags only.
+        Do **not** attach proprietary executables, memory dumps, keys, screenshots, or third-party studio/franchise names. Logs, `summary.txt`, or `telemetry\vesper_report_<run_id>.zip` only.
   - type: input
     id: hardware
     attributes:
-      label: Hardware & Commit
-      placeholder: "GPU, VRAM, System RAM, Windows build, git commit"
+      label: Hardware, Commit & Launch Profile
+      placeholder: "GPU, VRAM, System RAM, Windows build, git commit, launch.cmd profile [1-4]"
     validations:
       required: true
   - type: textarea
     id: details
     attributes:
-      label: Steps to Reproduce, Switches & Log Snippet
-      description: List active VESPER_* switches and exact error/stderr snippet.
+      label: Steps to Reproduce, Switches & Log / Telemetry Snippet
+      description: Note whether `[5]` warmup was run first, list any custom VESPER_* overrides, paste error/stderr or `summary.txt`, and optionally drag-and-drop `telemetry\vesper_report_<run_id>.zip`.
     validations:
       required: true

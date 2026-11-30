@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Telemetry Quick Start (Preferred)
+    url: https://github.com/monte-alt/vesper/blob/main/README.md#telemetry-quick-start
+    about: How to run scripts\launch.cmd ([5] warmup, then [1]) and share summary.txt + vesper_report_<run>.zip.
   - name: Claimable Roadmap (Read First)
     url: https://github.com/monte-alt/vesper/blob/main/ROADMAP.md
-    about: Pick an Open VSP-XX task before opening a Task Claim or Pull Request.
+    about: Pick an Open VSP-XX task (and avoid the Maintainer Active Queue) before opening a Task Claim or Pull Request.

@@ -10,22 +10,23 @@
 
 ## Benchmark Comparison (Required for perf / GPU / memory changes)
 
-Hardware (CPU / RAM / GPU / Driver):
+Hardware (CPU / RAM / GPU / Driver) & `scripts\launch.cmd` profile:
 
 | Metric | Before (`main`) | After (this PR) |
 |---|---:|---:|
-| Avg FPS | | |
-| Med FPS | | |
-| Max / Settled FPS | | |
-| Med / p95 Frame Time (ms) | | |
+| p50 FPS / ms | | |
+| p95 Frame Time (ms) | | |
+| p99 ms (1% Low FPS) | | |
+| Frames >100 ms (%) | | |
+| Max >100 ms Streak (s) | | |
 | Peak Private RAM (MB) | | |
 
 ## Mandatory Verification Checklist
 
-- [ ] Diff obeys `AGENTS.md` and is strictly scoped to the claimed `VSP-XX` files
-- [ ] `cargo test -p xtask --locked` passes cleanly
-- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes with 0 warnings
-- [ ] `cargo test --workspace --locked -- --test-threads=1` passes
+- [ ] Diff obeys `AGENTS.md`, stays inside claimed `VSP-XX` files, and avoids the Maintainer Active Queue (`ROADMAP.md`)
+- [ ] `cargo xtask policy` and `cargo test -p xtask --locked` pass cleanly
+- [ ] `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` passes with 0 warnings
+- [ ] `cargo xtask test-fast` and `cargo test --workspace --locked -- --test-threads=1` pass
 - [ ] Safety gates remain enabled (`VESPER_WAIT_RESIDENT=textures`, indirect clamping intact) and steady-state visuals are verified clean
 - [ ] Contains zero proprietary assets, keys, dumps, screenshots, or third-party studio/franchise names
 - [ ] Ready for **3 independent peer reviews** (`peer-review-gate`) before maintainer review
