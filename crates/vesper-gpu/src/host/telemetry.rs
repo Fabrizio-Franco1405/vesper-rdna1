@@ -4,9 +4,87 @@
 use std::ffi::CStr;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Instant;
+
+/// Minimum per-frame draws sustained across `GAMEPLAY_STREAK_MIN` consecutive
+/// presented frames to treat the session as active 3D gameplay rather than
+/// boot logos, loading screens, or menus (which typically submit 3–40 draws).
+const GAMEPLAY_DRAWS_MIN: u64 = 200;
+const GAMEPLAY_STREAK_MIN: u32 = 20;
+
+static LAST_DRAWS_TOTAL: AtomicU64 = AtomicU64::new(u64::MAX);
+static GAMEPLAY_STREAK: AtomicU32 = AtomicU32::new(0);
+static IN_GAMEPLAY: AtomicBool = AtomicBool::new(false);
+static GAMEPLAY_START: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn step_gameplay_detector(
+    draws_total: u64,
+    now: Instant,
+    last_total: &AtomicU64,
+    streak: &AtomicU32,
+    in_gameplay: &AtomicBool,
+    started_at: &OnceLock<Instant>,
+) -> bool {
+    if in_gameplay.load(Ordering::Acquire) {
+        return false;
+    }
+    let prev = last_total.swap(draws_total, Ordering::AcqRel);
+    if prev == u64::MAX {
+        return false;
+    }
+    let delta = draws_total.saturating_sub(prev);
+    if delta >= GAMEPLAY_DRAWS_MIN {
+        if streak.fetch_add(1, Ordering::AcqRel) + 1 >= GAMEPLAY_STREAK_MIN {
+            started_at.get_or_init(|| now);
+            return !in_gameplay.swap(true, Ordering::AcqRel);
+        }
+    } else {
+        streak.store(0, Ordering::Release);
+    }
+    false
+}
+
+#[inline]
+fn observe_gameplay_draws(draws_total: u64) {
+    if IN_GAMEPLAY.load(Ordering::Acquire) {
+        return;
+    }
+    let now = Instant::now();
+    if step_gameplay_detector(
+        draws_total,
+        now,
+        &LAST_DRAWS_TOTAL,
+        &GAMEPLAY_STREAK,
+        &IN_GAMEPLAY,
+        &GAMEPLAY_START,
+    ) {
+        tracing::info!(
+            streak = GAMEPLAY_STREAK_MIN,
+            min_draws = GAMEPLAY_DRAWS_MIN,
+            "benchmark gameplay phase started"
+        );
+    }
+}
+
+/// Whether the title has sustained 3D gameplay draws past menus/loading.
+#[inline]
+pub fn in_gameplay() -> bool {
+    IN_GAMEPLAY.load(Ordering::Acquire)
+}
+
+/// Milliseconds elapsed since 3D gameplay began, or `None` while still in boot/menus.
+#[inline]
+pub fn gameplay_elapsed_ms() -> Option<u64> {
+    if !in_gameplay() {
+        return None;
+    }
+    GAMEPLAY_START
+        .get()
+        .map(|t| t.elapsed().as_millis() as u64)
+}
 
 /// Accumulated submission preparation microseconds since the last presented
 /// frame (`VESPER_FRAME_CSV`).
@@ -263,8 +341,10 @@ fn csv_logger() -> Option<&'static CsvLogger> {
         .as_ref()
 }
 
-/// Records one presented frame to `VESPER_FRAME_CSV` when enabled.
+/// Records one presented frame to `VESPER_FRAME_CSV` when enabled, and updates
+/// the sustained-3D gameplay detector (`in_gameplay` / `gameplay_elapsed_ms`).
 pub(crate) fn record_frame(draws_total: u64) {
+    observe_gameplay_draws(draws_total);
     let Some(logger) = csv_logger() else {
         return;
     };
@@ -407,5 +487,44 @@ mod tests {
         let snap = sample_os_health().expect("Win32 OS health query should succeed");
         assert!(snap.ws_mb > 0);
         assert!(snap.phys_free_mb > 0);
+    }
+
+    #[test]
+    fn gameplay_detector_latches_only_after_sustained_3d_draws() {
+        let last = AtomicU64::new(u64::MAX);
+        let streak = AtomicU32::new(0);
+        let active = AtomicBool::new(false);
+        let started = OnceLock::new();
+        let t0 = Instant::now();
+        let mut total = 100u64;
+
+        // First frame only initializes `last`; low-draw menu frames never latch.
+        assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+        for _ in 0..30 {
+            total += 25;
+            assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+        }
+        assert!(!active.load(Ordering::Acquire));
+
+        // 19 high-draw frames followed by 1 menu frame resets streak.
+        for _ in 0..(GAMEPLAY_STREAK_MIN - 1) {
+            total += GAMEPLAY_DRAWS_MIN;
+            assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+        }
+        total += 10;
+        assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+        assert_eq!(streak.load(Ordering::Acquire), 0);
+
+        // 20 consecutive high-draw frames latches once and records start timestamp.
+        for i in 1..=GAMEPLAY_STREAK_MIN {
+            total += GAMEPLAY_DRAWS_MIN + 500;
+            let transitioned = step_gameplay_detector(total, t0, &last, &streak, &active, &started);
+            assert_eq!(transitioned, i == GAMEPLAY_STREAK_MIN);
+        }
+        assert!(active.load(Ordering::Acquire));
+        assert!(started.get().is_some());
+        // Subsequent high-draw frames do not re-trigger transition.
+        total += 5000;
+        assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
     }
 }

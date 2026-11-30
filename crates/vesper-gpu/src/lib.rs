@@ -115,6 +115,16 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::telemetry::{gameplay_elapsed_ms, in_gameplay};
+#[cfg(not(windows))]
+pub fn in_gameplay() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn gameplay_elapsed_ms() -> Option<u64> {
+    None
+}
 
 /// Whether `switch` is on now, if it is one of those `VESPER_AB` turns on and
 /// off while the title runs (`ab`).
