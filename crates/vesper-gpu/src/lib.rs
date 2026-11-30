@@ -126,6 +126,71 @@ pub fn gameplay_elapsed_ms() -> Option<u64> {
     None
 }
 
+/// Multi-scene benchmark telemetry gating & monotonic CSV clock helpers.
+pub mod bench_telemetry {
+    #[cfg(windows)]
+    pub use crate::host::telemetry::{
+        bench_loading_active, bench_scene_id, bench_texture_queue, csv_elapsed_ms,
+        flush_bench_shots, in_active_gameplay, in_gameplay, play_loading_active, presented_frames,
+        record_dstorage_open, record_dstorage_read, request_bench_shot, set_bench_mode,
+        set_bench_scene, set_bench_status,
+    };
+
+    #[cfg(not(windows))]
+    pub fn in_gameplay() -> bool {
+        false
+    }
+    #[cfg(not(windows))]
+    pub fn in_active_gameplay() -> bool {
+        false
+    }
+    #[cfg(not(windows))]
+    pub fn presented_frames() -> u64 {
+        0
+    }
+    #[cfg(not(windows))]
+    pub fn bench_texture_queue() -> (u64, u64) {
+        (0, 0)
+    }
+    #[cfg(not(windows))]
+    pub fn flush_bench_shots(_timeout_ms: u64) {}
+    #[cfg(not(windows))]
+    pub fn set_bench_mode(_enabled: bool) {}
+    #[cfg(not(windows))]
+    pub fn set_bench_scene(_scene_id: u32, _active: bool) {}
+    #[cfg(not(windows))]
+    pub fn bench_scene_id() -> u32 {
+        0
+    }
+    #[cfg(not(windows))]
+    pub fn bench_loading_active() -> bool {
+        false
+    }
+    #[cfg(not(windows))]
+    pub fn play_loading_active() -> bool {
+        false
+    }
+    #[cfg(not(windows))]
+    pub fn record_dstorage_open(_archive: &str) {}
+    #[cfg(not(windows))]
+    pub fn record_dstorage_read(_archive: &str, _bytes: u64) {}
+    #[cfg(not(windows))]
+    pub fn set_bench_status(
+        _scene_num: u32,
+        _total_scenes: u32,
+        _title: &str,
+        _detail: &str,
+        _progress_pct: u32,
+    ) {
+    }
+    #[cfg(not(windows))]
+    pub fn request_bench_shot(_path: std::path::PathBuf) {}
+    #[cfg(not(windows))]
+    pub fn csv_elapsed_ms() -> Option<f64> {
+        None
+    }
+}
+
 /// Whether `switch` is on now, if it is one of those `VESPER_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]

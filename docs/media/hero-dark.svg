@@ -1,43 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 240" width="1100" height="240" role="img" aria-label="Vesper DirectX 12 Compatibility Runtime">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 248" width="1100" height="248" role="img" aria-label="Vesper v0.9.0 DirectX 12 Compatibility Runtime">
   <defs>
-    <linearGradient id="bgDark" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b0f1a"/>
-      <stop offset="55%" stop-color="#13162b"/>
-      <stop offset="100%" stop-color="#1b1328"/>
-    </linearGradient>
-    <linearGradient id="accentV" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#818cf8"/>
-      <stop offset="55%" stop-color="#c084fc"/>
-      <stop offset="100%" stop-color="#fb923c"/>
-    </linearGradient>
-    <linearGradient id="horizonGlow" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#6366f1" stop-opacity="0"/>
-      <stop offset="50%" stop-color="#c084fc" stop-opacity="0.7"/>
-      <stop offset="100%" stop-color="#fb923c" stop-opacity="0"/>
+    <radialGradient id="crimsonWashDark" cx="76%" cy="16%" r="58%">
+      <stop offset="0%" stop-color="#DC3E42" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#08090B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="horizonRuleDark" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#DC3E42" stop-opacity="0"/>
+      <stop offset="16%" stop-color="#DC3E42" stop-opacity="0.72"/>
+      <stop offset="68%" stop-color="#F47A7E" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#DC3E42" stop-opacity="0"/>
     </linearGradient>
   </defs>
-  <rect width="1100" height="240" rx="18" fill="url(#bgDark)" stroke="#262b44" stroke-width="1.5"/>
-  <g opacity="0.2" stroke="#6366f1" stroke-width="1">
-    <line x1="0" y1="185" x2="1100" y2="185"/>
-    <line x1="720" y1="0" x2="1100" y2="240"/>
-    <line x1="840" y1="0" x2="1100" y2="165"/>
+
+  <rect x="0.75" y="0.75" width="1098.5" height="246.5" rx="18" fill="#08090B" stroke="#222630" stroke-width="1.5"/>
+  <rect x="0.75" y="0.75" width="1098.5" height="246.5" rx="18" fill="url(#crimsonWashDark)"/>
+
+  <!-- Subtle architectural gridlines -->
+  <g opacity="0.28" stroke="#1D2129" stroke-width="1">
+    <line x1="0" y1="184" x2="1100" y2="184"/>
+    <line x1="770" y1="0" x2="1100" y2="248"/>
+    <line x1="885" y1="0" x2="1100" y2="162"/>
   </g>
-  <rect x="44" y="184" width="1012" height="2" fill="url(#horizonGlow)"/>
-  <g transform="translate(68, 52)">
-    <rect x="0" y="0" width="112" height="112" rx="24" fill="#13182b" stroke="#313961" stroke-width="1.5"/>
-    <polygon points="24,26 42,26 56,74 70,26 88,26 63,92 49,92" fill="url(#accentV)"/>
-    <polygon points="56,12 59,20 67,23 59,26 56,34 53,26 45,23 53,20" fill="#fbbf24"/>
+  <rect x="44" y="183" width="1012" height="1.5" fill="url(#horizonRuleDark)"/>
+
+  <!-- Canonical Vesper Prism Emblem Tile -->
+  <g transform="translate(56, 42)">
+    <rect x="0" y="0" width="112" height="112" rx="24" fill="#101216" stroke="#2B303C" stroke-width="1.5"/>
+    <g transform="translate(20, 20) scale(2.25)">
+      <path d="M5.5 7.5L16 26.5L12.1 26.5L2 7.5H5.5Z" fill="#F2F3F5"/>
+      <path d="M26.5 7.5L16 26.5L19.9 26.5L30 7.5H26.5Z" fill="#DC3E42"/>
+      <path d="M12.2 7.5L16 14.8L19.8 7.5H12.2Z" fill="#F47A7E" fill-opacity="0.92"/>
+    </g>
   </g>
-  <text x="208" y="108" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="54" font-weight="800" letter-spacing="8" fill="#f8fafc">VESPER</text>
-  <text x="210" y="142" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="18" font-weight="500" fill="#cbd5e1">DirectX 12 Compatibility &amp; Renderer-Porting Runtime for Windows x64</text>
-  <g transform="translate(210, 198)" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="600">
-    <rect x="0" y="-14" width="88" height="24" rx="12" fill="#1e243d" stroke="#3b4370"/>
-    <text x="44" y="2" text-anchor="middle" fill="#a5b4fc">Rust 2024</text>
-    <rect x="100" y="-14" width="166" height="24" rx="12" fill="#1e243d" stroke="#3b4370"/>
-    <text x="183" y="2" text-anchor="middle" fill="#e9d5ff">DX12 Agility 1.614.1</text>
-    <rect x="278" y="-14" width="150" height="24" rx="12" fill="#2a1f2d" stroke="#6b3d52"/>
-    <text x="353" y="2" text-anchor="middle" fill="#fdba74">AMD RDNA 4 Tuned</text>
-    <rect x="440" y="-14" width="92" height="24" rx="12" fill="#162a26" stroke="#28594e"/>
-    <text x="486" y="2" text-anchor="middle" fill="#6ee7b7">GPL-3.0</text>
+
+  <!-- Wordmark + v0.9.0 pill -->
+  <text x="196" y="102" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="52" font-weight="800" letter-spacing="9" fill="#F2F3F5">VESPER</text>
+  <g transform="translate(492, 74)">
+    <rect x="0" y="0" width="76" height="28" rx="8" fill="#241216" stroke="#6C262A" stroke-width="1.2"/>
+    <text x="38" y="18.5" text-anchor="middle" font-family="JetBrains Mono, Consolas, monospace" font-size="13" font-weight="600" fill="#F47A7E">v0.9.0</text>
+  </g>
+  <text x="198" y="138" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="17" font-weight="500" fill="#9CA1AC">DirectX 12 Compatibility &amp; Renderer-Porting Runtime · Windows x64</text>
+
+  <!-- Pill Strip -->
+  <g transform="translate(198, 212)" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12" font-weight="600">
+    <rect x="0" y="-14" width="236" height="26" rx="13" fill="#241216" stroke="#6C262A"/>
+    <text x="118" y="3" text-anchor="middle" fill="#F47A7E">Target: Native Series X 1440p · 30 FPS</text>
+
+    <rect x="248" y="-14" width="246" height="26" rx="13" fill="#16191F" stroke="#2C313D"/>
+    <text x="371" y="3" text-anchor="middle" fill="#D4D8E0">No Upscaling / Frame Gen Until 30 FPS</text>
+
+    <rect x="506" y="-14" width="188" height="26" rx="13" fill="#16191F" stroke="#2C313D"/>
+    <text x="600" y="3" text-anchor="middle" fill="#9CA1AC">Rust 2024 · Agility 1.614.1</text>
+
+    <rect x="706" y="-14" width="84" height="26" rx="13" fill="#10251C" stroke="#245C42"/>
+    <text x="748" y="3" text-anchor="middle" fill="#2EC27E">GPL-3.0</text>
   </g>
 </svg>

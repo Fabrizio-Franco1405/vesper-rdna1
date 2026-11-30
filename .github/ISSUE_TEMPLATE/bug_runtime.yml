@@ -1,0 +1,61 @@
+name: Runtime / In-Game Bug Report (vesper.exe)
+description: Report a crash, GPU hang/DRED fault, rendering or lighting artifact, loading screen issue, audio bug, or input problem in vesper.exe.
+title: "[GAME] <concise summary>"
+labels: ["bug", "runtime"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for issues inside **`vesper.exe`** (crashes, device-removed / DRED faults, visual/RT artifacts, loading screen, audio, input, or gameplay stutters).
+
+        > **Asset Policy:** Do **not** attach proprietary executables, memory dumps, decrypted assets, keys, or raw copyrighted screenshots. Attach your local-only, auto-redacted `vesper_report_*.zip` and `summary.txt` from the **Telemetry** tab.
+  - type: checkboxes
+    id: known_bugs
+    attributes:
+      label: Known Runtime Issues & Pre-Flight Checklist
+      description: Please check these common causes first.
+      options:
+        - label: I pre-warmed shaders and pipelines (**Warm Cache → Warm Pipelines Now**) for my current GPU driver & Vesper build.
+          required: false
+        - label: First boot after a fresh install or driver update takes longer while populating `<cache_dir>\driver-cache` (subsequent launches are fast).
+          required: false
+        - label: During the Vesper loading screen, pressing `F3` peeks underneath if a prompt appears; `VESPER_LOADING_SCREEN=0` restores the stock loading screen.
+          required: false
+        - label: I confirmed this report contains no proprietary game files, dumps, keys, or copyrighted screenshots.
+          required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware, Driver, OS & Vesper Build
+      placeholder: "Ryzen 7 5800X3D · 32 GB RAM · RX 9070 XT 16 GB (ReBAR ON) · Win11 24H2 · v0.9.0 (710a73f)"
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Issue Category
+      options:
+        - Crash / Hang / Device Removed (DRED)
+        - Loading Screen / Intro Skip / Startup
+        - Rendering / Lighting / Hardware Ray Tracing
+        - Performance / Stutter / Memory Pressure
+        - Audio / Mute / XAudio2
+        - Keyboard, Mouse, or Controller Input
+        - In-Game HUD (F3) or Control Center (~)
+        - Build / Compilation Error
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Active Profile & Custom Switches
+      placeholder: "1440p Native · HW RT (default switches, or list any custom VESPER_* overrides)"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Steps to Reproduce, `summary.txt` & Log Excerpt
+      description: Drag-and-drop your auto-redacted `vesper_report_*.zip` here and paste `summary.txt` or the relevant error/DRED lines.
+    validations:
+      required: true

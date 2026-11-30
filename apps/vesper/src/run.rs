@@ -179,6 +179,16 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let skip_intro = std::env::var("VESPER_SKIP_INTRO")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if skip_intro {
+        tracing::info!("VESPER_SKIP_INTRO=1: Bink2 boot intro skip hooks armed");
+    }
+    let intro_resolver = IntroSkipResolver {
+        inner: &with_dlls,
+        enabled: skip_intro,
+    };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -195,7 +205,7 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(&intro_resolver, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -236,6 +246,11 @@ pub fn run(
             }
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
+    }
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        crate::bench_runner::maybe_install(image.base(), size);
     }
     // The output size and render scale (VESPER_OUTPUT, VESPER_RENDER_SCALE,
     // VESPER_UPSCALER; each off without it). With a FidelityFX profile
@@ -406,6 +421,304 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// Standard RAD Bink2 `BINK` struct header prefix (`Width`, `Height`, `Frames`,
+/// `FrameNum`, `LastFrameNum`).
+#[cfg(windows)]
+#[repr(C)]
+struct BinkHeader {
+    width: u32,
+    height: u32,
+    frames: u32,
+    frame_num: u32,
+    last_frame_num: u32,
+}
+
+#[cfg(windows)]
+static REAL_BINK_WAIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_SET_VOLUME: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_DO_FRAME: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_DO_FRAME_ASYNC_MULTI: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_DO_FRAME_ASYNC_WAIT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_NEXT_FRAME: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_SHOULD_SKIP: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_SET_WILL_LOOP: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static REAL_BINK_GOTO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(windows)]
+static SKIPPED_BINK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Advances an active boot-time `HBINK` handle directly to its final frame
+/// without decoding video frames (`BINKGOTOQUICK | BINKGOTOQUICKSOUND = 3`),
+/// setting both `FrameNum` and `LastFrameNum` to `Frames` so the title's
+/// end-of-movie check completes cleanly on Frame 1.
+#[cfg(windows)]
+unsafe fn fast_finish_bink(hbink: *mut std::ffi::c_void) {
+    if hbink.is_null() {
+        return;
+    }
+    // SAFETY: `hbink` is a live `HBINK` handle returned by `BinkOpen*`.
+    let hdr = unsafe { &mut *(hbink.cast::<BinkHeader>()) };
+    let frames = hdr.frames;
+    if frames == 0 {
+        return;
+    }
+    if hdr.last_frame_num < frames || hdr.frame_num < frames {
+        let goto_addr = REAL_BINK_GOTO.load(std::sync::atomic::Ordering::Acquire);
+        if goto_addr != 0 {
+            type BinkGotoFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, i32);
+            // SAFETY: `goto_addr` was resolved directly from the loaded Bink2 DLL.
+            let f: BinkGotoFn = unsafe { std::mem::transmute(goto_addr) };
+            // Flags 3 = BINKGOTOQUICK | BINKGOTOQUICKSOUND (no frame decode).
+            unsafe { f(hbink, frames, 3) };
+        }
+        hdr.frame_num = frames;
+        hdr.last_frame_num = frames;
+        let n = SKIPPED_BINK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::info!(
+            movie = n,
+            frames,
+            width = hdr.width,
+            height = hdr.height,
+            "VESPER_SKIP_INTRO: fast-finished boot Bink2 movie to final frame"
+        );
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn fast_bink_wait(hbink: *mut std::ffi::c_void) -> i32 {
+    if !vesper_hle::bench_telemetry::in_gameplay() {
+        return 0;
+    }
+    let orig = REAL_BINK_WAIT.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    type BinkWaitFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+    // SAFETY: `orig` was resolved directly from the loaded Bink2 DLL export.
+    let f: BinkWaitFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn quiet_bink_set_volume(
+    hbink: *mut std::ffi::c_void,
+    track_id: u32,
+    volume: i32,
+) {
+    let orig = REAL_BINK_SET_VOLUME.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let eff_vol = if !vesper_hle::bench_telemetry::in_gameplay() {
+        0
+    } else {
+        volume
+    };
+    type BinkSetVolFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, i32);
+    // SAFETY: `orig` was resolved directly from the loaded Bink2 DLL export.
+    let f: BinkSetVolFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink, track_id, eff_vol) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn skip_bink_do_frame(hbink: *mut std::ffi::c_void) -> i32 {
+    if !vesper_hle::bench_telemetry::in_gameplay() {
+        unsafe { fast_finish_bink(hbink) };
+        return 0;
+    }
+    let orig = REAL_BINK_DO_FRAME.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    type BinkDoFrameFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+    let f: BinkDoFrameFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn skip_bink_do_frame_async_multi(
+    hbink: *mut std::ffi::c_void,
+    threads: *mut u32,
+    num_threads: i32,
+) -> i32 {
+    if !vesper_hle::bench_telemetry::in_gameplay() {
+        unsafe { fast_finish_bink(hbink) };
+        return 1;
+    }
+    let orig = REAL_BINK_DO_FRAME_ASYNC_MULTI.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    type BinkAsyncMultiFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32, i32) -> i32;
+    let f: BinkAsyncMultiFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink, threads, num_threads) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn skip_bink_do_frame_async_wait(
+    hbink: *mut std::ffi::c_void,
+    wait_us: i32,
+) -> i32 {
+    if !vesper_hle::bench_telemetry::in_gameplay() {
+        return 1;
+    }
+    let orig = REAL_BINK_DO_FRAME_ASYNC_WAIT.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return 1;
+    }
+    type BinkAsyncWaitFn = unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i32;
+    let f: BinkAsyncWaitFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink, wait_us) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn skip_bink_next_frame(hbink: *mut std::ffi::c_void) {
+    if !vesper_hle::bench_telemetry::in_gameplay() {
+        unsafe { fast_finish_bink(hbink) };
+        return;
+    }
+    let orig = REAL_BINK_NEXT_FRAME.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    type BinkNextFrameFn = unsafe extern "system" fn(*mut std::ffi::c_void);
+    let f: BinkNextFrameFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn skip_bink_should_skip(hbink: *mut std::ffi::c_void) -> i32 {
+    if !vesper_hle::bench_telemetry::in_gameplay() {
+        return 0;
+    }
+    let orig = REAL_BINK_SHOULD_SKIP.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    type BinkShouldSkipFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+    let f: BinkShouldSkipFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink) }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn skip_bink_set_will_loop(hbink: *mut std::ffi::c_void, on_off: i32) {
+    let orig = REAL_BINK_SET_WILL_LOOP.load(std::sync::atomic::Ordering::Acquire);
+    if orig == 0 {
+        return;
+    }
+    let eff = if !vesper_hle::bench_telemetry::in_gameplay() {
+        0
+    } else {
+        on_off
+    };
+    type BinkWillLoopFn = unsafe extern "system" fn(*mut std::ffi::c_void, i32);
+    let f: BinkWillLoopFn = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hbink, eff) }
+}
+
+/// Optional boot-time Bink2 fast-finish & mute wrapper (`VESPER_SKIP_INTRO=1`).
+/// Only active before 3D gameplay begins; passes 100% straight through afterwards.
+#[cfg(windows)]
+struct IntroSkipResolver<'a> {
+    inner: &'a dyn vesper_loader::ImportResolver,
+    enabled: bool,
+}
+
+#[cfg(windows)]
+impl vesper_loader::ImportResolver for IntroSkipResolver<'_> {
+    fn resolve(&self, dll: &str, symbol: &vesper_pe::ImportSymbol) -> vesper_loader::Resolution {
+        let res = self.inner.resolve(dll, symbol);
+        if !self.enabled || !dll.to_ascii_lowercase().starts_with("bink2") {
+            return res;
+        }
+        if let vesper_loader::Resolution::Found { address, provenance } = res
+            && let vesper_pe::ImportSymbol::Name { name, .. } = symbol
+        {
+            match name.as_str() {
+                "BinkGoto" => {
+                    REAL_BINK_GOTO.store(address, std::sync::atomic::Ordering::Release);
+                    return res;
+                }
+                "BinkWait" => {
+                    REAL_BINK_WAIT.store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: fast_bink_wait as *const () as usize,
+                        provenance,
+                    };
+                }
+                "BinkSetVolume" => {
+                    REAL_BINK_SET_VOLUME.store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: quiet_bink_set_volume as *const () as usize,
+                        provenance,
+                    };
+                }
+                "BinkDoFrame" => {
+                    REAL_BINK_DO_FRAME.store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: skip_bink_do_frame as *const () as usize,
+                        provenance,
+                    };
+                }
+                "BinkDoFrameAsyncMulti" => {
+                    REAL_BINK_DO_FRAME_ASYNC_MULTI
+                        .store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: skip_bink_do_frame_async_multi as *const () as usize,
+                        provenance,
+                    };
+                }
+                "BinkDoFrameAsyncWait" => {
+                    REAL_BINK_DO_FRAME_ASYNC_WAIT
+                        .store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: skip_bink_do_frame_async_wait as *const () as usize,
+                        provenance,
+                    };
+                }
+                "BinkNextFrame" => {
+                    REAL_BINK_NEXT_FRAME.store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: skip_bink_next_frame as *const () as usize,
+                        provenance,
+                    };
+                }
+                "BinkShouldSkip" => {
+                    REAL_BINK_SHOULD_SKIP.store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: skip_bink_should_skip as *const () as usize,
+                        provenance,
+                    };
+                }
+                "BinkSetWillLoop" => {
+                    REAL_BINK_SET_WILL_LOOP.store(address, std::sync::atomic::Ordering::Release);
+                    return vesper_loader::Resolution::Found {
+                        address: skip_bink_set_will_loop as *const () as usize,
+                        provenance,
+                    };
+                }
+                _ => {}
+            }
+        }
+        res
+    }
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.

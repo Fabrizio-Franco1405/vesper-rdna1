@@ -2021,6 +2021,10 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 && let SyncPlan::Barrier { desc, .. } = plan
                 && crate::host::host().is_some_and(|h| h.enhanced_barriers())
             {
+                // Always widen indirect-argument sync targets for both Vesper's
+                // compute indirect clamper AND `VESPER_MESH_LAUNCH=1`'s
+                // Amplification Shader (`SYNC_VERTEX_SHADING | ACCESS_SHADER_RESOURCE`).
+                let desc = widen_for_indirect_clamp(desc);
                 // Range narrowing: when the title specifies a concrete buffer range
                 // that resolves cleanly to one existing host shadow buffer, emit a
                 // scoped `D3D12_BUFFER_BARRIER` instead of a global barrier.
@@ -2032,7 +2036,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                     && let Some(shadow) = crate::shadow::peek(address, size)
                     && crate::indirect::uav_capable(&shadow.buffer)
                 {
-                    list.keep(&shadow.buffer);
+                    list.keep_shadow(&shadow);
                     let buf_barrier = crate::indirect::enhanced_buffer_barrier(
                         &shadow.buffer,
                         D3D12_BARRIER_SYNC(desc.sync_before as i32),

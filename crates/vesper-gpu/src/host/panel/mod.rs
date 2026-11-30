@@ -12,43 +12,68 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Media::Audio::{
+    IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
+    MMDeviceEnumerator, eConsole, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::core::Interface;
 use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow, GetWindowThreadProcessId};
 
-use self::draw2d::{Canvas, auto_scale, bpp};
-use self::font::{draw_hero_numerals, text_width};
+use self::draw2d::{Canvas, auto_scale, bpp, encode, lerp_rgb, smooth_exp};
+use self::font::Weight;
 use self::menu::{MenuState, menu_origin, paint_menu};
 use super::{Host, HostList, transition};
 
 const EVERY: Duration = Duration::from_millis(125);
+const ANIM_INTERVAL: Duration = Duration::from_millis(33);
 const HISTORY: usize = 180;
 const UPLOADS: usize = 4;
 
-pub(super) const BASIC_W: u32 = 360;
-pub(super) const BASIC_H: u32 = 140;
-pub(super) const ADV_W: u32 = 500;
-pub(super) const ADV_H: u32 = 416;
-pub(super) const MENU_W: u32 = 520;
-pub(super) const MENU_H: u32 = 496;
+/// Build version + short git hash injected by `build.rs` (e.g. `v0.5.0 · 710a73f`).
+pub(super) const BUILD_TAG: &str = env!("VESPER_BUILD_TAG");
 
-// Vesper Dusk palette (sRGB).
-pub(super) const CARD_TOP: [u8; 3] = [11, 15, 27];
-pub(super) const CARD_BOT: [u8; 3] = [17, 22, 41];
-pub(super) const BORDER: [u8; 3] = [38, 48, 80];
-pub(super) const WELL_BG: [u8; 3] = [8, 11, 20];
-pub(super) const WELL_BORDER: [u8; 3] = [29, 37, 61];
-pub(super) const WHITE: [u8; 3] = [241, 245, 249];
-pub(super) const MUTED: [u8; 3] = [148, 163, 184];
-pub(super) const SEP: [u8; 3] = [71, 85, 105];
-pub(super) const INDIGO: [u8; 3] = [129, 140, 248];
-pub(super) const VIOLET: [u8; 3] = [168, 85, 247];
-pub(super) const AMBER: [u8; 3] = [251, 146, 60];
-pub(super) const EMERALD: [u8; 3] = [52, 211, 153];
-pub(super) const GOLD: [u8; 3] = [251, 191, 36];
-pub(super) const CORAL: [u8; 3] = [248, 113, 113];
-pub(super) const CYAN: [u8; 3] = [56, 189, 248];
-pub(super) const BAR_BG: [u8; 3] = [26, 33, 54];
+pub(super) const BASIC_W: u32 = 412;
+pub(super) const BASIC_H: u32 = 156;
+pub(super) const ADV_W: u32 = 532;
+pub(super) const ADV_H: u32 = 432;
+pub(super) const MENU_W: u32 = 568;
+pub(super) const MENU_H: u32 = 544;
+const BENCH_CARD_W: u32 = 568;
+const BENCH_CARD_H: u32 = 200;
+const PLAY_LOAD_W: u32 = 620;
+const PLAY_LOAD_H: u32 = 264;
+
+// Canonical Vesper Launcher Root Design Language — Carbon-Graphite + Studio Crimson (sRGB).
+pub(super) const WELL_BG: [u8; 3] = [8, 9, 11];
+pub(super) const SURFACE: [u8; 3] = [16, 18, 22];
+pub(super) const SURFACE_RAISED: [u8; 3] = [22, 25, 31];
+pub(super) const SURFACE_HOVER: [u8; 3] = [29, 33, 41];
+pub(super) const SURFACE_ACTIVE: [u8; 3] = [36, 18, 22];
+pub(super) const BORDER: [u8; 3] = [34, 38, 46];
+pub(super) const DIVIDER: [u8; 3] = [26, 30, 38];
+pub(super) const BORDER_BRIGHT: [u8; 3] = [56, 62, 74];
+pub(super) const TRACK: [u8; 3] = [29, 33, 41];
+pub(super) const WHITE: [u8; 3] = [242, 243, 245];
+pub(super) const MUTED: [u8; 3] = [156, 161, 172];
+pub(super) const DIM: [u8; 3] = [101, 107, 120];
+
+// Studio Crimson brand accent tokens (matching VesperLauncher.exe).
+pub(super) const CRIMSON: [u8; 3] = [220, 62, 66];
+pub(super) const CRIMSON_SOFT: [u8; 3] = [244, 122, 126];
+pub(super) const CRIMSON_FILL: [u8; 3] = [36, 18, 22];
+pub(super) const CRIMSON_BORDER: [u8; 3] = [108, 38, 42];
+
+// Semantic measurement scale (Emerald -> Amber -> Orange -> Error Red).
+pub(super) const GREEN: [u8; 3] = [46, 194, 126];
+pub(super) const YELLOW: [u8; 3] = [229, 165, 10];
+pub(super) const ORANGE: [u8; 3] = [251, 146, 60];
+pub(super) const RED: [u8; 3] = [240, 82, 82];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HudMode {
@@ -120,6 +145,101 @@ impl HudSettings {
         match self.mode {
             HudMode::Advanced => (ADV_W, ADV_H),
             HudMode::Basic | HudMode::Off => (BASIC_W, BASIC_H),
+        }
+    }
+}
+
+/// Smoothly interpolated visual state for HUD meters and subtle live pulse.
+struct HudAnim {
+    started: Instant,
+    last_step: Instant,
+    last_pulse_paint: Instant,
+    seeded: bool,
+    gpu_frac: f32,
+    vram_frac: f32,
+    ram_frac: f32,
+    cores_pct: Vec<f32>,
+    pulse_phase: f32,
+}
+
+impl HudAnim {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_step: now,
+            last_pulse_paint: now,
+            seeded: false,
+            gpu_frac: 0.0,
+            vram_frac: 0.0,
+            ram_frac: 0.0,
+            cores_pct: Vec::new(),
+            pulse_phase: 0.9,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_snapshot(s: &Snapshot) -> Self {
+        let now = Instant::now();
+        let vram_used = s.vram_local.map_or(0.0, |(u, _)| gib(u));
+        let vram_bud = s.vram_local.map_or(16.0, |(_, b)| gib(b).max(1.0));
+        Self {
+            started: now,
+            last_step: now,
+            last_pulse_paint: now,
+            seeded: true,
+            gpu_frac: (s.gpu_pct as f32 / 100.0).clamp(0.0, 1.0),
+            vram_frac: (vram_used / vram_bud) as f32,
+            ram_frac: (s.proc_ram_gb / s.sys_ram_total_gb.max(1.0)) as f32,
+            cores_pct: s.cores_pct.clone(),
+            pulse_phase: 1.0,
+        }
+    }
+
+    fn step(&mut self, now: Instant, snap: &Snapshot) -> bool {
+        let dt = (now - self.last_step).as_secs_f32().clamp(0.001, 0.1);
+        self.last_step = now;
+        self.pulse_phase = (now - self.started).as_secs_f32() * 2.4;
+
+        let target_gpu = (snap.gpu_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let vram_used = snap.vram_local.map_or(0.0, |(u, _)| gib(u));
+        let vram_bud = snap.vram_local.map_or(16.0, |(_, b)| gib(b).max(1.0));
+        let target_vram = (vram_used / vram_bud) as f32;
+        let target_ram = (snap.proc_ram_gb / snap.sys_ram_total_gb.max(1.0)) as f32;
+
+        if !self.seeded {
+            self.gpu_frac = target_gpu;
+            self.vram_frac = target_vram;
+            self.ram_frac = target_ram;
+            self.cores_pct = snap.cores_pct.clone();
+            self.seeded = true;
+            return true;
+        }
+
+        let mut moved = false;
+        let (g, m0) = smooth_exp(self.gpu_frac, target_gpu, 10.0, dt);
+        let (v, m1) = smooth_exp(self.vram_frac, target_vram, 10.0, dt);
+        let (r, m2) = smooth_exp(self.ram_frac, target_ram, 10.0, dt);
+        self.gpu_frac = g;
+        self.vram_frac = v;
+        self.ram_frac = r;
+        moved |= m0 || m1 || m2;
+
+        if self.cores_pct.len() != snap.cores_pct.len() {
+            self.cores_pct = snap.cores_pct.clone();
+            moved = true;
+        } else {
+            for (cur, &tgt) in self.cores_pct.iter_mut().zip(&snap.cores_pct) {
+                let (nv, m) = smooth_exp(*cur, tgt, 12.0, dt);
+                *cur = nv;
+                moved |= m;
+            }
+        }
+
+        if moved || now.duration_since(self.last_pulse_paint) >= ANIM_INTERVAL {
+            self.last_pulse_paint = now;
+            true
+        } else {
+            false
         }
     }
 }
@@ -352,7 +472,6 @@ pub(super) struct Snapshot {
     pub(super) inplace_mb: u64,
     pub(super) coalesced_barriers: f32,
     pub(super) history_ms: Vec<f32>,
-    pub(super) submit_history_ms: Vec<f32>,
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -363,6 +482,7 @@ fn display_gib(bytes: Option<u64>) -> String {
     bytes.map_or_else(|| "N/A".to_owned(), |n| format!("{:.1}", gib(n)))
 }
 
+#[cfg(test)]
 fn video_memory_lines(
     local: Option<(u64, u64)>,
     dedicated: Option<u64>,
@@ -378,28 +498,59 @@ fn video_memory_lines(
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Unified Semantic Measurement Color Coding (Green -> Yellow -> Orange -> Red)
+// ---------------------------------------------------------------------------
+
 pub(super) fn fps_color(fps: f64) -> [u8; 3] {
     if fps >= 28.0 {
-        EMERALD
+        GREEN
     } else if fps >= 18.0 {
-        GOLD
+        YELLOW
     } else if fps >= 10.0 {
-        AMBER
+        ORANGE
     } else {
-        CORAL
+        RED
     }
 }
 
 pub(super) fn frametime_color(ms: f32) -> [u8; 3] {
     if ms <= 35.0 {
-        EMERALD
-    } else if ms <= 58.0 {
-        GOLD
-    } else if ms <= 95.0 {
-        AMBER
+        GREEN
+    } else if ms <= 55.0 {
+        YELLOW
+    } else if ms <= 90.0 {
+        ORANGE
     } else {
-        CORAL
+        RED
     }
+}
+
+pub(super) fn load_color(pct: f32) -> [u8; 3] {
+    if pct < 60.0 {
+        GREEN
+    } else if pct < 78.0 {
+        YELLOW
+    } else if pct < 90.0 {
+        ORANGE
+    } else {
+        RED
+    }
+}
+
+/// Cohesive tonal VRAM palette derived from current VRAM budget pressure.
+/// Gives immediate health readability (Green/Yellow/Orange/Red) AND clear category separation.
+fn vram_tonal_palette(pressure_pct: f32) -> ([u8; 3], [[u8; 3]; 5]) {
+    let base = load_color(pressure_pct);
+    let dark = [24, 24, 30];
+    let tones = [
+        base,                      // RT  (100% — brightest)
+        lerp_rgb(dark, base, 0.72), // TEX (72%)
+        lerp_rgb(dark, base, 0.48), // BUF (48%)
+        lerp_rgb(dark, base, 0.30), // BVH (30%)
+        [78, 78, 88],              // OTH (neutral slate)
+    ];
+    (base, tones)
 }
 
 fn trunc(s: &str, max: usize) -> String {
@@ -418,226 +569,632 @@ fn frame_stats_ms(hist: &[f32]) -> (f32, f32, f32) {
     (min, med, p95)
 }
 
-fn paint_basic_hud(s: &Snapshot, cfg: &HudSettings) -> Canvas {
+/// Shared optically aligned header bar used by Basic HUD, Advanced HUD, and Bench Card.
+/// Every element (emblem, VESPER, build tag, mode pill, shortcut hint) sits on the exact same `cy`.
+#[allow(clippy::too_many_arguments)]
+fn draw_hud_header(
+    c: &mut Canvas,
+    w: u32,
+    header_h: u32,
+    mark_size: u32,
+    mode_label: &str,
+    dot_color: [u8; 3],
+    pulse_phase: f32,
+    right_hint: &str,
+) {
+    let cy = header_h as f32 * 0.5;
+    let mx = 14u32;
+    let my = ((cy - mark_size as f32 * 0.5).round()).max(2.0) as u32;
+    c.draw_vesper_mark(mx, my, mark_size);
+
+    let end_brand = c.txt_tracked_mid(
+        (mx + mark_size + 8) as f32,
+        cy,
+        Weight::Bold,
+        12,
+        1.4,
+        WHITE,
+        "VESPER",
+    );
+
+    // Build stamp cleanly separated by a quiet dot on the exact same optical centerline
+    let build_x = end_brand + 8.0;
+    let end_build = c.txt_mid(build_x, cy, Weight::Medium, 10, DIM, BUILD_TAG);
+
+    // Compact mode pill (strictly centered on `cy`)
+    let pw = c.measure_tracked(Weight::SemiBold, 9, 0.5, mode_label).ceil() as u32 + 24;
+    let px = (end_build.ceil() as u32 + 10).min(w.saturating_sub(pw + 108));
+    let ph = 18u32;
+    let py = (cy - ph as f32 * 0.5).round() as u32;
+    c.rounded_rect_fill(px, py, pw, ph, 4.0, SURFACE_RAISED, 1.0);
+    c.rounded_rect_stroke(px, py, pw, ph, 4.0, BORDER, 1.0);
+    c.draw_status_dot(px as f32 + 9.0, cy, dot_color, pulse_phase);
+    c.txt_tracked_mid(px as f32 + 16.0, cy, Weight::SemiBold, 9, 0.5, MUTED, mode_label);
+
+    if !right_hint.is_empty() {
+        c.txt_right_mid((w - 14) as f32, cy, Weight::Medium, 10, DIM, right_hint);
+    }
+
+    // Crisp 1px full-width architectural divider
+    c.rect(1, header_h, w - 2, 1, DIVIDER);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bench_loading(
+    scene_num: u32,
+    total_scenes: u32,
+    title: &str,
+    detail: &str,
+    progress_pct: u32,
+    elapsed_secs: u64,
+    phys_free_mb: u64,
+    shimmer_phase: f32,
+) -> Canvas {
+    let mut c = Canvas::new(BENCH_CARD_W, BENCH_CARD_H, WELL_BG);
+    c.draw_graphite_shell(BENCH_CARD_W, BENCH_CARD_H, 10.0, SURFACE, BORDER);
+
+    let badge = if scene_num > 0 && total_scenes > 0 {
+        format!("SCENE {scene_num}/{total_scenes}")
+    } else {
+        "BENCHMARK".to_owned()
+    };
+    draw_hud_header(&mut c, BENCH_CARD_W, 44, 22, &badge, CRIMSON, shimmer_phase * 3.0, "");
+
+    // Title + bold tabular percentage
+    c.txt_mid(20.0, 68.0, Weight::SemiBold, 15, WHITE, title);
+    let pct_str = format!("{}%", progress_pct.min(100));
+    c.txt_right_tabular_mid((BENCH_CARD_W - 20) as f32, 68.0, Weight::Bold, 20, CRIMSON_SOFT, &pct_str);
+    c.txt_mid(20.0, 91.0, Weight::Regular, 11, MUTED, detail);
+
+    // Segmented Studio Crimson progress bar over Carbon-Graphite well (matching Launcher)
+    let bar_x = 20u32;
+    let bar_y = 112u32;
+    let bar_w = BENCH_CARD_W - 40;
+    let bar_h = 26u32;
+    c.rounded_rect_fill(bar_x, bar_y, bar_w, bar_h, 6.0, WELL_BG, 1.0);
+    c.rounded_rect_stroke(bar_x, bar_y, bar_w, bar_h, 6.0, DIVIDER, 1.0);
+    let frac = (progress_pct.min(100) as f32) / 100.0;
+    let shimmer = (shimmer_phase * 0.55).fract();
+    c.draw_segmented_bar(bar_x + 4, bar_y + 4, bar_w - 8, bar_h - 8, 52, frac, CRIMSON, TRACK, Some(shimmer));
+
+    // Clean hairline footer
+    c.rect(1, 154, BENCH_CARD_W - 2, 1, DIVIDER);
+    let cy_foot = 177.0f32;
+    let footer_left = format!("ELAPSED {elapsed_secs}s   ·   FREE RAM {phys_free_mb} MB");
+    c.txt_mid(20.0, cy_foot, Weight::Medium, 10, MUTED, &footer_left);
+
+    let pill = "TELEMETRY PAUSED";
+    let pw = c.measure_tracked(Weight::SemiBold, 9, 0.5, pill).ceil() as u32 + 24;
+    let px = BENCH_CARD_W - pw - 20;
+    let py = (cy_foot - 10.0).round() as u32;
+    c.rounded_rect_fill(px, py, pw, 20, 4.0, [30, 24, 16], 1.0);
+    c.rounded_rect_stroke(px, py, pw, 20, 4.0, ORANGE, 0.65);
+    c.circle_aa(px as f32 + 10.0, cy_foot, 2.3, ORANGE, 1.0);
+    c.txt_tracked_mid(px as f32 + 17.0, cy_foot, Weight::SemiBold, 9, 0.5, ORANGE, pill);
+    c
+}
+
+fn fmt_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.bytes().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch as char);
+    }
+    out
+}
+
+/// Live data-streaming view model passed to [`paint_play_loading`].
+struct PlayLoadView<'a> {
+    snap: &'a super::telemetry::LoadingTelemetrySnapshot,
+    mb_per_sec: f64,
+    vram_used_gb: f64,
+    vram_budget_gb: f64,
+    proc_ram_gb: f64,
+    shimmer_phase: f32,
+}
+
+fn paint_play_loading(v: &PlayLoadView<'_>) -> Canvas {
+    let mut c = Canvas::new(PLAY_LOAD_W, PLAY_LOAD_H, WELL_BG);
+    c.draw_graphite_shell(PLAY_LOAD_W, PLAY_LOAD_H, 10.0, SURFACE, BORDER);
+
+    draw_hud_header(
+        &mut c,
+        PLAY_LOAD_W,
+        44,
+        22,
+        "STREAMING",
+        CRIMSON,
+        v.shimmer_phase * 3.0,
+        "~ Menu · F3 Peek",
+    );
+
+    let s = v.snap;
+    let total_pso = s.pipelines_loaded.saturating_add(s.pipelines_made);
+    let (phase_title, phase_detail) = if total_pso < 100 && s.bytes_read < (64 << 20) {
+        (
+            "Initializing D3D12 Runtime",
+            "Opening DirectStorage archives & binding base shader pipeline cache...",
+        )
+    } else if s.pipelines_early_target > 0
+        && s.pipelines_early < s.pipelines_early_target
+        && total_pso < 9_800
+    {
+        (
+            "Pre-warming Boot Pipelines",
+            "Hydrating early ISA pipelines from Vesper cache ahead of scene load...",
+        )
+    } else if total_pso >= 24_500 {
+        (
+            "Finalizing 3D World Scene",
+            "Compiling late render passes & preparing initial gameplay frame...",
+        )
+    } else {
+        (
+            "Streaming World Assets",
+            "Reading RPF archives via DirectStorage & hydrating world pipelines...",
+        )
+    };
+
+    // Authentic progress computed from real pipeline hydration + early pipeline ratio +
+    // streamed bytes (capped at 99% until 3D gameplay actually latches).
+    let pso_frac = (total_pso as f32 / 26_200.0).clamp(0.0, 1.0);
+    let early_frac = if s.pipelines_early_target > 0 {
+        (s.pipelines_early as f32 / s.pipelines_early_target as f32).clamp(0.0, 1.0)
+    } else {
+        pso_frac
+    };
+    let io_frac = (s.bytes_read as f32 / (4.0 * 1024.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0);
+    let raw_frac = (pso_frac * 0.65 + early_frac * 0.25 + io_frac * 0.10).clamp(0.02, 0.99);
+    let pct = (raw_frac * 100.0).round() as u32;
+
+    c.txt_mid(20.0, 68.0, Weight::SemiBold, 15, WHITE, phase_title);
+    let pct_str = format!("{pct}%");
+    c.txt_right_tabular_mid(
+        (PLAY_LOAD_W - 20) as f32,
+        68.0,
+        Weight::Bold,
+        20,
+        CRIMSON_SOFT,
+        &pct_str,
+    );
+    c.txt_mid(20.0, 91.0, Weight::Regular, 11, MUTED, phase_detail);
+
+    // Segmented Studio Crimson progress bar with travelling light sheen
+    let bar_x = 20u32;
+    let bar_y = 110u32;
+    let bar_w = PLAY_LOAD_W - 40;
+    let bar_h = 26u32;
+    c.rounded_rect_fill(bar_x, bar_y, bar_w, bar_h, 6.0, WELL_BG, 1.0);
+    c.rounded_rect_stroke(bar_x, bar_y, bar_w, bar_h, 6.0, DIVIDER, 1.0);
+    let shimmer = (v.shimmer_phase * 0.55).fract();
+    c.draw_segmented_bar(
+        bar_x + 4,
+        bar_y + 4,
+        bar_w - 8,
+        bar_h - 8,
+        56,
+        raw_frac,
+        CRIMSON,
+        TRACK,
+        Some(shimmer),
+    );
+
+    // 4-column inline live data-streaming strip (1px vertical hairlines, zero nested boxes)
+    let streamed_val = if s.bytes_read >= (1u64 << 30) {
+        format!("{:.2} GiB", gib(s.bytes_read))
+    } else {
+        format!("{} MiB", s.bytes_read >> 20)
+    };
+    let rate_sub = if v.mb_per_sec >= 1.0 {
+        format!("{:.0} MB/s live", v.mb_per_sec)
+    } else {
+        format!("{} reads", fmt_commas(s.reads_done))
+    };
+    let rate_col = if v.mb_per_sec >= 100.0 { GREEN } else { MUTED };
+
+    let pso_val = fmt_commas(total_pso);
+    let pso_sub = if s.pipelines_early_target > 0 {
+        format!(
+            "{} / {} early",
+            fmt_commas(s.pipelines_early),
+            fmt_commas(s.pipelines_early_target)
+        )
+    } else {
+        format!("{} made live", fmt_commas(s.pipelines_made))
+    };
+
+    let sh_total = s.shaders_cached.saturating_add(s.shaders_translated);
+    let sh_val = fmt_commas(sh_total);
+    let (sh_sub, sh_col) = if s.shaders_translated == 0 {
+        ("100% cached".to_owned(), GREEN)
+    } else {
+        (format!("{} translated", fmt_commas(s.shaders_translated)), YELLOW)
+    };
+
+    let mem_val = if v.vram_budget_gb > 0.1 {
+        format!("{:.1} / {:.1}G", v.vram_used_gb, v.vram_budget_gb)
+    } else {
+        format!("{:.1}G VRAM", v.vram_used_gb)
+    };
+    let mem_sub = format!("RAM {:.1} GiB", v.proc_ram_gb);
+
+    let cols = [
+        (20u32, "STREAMED", streamed_val, rate_sub, rate_col),
+        (170u32, "PIPELINES", pso_val, pso_sub, MUTED),
+        (332u32, "SHADERS", sh_val, sh_sub, sh_col),
+        (466u32, "VRAM / RAM", mem_val, mem_sub, MUTED),
+    ];
+    for (idx, (cx, lbl, val, sub, sub_col)) in cols.iter().enumerate() {
+        if idx > 0 {
+            c.rect(cx.saturating_sub(12), 154, 1, 46, DIVIDER);
+        }
+        c.txt_tracked_mid(*cx as f32, 160.0, Weight::SemiBold, 8, 0.7, DIM, lbl);
+        c.txt_tabular_mid(*cx as f32, 178.0, Weight::SemiBold, 13, WHITE, val);
+        c.txt_mid(*cx as f32, 195.0, Weight::Medium, 10, *sub_col, sub);
+    }
+
+    // Clean hairline footer
+    c.rect(1, 218, PLAY_LOAD_W - 2, 1, DIVIDER);
+    let cy_foot = 241.0f32;
+    let active_rpf = if s.last_archive.is_empty() {
+        "initializing..."
+    } else {
+        s.last_archive.as_str()
+    };
+    let footer_left = format!(
+        "ARCHIVE {}   ·   {} READS   ·   ELAPSED {}s",
+        trunc(active_rpf, 22),
+        fmt_commas(s.reads_done),
+        s.elapsed_secs
+    );
+    c.txt_mid(20.0, cy_foot, Weight::Medium, 10, MUTED, &footer_left);
+
+    let pill = "AUDIO MUTED";
+    let pw = c.measure_tracked(Weight::SemiBold, 9, 0.5, pill).ceil() as u32 + 24;
+    let px = PLAY_LOAD_W - pw - 20;
+    let py = (cy_foot - 10.0).round() as u32;
+    c.rounded_rect_fill(px, py, pw, 20, 4.0, SURFACE_RAISED, 1.0);
+    c.rounded_rect_stroke(px, py, pw, 20, 4.0, BORDER, 1.0);
+    c.circle_aa(px as f32 + 10.0, cy_foot, 2.3, CRIMSON_SOFT, 1.0);
+    c.txt_tracked_mid(px as f32 + 17.0, cy_foot, Weight::SemiBold, 9, 0.5, MUTED, pill);
+    c
+}
+
+/// Mutes or unmutes ONLY this `vesper.exe` process's Windows WASAPI render
+/// audio sessions so background game audio cannot bleed while the Vesper
+/// loading screen is displayed. Restores full volume on gameplay start & exit.
+fn set_process_audio_muted(mute: bool) {
+    // SAFETY: Standard Windows COM / WASAPI read-and-mute on the current PID only.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return;
+        };
+        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return;
+        };
+        let Ok(sessions) = mgr.GetSessionEnumerator() else {
+            return;
+        };
+        let Ok(count) = sessions.GetCount() else {
+            return;
+        };
+        let my_pid = GetCurrentProcessId();
+        for i in 0..count {
+            let Ok(ctrl) = sessions.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            if let Ok(pid) = ctrl2.GetProcessId()
+                && pid == my_pid
+                && let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
+            {
+                let _ = vol.SetMute(mute, std::ptr::null());
+            }
+        }
+    }
+}
+
+fn paint_basic_hud(s: &Snapshot, cfg: &HudSettings, anim: &HudAnim) -> Canvas {
     let mut c = Canvas::new(BASIC_W, BASIC_H, WELL_BG);
-    c.rounded_rect_grad_v(0, 0, BASIC_W, BASIC_H, 10.0, CARD_TOP, CARD_BOT);
-    c.fill_grad_h(10, 1, BASIC_W - 20, 2, INDIGO, AMBER);
-    c.rounded_rect_stroke(0, 0, BASIC_W, BASIC_H, 10.0, BORDER, 1.0);
+    c.draw_graphite_shell(BASIC_W, BASIC_H, 10.0, SURFACE, BORDER);
 
-    // Header
-    c.draw_vesper_emblem(12, 7, 18);
-    c.text(36, 9, 2, WHITE, "VESPER");
-    c.rounded_rect_fill(114, 8, 42, 16, 4.0, [26, 33, 62], 1.0);
-    c.rounded_rect_stroke(114, 8, 42, 16, 4.0, INDIGO, 0.8);
-    c.text(120, 13, 1, INDIGO, "BASIC");
-    c.text_sep(258, 12, 1, MUTED, SEP, "~ Menu | F3 Mode");
-
-    // Hero FPS row
     let fps_col = fps_color(s.fps);
-    let fps_txt = format!("{:.1}", s.fps);
-    let num_w = draw_hero_numerals(&mut c, 14.0, 34.0, 24.0, fps_col, &fps_txt);
-    let info_x = (14.0 + num_w + 6.0).round() as u32;
-    c.text(info_x, 35, 1, MUTED, "FPS");
-    c.text(info_x, 45, 2, WHITE, &format!("{:.1} ms", s.frame_ms));
+    draw_hud_header(&mut c, BASIC_W, 34, 18, "BASIC", fps_col, anim.pulse_phase, "~ Menu · F3");
 
-    // Right pills: 1% LOW & PEAK
-    let max_fps = s.history_ms.iter().copied().fold(f32::INFINITY, f32::min);
-    let peak_fps = if max_fps.is_finite() && max_fps > 0.1 {
-        1000.0 / f64::from(max_fps)
+    // Performance hero row (clean typographic grid — zero nested boxes)
+    let fps_txt = format!("{:.1}", s.fps);
+    let end_fps = c.txt_tabular_mid(14.0, 58.0, Weight::Bold, 28, fps_col, &fps_txt);
+    let info_x = (end_fps + 8.0).max(84.0);
+    c.txt_tracked_mid(info_x, 50.0, Weight::SemiBold, 8, 0.8, DIM, "FPS");
+    c.txt_tabular_mid(info_x, 65.0, Weight::SemiBold, 13, WHITE, &format!("{:.1} ms", s.frame_ms));
+
+    // Inline right stats with quiet 1px vertical separator
+    c.rect(176, 44, 1, 28, DIVIDER);
+    let min_ms_raw = s.history_ms.iter().copied().fold(f32::INFINITY, f32::min);
+    let peak_fps = if min_ms_raw.is_finite() && min_ms_raw > 0.1 {
+        1000.0 / f64::from(min_ms_raw)
     } else {
         s.fps
     };
-    let pills = [
-        (194u32, "1% LOW", format!("{:.1}", s.low1_fps), GOLD),
-        (274u32, "PEAK", format!("{:.1}", peak_fps.max(s.fps)), EMERALD),
+    let (_, _, p95_ms) = frame_stats_ms(&s.history_ms);
+    let stats = [
+        (190.0f32, "1% LOW", format!("{:.1}", s.low1_fps), fps_color(s.low1_fps)),
+        (264.0f32, "PEAK", format!("{:.1}", peak_fps.max(s.fps)), fps_color(peak_fps.max(s.fps))),
+        (334.0f32, "P95", format!("{:.1}ms", p95_ms), frametime_color(p95_ms)),
     ];
-    for (px, title, val, col) in pills {
-        c.rounded_rect_fill(px, 32, 74, 28, 6.0, WELL_BG, 1.0);
-        c.rounded_rect_stroke(px, 32, 74, 28, 6.0, WELL_BORDER, 1.0);
-        c.text(px + 8, 36, 1, MUTED, title);
-        c.text(px + 8, 47, 1, col, &format!("{val} fps"));
+    for (sx, lbl, val, col) in stats {
+        c.txt_tracked_mid(sx, 50.0, Weight::SemiBold, 8, 0.7, DIM, lbl);
+        c.txt_tabular_mid(sx, 65.0, Weight::SemiBold, 12, col, &val);
     }
 
-    // Sparkline + MIN/MED/P95 stats column
+    // Full-width clean frame-time curve
     c.draw_sparkline(
-        12,
-        66,
-        258,
-        46,
+        14,
+        82,
+        BASIC_W - 28,
+        38,
         &s.history_ms,
         None,
         cfg.ceiling_ms(),
         cfg.target_fps,
+        anim.pulse_phase,
         frametime_color,
     );
-    let (min_ms, med_ms, p95_ms) = frame_stats_ms(&s.history_ms);
-    c.rounded_rect_fill(276, 66, 72, 46, 6.0, WELL_BG, 1.0);
-    c.rounded_rect_stroke(276, 66, 72, 46, 6.0, WELL_BORDER, 1.0);
-    c.text(282, 71, 1, EMERALD, &format!("MIN{:>5.1}", min_ms));
-    c.text(282, 85, 1, WHITE, &format!("MED{:>5.1}", med_ms));
-    c.text(282, 99, 1, AMBER, &format!("P95{:>5.1}", p95_ms));
 
-    // Compact bottom strip (4 mini tiles)
+    // Compact bottom system strip (clean inline meters — zero clunky nested boxes)
     let vram_used_g = s.vram_local.map_or(0.0, |(u, _)| gib(u));
-    let vram_bud_g = s.vram_local.map_or(16.0, |(_, b)| gib(b).max(1.0));
-    let tiles = [
-        (12u32, format!("GPU {}%", s.gpu_pct), (s.gpu_pct as f32 / 100.0).clamp(0.0, 1.0), VIOLET),
-        (98u32, format!("VRAM {:.1}G", vram_used_g), (vram_used_g / vram_bud_g) as f32, CYAN),
-        (184u32, format!("RAM {:.1}G", s.proc_ram_gb), (s.proc_ram_gb / s.sys_ram_total_gb.max(1.0)) as f32, AMBER),
-        (270u32, format!("{}x{}", s.width, s.height), 1.0, INDIGO),
+    let vram_pct = (anim.vram_frac * 100.0).clamp(0.0, 100.0);
+    let ram_pct = (anim.ram_frac * 100.0).clamp(0.0, 100.0);
+    let strip = [
+        (14u32, 86u32, "GPU", format!("{}%", s.gpu_pct), anim.gpu_frac, load_color(s.gpu_pct as f32)),
+        (110u32, 92u32, "VRAM", format!("{:.1}G", vram_used_g), anim.vram_frac, load_color(vram_pct)),
+        (212u32, 88u32, "RAM", format!("{:.1}G", s.proc_ram_gb), anim.ram_frac, load_color(ram_pct)),
+        (310u32, 88u32, "RES", format!("{}×{}", s.width, s.height), 1.0, MUTED),
     ];
-    for (tx, txt, fill_t, col) in tiles {
-        let tw_box = 78u32;
-        c.rounded_rect_fill(tx, 117, tw_box, 17, 4.0, [14, 18, 34], 1.0);
-        c.rounded_rect_stroke(tx, 117, tw_box, 17, 4.0, WELL_BORDER, 1.0);
-        let tw = text_width(&txt, 1);
-        c.text(tx + tw_box.saturating_sub(tw) / 2, 121, 1, WHITE, &txt);
-        let bw = (((tw_box - 6) as f32) * fill_t.clamp(0.0, 1.0)).round() as u32;
-        if bw > 0 {
-            c.rect(tx + 3, 131, bw, 2, col);
+    for (x, w, lbl, val, fill_t, col) in strip {
+        c.txt_tracked_mid(x as f32, 134.0, Weight::SemiBold, 8, 0.5, DIM, lbl);
+        c.txt_right_tabular_mid((x + w) as f32, 134.0, Weight::SemiBold, 10, WHITE, &val);
+        c.rounded_rect_fill(x, 144, w, 2, 1.0, TRACK, 1.0);
+        let fw = ((w as f32) * fill_t.clamp(0.0, 1.0)).round() as u32;
+        if fw >= 2 {
+            c.rounded_rect_fill(x, 144, fw, 2, 1.0, col, 1.0);
         }
     }
 
     c
 }
 
-fn paint_advanced_hud(s: &Snapshot, cfg: &HudSettings) -> Canvas {
+fn paint_advanced_hud(s: &Snapshot, cfg: &HudSettings, anim: &HudAnim) -> Canvas {
     let mut c = Canvas::new(ADV_W, ADV_H, WELL_BG);
-    c.rounded_rect_grad_v(0, 0, ADV_W, ADV_H, 12.0, CARD_TOP, CARD_BOT);
-    c.fill_grad_h(12, 1, ADV_W - 24, 2, INDIGO, AMBER);
-    c.rounded_rect_stroke(0, 0, ADV_W, ADV_H, 12.0, BORDER, 1.0);
+    c.draw_graphite_shell(ADV_W, ADV_H, 10.0, SURFACE, BORDER);
 
-    // Header
-    c.draw_vesper_emblem(14, 9, 20);
-    c.text(42, 12, 2, WHITE, "VESPER");
-    c.rounded_rect_fill(120, 11, 58, 16, 4.0, [36, 26, 62], 1.0);
-    c.rounded_rect_stroke(120, 11, 58, 16, 4.0, VIOLET, 0.85);
-    c.text(125, 16, 1, VIOLET, "ADVANCED");
-    c.text_sep(396, 15, 1, MUTED, SEP, "~ Menu | F3 Mode");
-
-    // Hero FPS + 3 breakdown pills
     let fps_col = fps_color(s.fps);
-    let fps_txt = format!("{:.1}", s.fps);
-    let nw = draw_hero_numerals(&mut c, 14.0, 38.0, 28.0, fps_col, &fps_txt);
-    let ix = (14.0 + nw + 8.0).round() as u32;
-    c.text(ix, 39, 1, MUTED, "FPS");
-    c.text(ix, 50, 2, WHITE, &format!("{:.1} ms", s.frame_ms));
+    draw_hud_header(&mut c, ADV_W, 38, 20, "ADVANCED", fps_col, anim.pulse_phase, "~ Menu · F3");
 
-    let hero_pills = [
-        (214u32, "GPU TIME", format!("{:.1} ms", s.gpu_ms), VIOLET),
-        (308u32, "SUBMIT/PREP", format!("{:.1} ms", s.submit_ms), CYAN),
-        (402u32, "1% LOW / MAX", format!("{:.0}f / {:.0}m", s.low1_fps, s.max_ms), GOLD),
+    // -----------------------------------------------------------------------
+    // Section 1: Frame Pace & Timing (Image 1 top telemetry strip + curve)
+    // -----------------------------------------------------------------------
+    let fps_txt = format!("{:.1}", s.fps);
+    let end_fps = c.txt_tabular_mid(16.0, 66.0, Weight::Bold, 31, fps_col, &fps_txt);
+    let ms_x = (end_fps + 9.0).max(94.0);
+    c.txt_tracked_mid(ms_x, 57.0, Weight::SemiBold, 8, 0.8, DIM, "FPS");
+    c.txt_tabular_mid(ms_x, 73.0, Weight::SemiBold, 14, WHITE, &format!("{:.1} ms", s.frame_ms));
+
+    // 3 clean inline metric columns separated by subtle 1px vertical hairlines (NO nested boxes!)
+    let metrics = [
+        (194u32, "GPU TIME", format!("{:.1} ms", s.gpu_ms), frametime_color(s.gpu_ms as f32)),
+        (302u32, "CPU SUBMIT", format!("{:.1} ms", s.submit_ms), frametime_color(s.submit_ms as f32)),
+        (414u32, "1% LOW / MAX", format!("{:.0}f · {:.0}m", s.low1_fps, s.max_ms), fps_color(s.low1_fps)),
     ];
-    for (px, title, val, col) in hero_pills {
-        c.rounded_rect_fill(px, 37, 84, 30, 6.0, WELL_BG, 1.0);
-        c.rounded_rect_stroke(px, 37, 84, 30, 6.0, WELL_BORDER, 1.0);
-        c.text(px + 7, 41, 1, MUTED, title);
-        c.text(px + 7, 53, 1, col, &val);
+    for (mx, lbl, val, col) in metrics {
+        c.rect(mx.saturating_sub(12), 51, 1, 30, DIVIDER);
+        c.txt_tracked_mid(mx as f32, 57.0, Weight::SemiBold, 8, 0.7, DIM, lbl);
+        c.txt_tabular_mid(mx as f32, 73.0, Weight::SemiBold, 13, col, &val);
     }
 
-    // Dual-series smooth frame-time graph
+    // Single unified frame-time curve (clean, lockstep 1 sample/frame, zero desynced overlay lines)
     c.draw_sparkline(
-        14,
-        74,
-        ADV_W - 28,
-        96,
+        16,
+        92,
+        ADV_W - 32,
+        92,
         &s.history_ms,
-        Some(&s.submit_history_ms),
+        None,
         cfg.ceiling_ms(),
         cfg.target_fps,
+        anim.pulse_phase,
         frametime_color,
     );
-    let legend = format!("FRAME  |  SUBMIT  |  0-{:.0}ms", cfg.ceiling_ms());
-    let lw = text_width(&legend, 1);
-    c.text_sep(ADV_W - 22 - lw, 80, 1, MUTED, SEP, &legend);
-    c.rect(ADV_W - 22 - lw - 8, 82, 5, 3, EMERALD);
+    // Clean matte Carbon-Graphite scale pill in top-right (never collides with curve spikes)
+    let scale_lbl = format!("0–{:.0}ms", cfg.ceiling_ms());
+    let sw = c.measure_txt(Weight::Medium, 9, &scale_lbl).ceil() as u32 + 10;
+    let sx = (ADV_W - 24).saturating_sub(sw);
+    let sy = 98u32;
+    c.rounded_rect_fill(sx, sy, sw, 14, 3.0, SURFACE, 0.92);
+    c.rounded_rect_stroke(sx, sy, sw, 14, 3.0, BORDER, 0.9);
+    c.txt_center_mid(sx as f32 + sw as f32 * 0.5, sy as f32 + 7.0, Weight::Medium, 9, MUTED, &scale_lbl);
 
-    // Pipeline & Sync telemetry card
-    c.rounded_rect_fill(14, 178, ADV_W - 28, 48, 8.0, WELL_BG, 1.0);
-    c.rounded_rect_stroke(14, 178, ADV_W - 28, 48, 8.0, WELL_BORDER, 1.0);
-    let tear_s = if crate::live_controls::tearing_enabled() { "TEAR ON" } else { "VSYNC" };
-    let clamp_s = if crate::draw::live_indirect_clamp() { "CLAMP ON" } else { "CLAMP OFF" };
-    let cols = [
-        (24u32, "DRAWS / DROPPED", format!("{} / {}", s.draws, s.dropped), WHITE),
-        (162u32, "IN-PLACE HOT", format!("{} rgn ({} MB)", s.inplace_regions, s.inplace_mb), EMERALD),
-        (292u32, "COALESCED", format!("{:.0} / frame", s.coalesced_barriers), INDIGO),
-        (398u32, "RUNTIME", tear_s.to_owned(), if crate::draw::live_indirect_clamp() { CYAN } else { CORAL }),
-    ];
-    for (cx, lbl, val, col) in cols {
-        c.text(cx, 186, 1, MUTED, lbl);
-        c.text(cx, 200, 1, col, &val);
-    }
-    c.text(398, 212, 1, if crate::draw::live_indirect_clamp() { EMERALD } else { CORAL }, clamp_s);
+    // Hairline divider
+    c.rect(1, 194, ADV_W - 2, 1, DIVIDER);
 
-    // GPU & VRAM card
-    c.rounded_rect_fill(14, 234, ADV_W - 28, 92, 8.0, WELL_BG, 1.0);
-    c.rounded_rect_stroke(14, 234, ADV_W - 28, 92, 8.0, WELL_BORDER, 1.0);
-    c.text(24, 242, 1, INDIGO, "GPU");
-    let gpu_line = format!("{}  ({}% busy | {}x{})", trunc(&s.gpu_name, 34), s.gpu_pct, s.width, s.height);
-    c.text(62, 242, 1, WHITE, &gpu_line);
+    // -----------------------------------------------------------------------
+    // Section 2: GPU & Smart Semantically Color-Coded VRAM
+    // -----------------------------------------------------------------------
+    let gpu_cy = 212.0;
+    c.txt_tracked_mid(16.0, gpu_cy, Weight::SemiBold, 9, 0.8, DIM, "GPU");
+    c.txt_mid(46.0, gpu_cy, Weight::SemiBold, 12, WHITE, &trunc(&s.gpu_name, 34));
 
-    // Stacked VRAM bar
-    let bar_x = 24u32;
-    let bar_w = ADV_W - 48;
-    c.rounded_rect_fill(bar_x, 258, bar_w, 8, 4.0, BAR_BG, 1.0);
-    let other_g = s.vram_other.map_or(0.0, gib);
-    let budget_g = s.vram_local.map_or(16.0, |(_, b)| gib(b).max(1.0));
-    let segs = [
-        (s.vram_rt_gb, VIOLET),
-        (s.vram_tex_gb, CYAN),
-        (s.vram_buf_gb, AMBER),
-        (s.vram_bvh_gb, EMERALD),
-        (other_g, SEP),
-    ];
-    let mut sx = bar_x;
-    for (gb, col) in segs {
-        let sw = ((gb / budget_g) * bar_w as f64).round() as u32;
-        let clamped = sw.min(bar_x + bar_w - sx);
-        if clamped > 0 {
-            c.rect(sx, 259, clamped, 6, col);
-            sx += clamped;
-        }
-    }
-
-    let [local_line, cap_line] = video_memory_lines(s.vram_local, s.vram_dedicated, s.vram_shared);
-    c.text_sep(24, 274, 1, WHITE, SEP, &local_line);
-    c.text_sep(24, 289, 1, MUTED, SEP, &cap_line);
-    let vram_detail = format!(
-        "RT {:.1}G | TEX {:.1}G | BUF {:.1}G | BVH {:.1}G | OTH {}",
-        s.vram_rt_gb, s.vram_tex_gb, s.vram_buf_gb, s.vram_bvh_gb, display_gib(s.vram_other)
+    let res_str = format!("  ·  {}×{}", s.width, s.height);
+    let res_w = c.measure_txt(Weight::Medium, 10, &res_str);
+    c.txt_right_mid((ADV_W - 16) as f32, gpu_cy, Weight::Medium, 10, MUTED, &res_str);
+    let busy_str = format!("{}% busy", s.gpu_pct);
+    c.txt_right_tabular_mid(
+        (ADV_W - 16) as f32 - res_w,
+        gpu_cy,
+        Weight::SemiBold,
+        10,
+        load_color(s.gpu_pct as f32),
+        &busy_str,
     );
-    c.text_sep(24, 306, 1, MUTED, SEP, &vram_detail);
 
-    // CPU & System Memory card
-    c.rounded_rect_fill(14, 334, ADV_W - 28, 70, 8.0, WELL_BG, 1.0);
-    c.rounded_rect_stroke(14, 334, ADV_W - 28, 70, 8.0, WELL_BORDER, 1.0);
-    c.text(24, 342, 1, INDIGO, "CPU");
-    c.text(62, 342, 1, WHITE, &format!("{}  ({:.0}%)", trunc(&s.cpu_name, 38), s.cpu_pct));
+    // Smart semantic tonal VRAM bar (cohesive Green/Yellow/Orange/Red health ramp!)
+    let bar_x = 16u32;
+    let bar_w = ADV_W - 32;
+    let local_g = s.vram_local.map_or(0.0, |(u, _)| gib(u));
+    let budget_g = s.vram_local.map_or(16.0, |(_, b)| gib(b).max(1.0));
+    let other_g = s.vram_other.map_or(0.0, gib);
+    let vram_pct = ((local_g / budget_g) * 100.0).clamp(0.0, 100.0) as f32;
+    let (vram_col, vram_tones) = vram_tonal_palette(vram_pct);
+    let segs = [
+        ((s.vram_rt_gb / budget_g) as f32, vram_tones[0]),
+        ((s.vram_tex_gb / budget_g) as f32, vram_tones[1]),
+        ((s.vram_buf_gb / budget_g) as f32, vram_tones[2]),
+        ((s.vram_bvh_gb / budget_g) as f32, vram_tones[3]),
+        ((other_g / budget_g) as f32, vram_tones[4]),
+    ];
+    c.draw_segmented_stacked_bar(bar_x, 228, bar_w, 12, 60, &segs, TRACK);
 
-    // Per-core equalizer bars
-    let cores = s.cores_pct.len().clamp(1, 32);
-    let area_w = ADV_W - 86;
-    let gap = 2u32;
-    let cw = ((area_w + gap) / cores as u32).saturating_sub(gap).max(4);
-    let bh = 18u32;
-    let by = 356u32;
-    for (i, &pct) in s.cores_pct.iter().take(cores).enumerate() {
-        let bx = 62 + i as u32 * (cw + gap);
-        c.rect(bx, by, cw, bh, BAR_BG);
+    // VRAM usage summary + capacity
+    let sum_cy = 252.0;
+    let used_str = format!("{} / {} GiB", display_gib(s.vram_local.map(|v| v.0)), display_gib(s.vram_local.map(|v| v.1)));
+    let end_used = c.txt_tabular_mid(16.0, sum_cy, Weight::SemiBold, 11, WHITE, &used_str);
+    c.txt_tabular_mid(end_used + 8.0, sum_cy, Weight::SemiBold, 10, vram_col, &format!("{:.0}%", vram_pct));
+    let cap_str = format!(
+        "DED {}  ·  SHARED {} GiB",
+        display_gib(s.vram_dedicated),
+        display_gib(s.vram_shared)
+    );
+    c.txt_right_tabular_mid((ADV_W - 16) as f32, sum_cy, Weight::Medium, 10, DIM, &cap_str);
+
+    // Breakdown legend with matching tonal swatches
+    let leg_cy = 272.0f32;
+    let vram_items = [
+        ("RT", format!("{:.1}G", s.vram_rt_gb), vram_tones[0]),
+        ("TEX", format!("{:.1}G", s.vram_tex_gb), vram_tones[1]),
+        ("BUF", format!("{:.1}G", s.vram_buf_gb), vram_tones[2]),
+        ("BVH", format!("{:.1}G", s.vram_bvh_gb), vram_tones[3]),
+        ("OTH", format!("{}G", display_gib(s.vram_other)), vram_tones[4]),
+    ];
+    let mut lx = 16.0f32;
+    for (lbl, val, col) in vram_items {
+        c.rounded_rect_fill(lx.round() as u32, (leg_cy - 3.5).round() as u32, 7, 7, 1.5, col, 1.0);
+        let e1 = c.txt_mid(lx + 11.0, leg_cy, Weight::SemiBold, 9, DIM, lbl);
+        c.txt_tabular_mid(e1 + 4.0, leg_cy, Weight::Medium, 10, MUTED, &val);
+        lx += 102.0;
+    }
+
+    // Hairline divider
+    c.rect(1, 288, ADV_W - 2, 1, DIVIDER);
+
+    // -----------------------------------------------------------------------
+    // Section 3: CPU & System Memory
+    // -----------------------------------------------------------------------
+    let cpu_cy = 306.0;
+    c.txt_tracked_mid(16.0, cpu_cy, Weight::SemiBold, 9, 0.8, DIM, "CPU");
+    c.txt_mid(46.0, cpu_cy, Weight::SemiBold, 12, WHITE, &trunc(&s.cpu_name, 38));
+    c.txt_right_tabular_mid(
+        (ADV_W - 16) as f32,
+        cpu_cy,
+        Weight::SemiBold,
+        12,
+        load_color(s.cpu_pct),
+        &format!("{:.0}%", s.cpu_pct),
+    );
+
+    // Smoothly animated per-core bars (semantic Green -> Yellow -> Orange -> Red!)
+    let core_slice = if anim.cores_pct.len() == s.cores_pct.len() && !anim.cores_pct.is_empty() {
+        &anim.cores_pct
+    } else {
+        &s.cores_pct
+    };
+    let cores = core_slice.len().clamp(1, 32);
+    let area_x = 16u32;
+    let area_w = ADV_W - 32;
+    let gap = 3.0f32;
+    let pitch = (area_w as f32 + gap) / cores as f32;
+    let bh = 22u32;
+    let by = 321u32;
+    for (i, &pct) in core_slice.iter().take(cores).enumerate() {
+        let bx0 = (area_x as f32 + i as f32 * pitch).round() as u32;
+        let bx1 = if i + 1 == cores {
+            area_x + area_w
+        } else {
+            (area_x as f32 + (i as f32 + 1.0) * pitch - gap).round() as u32
+        };
+        let cw = bx1.saturating_sub(bx0).max(3);
+        c.rounded_rect_fill(bx0, by, cw, bh, 2.0, TRACK, 1.0);
         let fh = ((pct / 100.0) * bh as f32).round() as u32;
         if fh > 0 {
             let fh = fh.min(bh);
-            let col = if pct >= 85.0 { AMBER } else if pct >= 50.0 { VIOLET } else { CYAN };
-            c.rect(bx, by + bh - fh, cw, fh, col);
+            let col = load_color(pct);
+            c.rounded_rect_fill(bx0, by + bh - fh, cw, fh, 2.0, col, 0.90);
         }
     }
 
-    c.text(24, 383, 1, AMBER, "MEM");
-    let mem_line = format!(
-        "PROC {:.1} GiB | SYS {:.1}/{:.1} GiB | CMT {:.1} GiB",
-        s.proc_ram_gb, s.sys_ram_used_gb, s.sys_ram_total_gb, s.sys_commit_gb
+    // Memory readout row
+    let mem_cy = 359.0;
+    let sys_ram_pct = ((s.sys_ram_used_gb / s.sys_ram_total_gb.max(1.0)) * 100.0) as f32;
+    c.txt_tracked_mid(16.0, mem_cy, Weight::SemiBold, 9, 0.8, DIM, "MEM");
+    let e_proc = c.txt_tabular_mid(46.0, mem_cy, Weight::SemiBold, 10, WHITE, &format!("{:.1} GiB", s.proc_ram_gb));
+    let e_tag = c.txt_mid(e_proc + 5.0, mem_cy, Weight::Regular, 10, DIM, "proc  ·  sys");
+    let e_sys = c.txt_tabular_mid(
+        e_tag + 5.0,
+        mem_cy,
+        Weight::SemiBold,
+        10,
+        load_color(sys_ram_pct),
+        &format!("{:.1}/{:.1} GiB", s.sys_ram_used_gb, s.sys_ram_total_gb),
     );
-    c.text_sep(62, 383, 1, WHITE, SEP, &trunc(&mem_line, 68));
+    let _ = e_sys;
+    c.txt_right_tabular_mid((ADV_W - 16) as f32, mem_cy, Weight::Medium, 10, DIM, &format!("CMT {:.1} GiB", s.sys_commit_gb));
+
+    // Hairline divider
+    c.rect(1, 376, ADV_W - 2, 1, DIVIDER);
+
+    // -----------------------------------------------------------------------
+    // Section 4: Translator Pipeline Footer (clean 4-column inline strip)
+    // -----------------------------------------------------------------------
+    let tear_on = crate::live_controls::tearing_enabled();
+    let clamp_on = crate::draw::live_indirect_clamp();
+    let drop_col = if s.dropped == 0 {
+        WHITE
+    } else if s.dropped < 200 {
+        YELLOW
+    } else {
+        ORANGE
+    };
+    let foot_cols = [
+        (16u32, "DRAWS / DROP", format!("{} / {}", s.draws, s.dropped), drop_col),
+        (146u32, "IN-PLACE", format!("{} rgn · {}M", s.inplace_regions, s.inplace_mb), GREEN),
+        (284u32, "BARRIERS", format!("{:.0} / frame", s.coalesced_barriers), WHITE),
+    ];
+    for (fx, lbl, val, col) in foot_cols {
+        if fx > 16 {
+            c.rect(fx - 12, 389, 1, 28, DIVIDER);
+        }
+        c.txt_tracked_mid(fx as f32, 395.0, Weight::SemiBold, 8, 0.7, DIM, lbl);
+        c.txt_tabular_mid(fx as f32, 411.0, Weight::SemiBold, 11, col, &val);
+    }
+    // Clean inline runtime status indicators (no neon pill stack)
+    c.rect(390, 389, 1, 28, DIVIDER);
+    c.txt_tracked_mid(402.0, 395.0, Weight::SemiBold, 8, 0.7, DIM, "RUNTIME");
+    let tear_col = if tear_on { GREEN } else { DIM };
+    c.circle_aa(405.5, 411.0, 2.5, tear_col, 1.0);
+    c.txt_mid(412.0, 411.0, Weight::SemiBold, 10, if tear_on { WHITE } else { MUTED }, if tear_on { "TEAR" } else { "VSYNC" });
+    let clamp_col = if clamp_on { GREEN } else { RED };
+    c.circle_aa(466.5, 411.0, 2.5, clamp_col, 1.0);
+    c.txt_mid(473.0, 411.0, Weight::SemiBold, 10, if clamp_on { WHITE } else { RED }, if clamp_on { "CLAMP" } else { "OFF" });
 
     c
 }
@@ -761,27 +1318,172 @@ impl Buffers {
     }
 }
 
+/// Persistent full-screen static matte charcoal backdrop texture (`COPY_SOURCE`).
+struct BenchBg {
+    format: DXGI_FORMAT,
+    w: u32,
+    h: u32,
+    row_pitch: u32,
+    upload: ID3D12Resource,
+    tex: ID3D12Resource,
+    uploaded: bool,
+}
+
+// SAFETY: free-threaded D3D12 resources touched only under the presenter's lock.
+unsafe impl Send for BenchBg {}
+
+impl BenchBg {
+    fn new(host: &Host, format: DXGI_FORMAT, w: u32, h: u32) -> Option<Self> {
+        let px_bytes = bpp(format)?;
+        let row_pitch = (w * px_bytes as u32).next_multiple_of(256);
+        let bytes = u64::from(row_pitch) * u64::from(h);
+        let (upload, mapped) = host.upload_buffer(bytes)?;
+        let mut px = [0u8; 8];
+        let row_stride = row_pitch as usize;
+        let mut row_buf = vec![0u8; row_stride];
+        let denom = (h.saturating_sub(1)).max(1) as f32;
+        for y in 0..h {
+            let t = y as f32 / denom;
+            let lift = (1.0 - (t - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+            // Deep obsidian charcoal (#050608 edges -> #08090B center, visibly darker than #101216 cards)
+            let r = (5.0 + lift * 3.0).round() as u8;
+            let g = (6.0 + lift * 3.0).round() as u8;
+            let b = (8.0 + lift * 3.0).round() as u8;
+            encode(format, [r, g, b], &mut px[..px_bytes]);
+            for x in 0..(w as usize) {
+                let off = x * px_bytes;
+                row_buf[off..off + px_bytes].copy_from_slice(&px[..px_bytes]);
+            }
+            // SAFETY: mapped upload buffer has `row_stride * h` valid bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    row_buf.as_ptr(),
+                    mapped.add((y as usize) * row_stride),
+                    row_stride,
+                );
+            }
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed default 2D texture in COPY_DEST initial state.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut tex,
+                )
+                .ok()?;
+        }
+        Some(Self {
+            format,
+            w,
+            h,
+            row_pitch,
+            upload,
+            tex: tex?,
+            uploaded: false,
+        })
+    }
+
+    unsafe fn record_fill(&mut self, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource) {
+        unsafe {
+            if !self.uploaded {
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: self.format,
+                                Width: self.w,
+                                Height: self.h,
+                                Depth: 1,
+                                RowPitch: self.row_pitch,
+                            },
+                        },
+                    },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.ResourceBarrier(&[transition(
+                    &self.tex,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                self.uploaded = true;
+            }
+            list.CopyResource(back, &self.tex);
+        }
+    }
+}
+
 /// Presenter HUD & interactive Vesper control menu controller.
 pub(super) struct Panel {
     since: Instant,
+    started: Instant,
     frames: u32,
     last: Instant,
     worst: f64,
     before: Counters,
     history: VecDeque<f32>,
-    submit_history: VecDeque<f32>,
     cpu: CpuMeter,
     last_size: (u32, u32),
     snap: Option<Snapshot>,
     settings: HudSettings,
+    hud_anim: HudAnim,
     menu: MenuState,
     was_active_gameplay: bool,
     hud_dirty: bool,
     menu_dirty: bool,
     hud_buffers: Option<Buffers>,
     menu_buffers: Option<Buffers>,
+    bench_bg: Option<BenchBg>,
+    bench_card: Option<Buffers>,
+    bench_last_paint: Instant,
+    play_load_card: Option<Buffers>,
+    play_load_last_paint: Instant,
+    stream_rate_bytes: u64,
+    stream_rate_at: Instant,
+    stream_mb_per_sec: f64,
+    loading_audio_muted: bool,
+    last_audio_enforce: Instant,
+    loading_peek: bool,
     hud_failed: bool,
     menu_failed: bool,
+    bench_failed: bool,
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        if self.loading_audio_muted {
+            set_process_audio_muted(false);
+            self.loading_audio_muted = false;
+        }
+    }
 }
 
 impl Panel {
@@ -789,36 +1491,52 @@ impl Panel {
         let now = Instant::now();
         Panel {
             since: now,
+            started: now,
             frames: 0,
             last: now,
             worst: 0.0,
             before: Counters::default(),
             history: VecDeque::with_capacity(HISTORY),
-            submit_history: VecDeque::with_capacity(HISTORY),
             cpu: CpuMeter::default(),
             last_size: (1920, 1080),
             snap: None,
             settings: HudSettings::default(),
+            hud_anim: HudAnim::new(now),
             menu: MenuState::new(),
             was_active_gameplay: false,
             hud_dirty: false,
             menu_dirty: false,
             hud_buffers: None,
             menu_buffers: None,
+            bench_bg: None,
+            bench_card: None,
+            bench_last_paint: now - Duration::from_secs(1),
+            play_load_card: None,
+            play_load_last_paint: now - Duration::from_secs(1),
+            stream_rate_bytes: 0,
+            stream_rate_at: now,
+            stream_mb_per_sec: 0.0,
+            loading_audio_muted: false,
+            last_audio_enforce: now - Duration::from_secs(1),
+            loading_peek: false,
             hud_failed: false,
             menu_failed: false,
+            bench_failed: false,
         }
     }
 
-    /// Updates frame timing, polls `F3` (HUD cycle) and `~` (Vesper menu).
     pub(super) fn frame(&mut self, hwnd: isize, line: bool) {
         if f3_pressed() {
-            self.settings.mode = match self.settings.mode {
-                HudMode::Off => HudMode::Basic,
-                HudMode::Basic => HudMode::Advanced,
-                HudMode::Advanced => HudMode::Off,
-            };
-            self.hud_dirty = true;
+            if super::telemetry::play_loading_active() {
+                self.loading_peek = !self.loading_peek;
+            } else {
+                self.settings.mode = match self.settings.mode {
+                    HudMode::Off => HudMode::Basic,
+                    HudMode::Basic => HudMode::Advanced,
+                    HudMode::Advanced => HudMode::Off,
+                };
+                self.hud_dirty = true;
+            }
         }
         let scale = self.settings.effective_scale(self.last_size.1);
         if self.menu.poll(hwnd, self.last_size, scale, &mut self.settings) {
@@ -833,6 +1551,13 @@ impl Panel {
         }
 
         let now = Instant::now();
+        if self.settings.mode != HudMode::Off
+            && let Some(snap) = self.snap.as_ref()
+            && self.hud_anim.step(now, snap)
+        {
+            self.hud_dirty = true;
+        }
+
         let active = super::telemetry::in_active_gameplay();
         if !active {
             if self.was_active_gameplay {
@@ -887,10 +1612,6 @@ impl Panel {
         let gpu_ms = (ms - idle).max(0.0);
         let gpu_pct = ((gpu_ms / ms.max(0.001)) * 100.0).clamp(0.0, 100.0).round() as u32;
         let submit_ms = c[0] / 1e3;
-        if self.submit_history.len() == HISTORY {
-            self.submit_history.pop_front();
-        }
-        self.submit_history.push_back(submit_ms as f32);
 
         let low1_fps = if !self.history.is_empty() {
             let mut sorted: Vec<f32> = self.history.iter().copied().collect();
@@ -947,7 +1668,6 @@ impl Panel {
             inplace_mb,
             coalesced_barriers: super::rec::last_coalesced(),
             history_ms: self.history.iter().copied().collect(),
-            submit_history_ms: self.submit_history.iter().copied().collect(),
         });
         self.hud_dirty = true;
         if self.menu.open {
@@ -970,6 +1690,155 @@ impl Panel {
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
 
+        let bench_loading = super::telemetry::bench_loading_active();
+        let play_loading = super::telemetry::play_loading_active() && !self.loading_peek;
+        let any_loading = (bench_loading || play_loading) && !self.bench_failed;
+
+        // Silence background game audio while our loading screen is active;
+        // re-check every 250ms to catch late XAudio2 session creation, and
+        // unconditionally restore full audio the exact frame gameplay begins.
+        if any_loading {
+            if !self.loading_audio_muted
+                || self.last_audio_enforce.elapsed() >= Duration::from_millis(250)
+            {
+                set_process_audio_muted(true);
+                self.loading_audio_muted = true;
+                self.last_audio_enforce = Instant::now();
+            }
+        } else if self.loading_audio_muted {
+            set_process_audio_muted(false);
+            self.loading_audio_muted = false;
+        }
+
+        // 0. Full-screen opaque Vesper loading screen (Benchmark or Play Data-Streaming)
+        if any_loading && !self.bench_failed {
+            if self
+                .bench_bg
+                .as_ref()
+                .is_none_or(|bg| (bg.format, bg.w, bg.h) != (format, width, height))
+            {
+                std::mem::forget(self.bench_bg.take());
+                self.bench_bg = BenchBg::new(host, format, width, height);
+            }
+            if bench_loading {
+                if self
+                    .bench_card
+                    .as_ref()
+                    .is_none_or(|b| (b.format, b.scale) != (format, scale))
+                {
+                    std::mem::forget(self.bench_card.take());
+                    self.bench_card = Buffers::new(host, format, scale, (BENCH_CARD_W, BENCH_CARD_H));
+                    self.bench_last_paint = Instant::now() - Duration::from_secs(1);
+                }
+                if let (Some(bg), Some(card)) = (&mut self.bench_bg, &mut self.bench_card) {
+                    // SAFETY: open copy list, backbuffer in COPY_DEST, bg.tex in COPY_SOURCE.
+                    unsafe { bg.record_fill(&list.list, back) };
+                    if self.bench_last_paint.elapsed() >= ANIM_INTERVAL {
+                        self.bench_last_paint = Instant::now();
+                        let (snum, stotal, title, detail, pct, elapsed, _ver) =
+                            super::telemetry::bench_status_snapshot();
+                        let free_mb = super::telemetry::sample_os_health()
+                            .map(|h| h.phys_free_mb)
+                            .unwrap_or(0);
+                        let canvas = paint_bench_loading(
+                            snum,
+                            stotal,
+                            &title,
+                            &detail,
+                            pct,
+                            elapsed,
+                            free_mb,
+                            self.started.elapsed().as_secs_f32(),
+                        );
+                        card.write(&canvas);
+                    }
+                    let dst_x = width.saturating_sub(card.w) / 2;
+                    let dst_y = height.saturating_sub(card.h) / 2;
+                    // SAFETY: open copy list with valid backbuffer and card buffer.
+                    unsafe { card.record_copy(&list.list, back, (dst_x, dst_y), (width, height)) };
+                    return;
+                } else {
+                    self.bench_failed = true;
+                }
+            } else if play_loading {
+                if self
+                    .play_load_card
+                    .as_ref()
+                    .is_none_or(|b| (b.format, b.scale) != (format, scale))
+                {
+                    std::mem::forget(self.play_load_card.take());
+                    self.play_load_card =
+                        Buffers::new(host, format, scale, (PLAY_LOAD_W, PLAY_LOAD_H));
+                    self.play_load_last_paint = Instant::now() - Duration::from_secs(1);
+                }
+                if let (Some(bg), Some(card)) = (&mut self.bench_bg, &mut self.play_load_card) {
+                    // SAFETY: open copy list, backbuffer in COPY_DEST, bg.tex in COPY_SOURCE.
+                    unsafe { bg.record_fill(&list.list, back) };
+                    if self.play_load_last_paint.elapsed() >= ANIM_INTERVAL {
+                        self.play_load_last_paint = Instant::now();
+                        let snap = super::telemetry::loading_telemetry_snapshot();
+                        let rate_dt = self.stream_rate_at.elapsed().as_secs_f64();
+                        if rate_dt >= 0.45 {
+                            let delta = snap.bytes_read.saturating_sub(self.stream_rate_bytes);
+                            let instant_mbs = (delta as f64) / (1024.0 * 1024.0) / rate_dt;
+                            self.stream_mb_per_sec = if self.stream_mb_per_sec < 0.5 {
+                                instant_mbs
+                            } else {
+                                self.stream_mb_per_sec * 0.55 + instant_mbs * 0.45
+                            };
+                            self.stream_rate_bytes = snap.bytes_read;
+                            self.stream_rate_at = Instant::now();
+                        }
+                        let [local, _] = host.sample_video_memory();
+                        let (vram_used_gb, vram_budget_gb) = local
+                            .map(|s| (gib(s.CurrentUsage), gib(s.Budget)))
+                            .unwrap_or((0.0, 0.0));
+                        let proc_ram_gb = gib(process_private_bytes());
+                        let view = PlayLoadView {
+                            snap: &snap,
+                            mb_per_sec: self.stream_mb_per_sec,
+                            vram_used_gb,
+                            vram_budget_gb,
+                            proc_ram_gb,
+                            shimmer_phase: self.started.elapsed().as_secs_f32(),
+                        };
+                        let canvas = paint_play_loading(&view);
+                        card.write(&canvas);
+                    }
+                    let dst_x = width.saturating_sub(card.w) / 2;
+                    let dst_y = height.saturating_sub(card.h) / 2;
+                    // SAFETY: open copy list with valid backbuffer and card buffer.
+                    unsafe { card.record_copy(&list.list, back, (dst_x, dst_y), (width, height)) };
+
+                    // Allow `~` Vesper Control Center to open cleanly even during loading.
+                    if self.menu.open && !self.menu_failed {
+                        if self
+                            .menu_buffers
+                            .as_ref()
+                            .is_none_or(|b| (b.format, b.scale) != (format, scale))
+                        {
+                            std::mem::forget(self.menu_buffers.take());
+                            self.menu_buffers = Buffers::new(host, format, scale, (MENU_W, MENU_H));
+                            self.menu_failed = self.menu_buffers.is_none();
+                            self.menu_dirty = true;
+                        }
+                        if let Some(buf) = &mut self.menu_buffers {
+                            if std::mem::take(&mut self.menu_dirty) {
+                                let canvas = paint_menu(&self.menu, &self.settings, self.snap.as_ref());
+                                buf.write(&canvas);
+                            }
+                            let origin = menu_origin((width, height), scale, self.menu.open_offset_y());
+                            // SAFETY: open copy list with valid backbuffer and menu buffer.
+                            unsafe { buf.record_copy(&list.list, back, origin, (width, height)) };
+                        }
+                    }
+                    return;
+                } else {
+                    self.bench_failed = true;
+                }
+            }
+        }
+
         // 1. HUD overlay
         if self.settings.mode != HudMode::Off
             && !self.hud_failed
@@ -987,8 +1856,8 @@ impl Panel {
             if let Some(buf) = &mut self.hud_buffers {
                 if std::mem::take(&mut self.hud_dirty) {
                     let canvas = match self.settings.mode {
-                        HudMode::Advanced => paint_advanced_hud(snap, &self.settings),
-                        HudMode::Basic | HudMode::Off => paint_basic_hud(snap, &self.settings),
+                        HudMode::Advanced => paint_advanced_hud(snap, &self.settings, &self.hud_anim),
+                        HudMode::Basic | HudMode::Off => paint_basic_hud(snap, &self.settings, &self.hud_anim),
                     };
                     buf.write(&canvas);
                 }
@@ -1019,7 +1888,7 @@ impl Panel {
                     let canvas = paint_menu(&self.menu, &self.settings, self.snap.as_ref());
                     buf.write(&canvas);
                 }
-                let origin = menu_origin((width, height), scale);
+                let origin = menu_origin((width, height), scale, self.menu.open_offset_y());
                 // SAFETY: open copy list with valid backbuffer and card buffer.
                 unsafe { buf.record_copy(&list.list, back, origin, (width, height)) };
             }
@@ -1066,7 +1935,9 @@ mod tests {
             vram_other: Some(2_200 << 20),
             cpu_name: "AMD Ryzen 7 5800X3D".into(),
             cpu_pct: 36.0,
-            cores_pct: vec![78.0, 42.0, 91.0, 24.0, 64.0, 35.0, 18.0, 52.0, 88.0, 44.0, 29.0, 61.0, 33.0, 49.0, 22.0, 15.0],
+            cores_pct: vec![
+                78.0, 42.0, 91.0, 24.0, 64.0, 35.0, 18.0, 52.0, 88.0, 44.0, 29.0, 61.0, 33.0, 49.0, 22.0, 15.0,
+            ],
             proc_ram_gb: 26.8,
             sys_ram_used_gb: 24.9,
             sys_ram_total_gb: 31.9,
@@ -1076,9 +1947,6 @@ mod tests {
             coalesced_barriers: 119.0,
             history_ms: (0..90)
                 .map(|i| 40.0 + ((i as f32 * 0.23).sin() * 8.0) + if i == 62 { 24.0 } else { 0.0 })
-                .collect(),
-            submit_history_ms: (0..90)
-                .map(|i| 19.0 + ((i as f32 * 0.21).cos() * 4.5))
                 .collect(),
         }
     }
@@ -1112,7 +1980,6 @@ mod tests {
                 raw.extend_from_slice(&canvas.rgb[y * canvas.w + x]);
             }
         }
-        // Uncompressed zlib wrapper (no external deps needed).
         let mut z = vec![0x78u8, 0x01];
         for (i, blk) in raw.chunks(65535).enumerate() {
             let last = (i + 1) * 65535 >= raw.len();
@@ -1142,7 +2009,11 @@ mod tests {
 
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(b'a'..=b'z').chain(*b".,/-+|%:()[]~!<>=_*& ").collect();
+        let used: Vec<u8> = (b'0'..=b'9')
+            .chain(b'A'..=b'Z')
+            .chain(b'a'..=b'z')
+            .chain(*b".,/-+|%:()[]~!<>=_*& ")
+            .collect();
         for (i, a) in used.iter().enumerate() {
             assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> font::GLYPH.0 == 0));
@@ -1174,19 +2045,54 @@ mod tests {
     fn hud_and_menu_surfaces_pack_cleanly() {
         let snap = sample_snapshot();
         let cfg = HudSettings::default();
-        let basic = paint_basic_hud(&snap, &cfg);
-        let adv = paint_advanced_hud(&snap, &cfg);
+        let anim = HudAnim::from_snapshot(&snap);
+        let basic = paint_basic_hud(&snap, &cfg, &anim);
+        let adv = paint_advanced_hud(&snap, &cfg, &anim);
+        let bench = paint_bench_loading(
+            2,
+            4,
+            "Warming City Pipelines",
+            "Compiling D3D12 shader states & pre-staging scene textures...",
+            68,
+            19,
+            14_280,
+            0.38,
+        );
+        let load_snap = crate::host::telemetry::LoadingTelemetrySnapshot {
+            bytes_read: (3_480u64) << 20,
+            reads_done: 14_820,
+            last_archive: "levels.rpf".to_owned(),
+            elapsed_secs: 14,
+            pipelines_loaded: 18_420,
+            pipelines_made: 27,
+            pipelines_early: 3_912,
+            pipelines_early_target: 5_080,
+            shaders_cached: 14_208,
+            shaders_translated: 0,
+        };
+        let play_load = paint_play_loading(&PlayLoadView {
+            snap: &load_snap,
+            mb_per_sec: 428.0,
+            vram_used_gb: 6.4,
+            vram_budget_gb: 15.8,
+            proc_ram_gb: 18.2,
+            shimmer_phase: 0.42,
+        });
         let mut m = MenuState::new();
         m.open = true;
+        m.snap_animations(&cfg);
         let menu_ov = paint_menu(&m, &cfg, Some(&snap));
         m.tab = menu::MenuTab::Lighting;
+        m.snap_animations(&cfg);
         let menu_lt = paint_menu(&m, &cfg, Some(&snap));
         m.tab = menu::MenuTab::Pacing;
+        m.snap_animations(&cfg);
         let menu_pc = paint_menu(&m, &cfg, Some(&snap));
         m.tab = menu::MenuTab::Lab;
+        m.snap_animations(&cfg);
         let menu_lb = paint_menu(&m, &cfg, Some(&snap));
 
-        for canvas in [&basic, &adv, &menu_ov, &menu_lt, &menu_pc, &menu_lb] {
+        for canvas in [&basic, &adv, &bench, &play_load, &menu_ov, &menu_lt, &menu_pc, &menu_lb] {
             let pitch = (canvas.w as u32 * 4).next_multiple_of(256) as usize;
             let packed = canvas.pack(1, DXGI_FORMAT_R10G10B10A2_UNORM, pitch);
             assert_eq!(packed.len(), pitch * canvas.h);
@@ -1200,6 +2106,8 @@ mod tests {
             let _ = std::fs::create_dir_all(&dir);
             write_png(&dir.join("hud_basic.png"), &basic);
             write_png(&dir.join("hud_advanced.png"), &adv);
+            write_png(&dir.join("bench_loading.png"), &bench);
+            write_png(&dir.join("play_loading.png"), &play_load);
             write_png(&dir.join("menu_overlay.png"), &menu_ov);
             write_png(&dir.join("menu_lighting.png"), &menu_lt);
             write_png(&dir.join("menu_pacing.png"), &menu_pc);

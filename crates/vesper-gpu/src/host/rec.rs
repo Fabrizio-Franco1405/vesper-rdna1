@@ -66,6 +66,33 @@ pub(crate) struct Rec {
     held: Mutex<Held>,
 }
 
+/// True when a normalized global barrier flushes shader writes to all
+/// subsequent shader stages so a following console cache-only sync (`0xc380`)
+/// is genuinely redundant. Narrow barriers (`RT->RT`, `DS->DS`, `PS->RT`,
+/// `CS->CS`, `COPY->COPY`) must NOT clear `dirty_gpu` or they silently drop
+/// subsequent compute/shader cache writeback+invalidate barriers.
+#[inline]
+fn clears_shader_dirty(b: D3D12_GLOBAL_BARRIER) -> bool {
+    let sb = b.SyncBefore.0 as u32;
+    let sa = b.SyncAfter.0 as u32;
+    let ab = b.AccessBefore.0 as u32;
+    let aa = b.AccessAfter.0 as u32;
+    let before_shader = (sb
+        & (D3D12_BARRIER_SYNC_ALL.0 as u32
+            | D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32
+            | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32))
+        != 0;
+    let after_all_shaders = (sa
+        & (D3D12_BARRIER_SYNC_ALL.0 as u32 | D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32))
+        != 0;
+    let before_writes =
+        ab == 0 || (ab & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32) != 0;
+    let after_reads = aa == 0
+        || ((aa & D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32) != 0
+            && (aa & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32) != 0);
+    before_shader && after_all_shaders && before_writes && after_reads
+}
+
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         let list6 = Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
@@ -214,17 +241,24 @@ impl Rec {
             }
             // SAFETY: open `ID3D12GraphicsCommandList7` with a valid global barrier group.
             unsafe { emit_global(list7, barrier) };
-            self.dirty_gpu.store(false, Relaxed);
+            if clears_shader_dirty(barrier) {
+                self.dirty_gpu.store(false, Relaxed);
+            }
             return true;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = held.global {
-            held.global = Some(merge_global(prev, barrier));
+        let effective = if let Some(prev) = held.global {
+            let merged = merge_global(prev, barrier);
+            held.global = Some(merged);
             GROUP_STATS[3].fetch_add(1, Relaxed);
+            merged
         } else {
             held.global = Some(barrier);
+            barrier
+        };
+        if clears_shader_dirty(effective) {
+            self.dirty_gpu.store(false, Relaxed);
         }
-        self.dirty_gpu.store(false, Relaxed);
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
         true
@@ -814,11 +848,18 @@ mod tests {
         };
         let a = host.uav_buffer(256).unwrap();
         let b = host.uav_buffer(256).unwrap();
+        let g_narrow = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+        };
         let g = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
             AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         };
         let mk_buf = |res: &ID3D12Resource| D3D12_BUFFER_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -834,8 +875,14 @@ mod tests {
         unsafe {
             assert!(list.list.gpu_dirty());
             assert_eq!(list.list.held_global_sync_before(), None);
+            // A narrow RT->RT barrier must NOT clear `dirty_gpu`.
+            assert!(list.list.enhanced_global(g_narrow));
+            assert!(list.list.gpu_dirty(), "narrow RT->RT barrier must keep dirty_gpu");
+            // Flush narrow barrier and start fresh for shader-flushing barrier test.
+            let _ = &*list.list;
+            assert!(list.list.gpu_dirty());
             assert!(list.list.enhanced_global(g));
-            assert!(!list.list.gpu_dirty(), "enhanced_global should clear dirty_gpu");
+            assert!(!list.list.gpu_dirty(), "shader-flushing enhanced_global should clear dirty_gpu");
             assert_eq!(
                 list.list.held_global_sync_before(),
                 Some(D3D12_BARRIER_SYNC_COMPUTE_SHADING)

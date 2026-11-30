@@ -245,6 +245,63 @@ impl MouseButtons {
     }
 }
 
+/// Live virtual controller override for automated benchmark piloting/driving.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BenchPad {
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_x: f32,
+    pub left_y: f32,
+    pub right_x: f32,
+    pub right_y: f32,
+}
+
+static BENCH_PAD_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BENCH_PAD: Mutex<PadState> = Mutex::new(PadState {
+    buttons: 0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+});
+
+/// Set or clear a live virtual gamepad override consumed by `GameInput`.
+pub fn set_bench_pad(pad: Option<BenchPad>) {
+    match pad {
+        Some(p) => {
+            if let Ok(mut g) = BENCH_PAD.lock() {
+                *g = PadState {
+                    buttons: p.buttons,
+                    left_trigger: p.left_trigger.clamp(0.0, 1.0),
+                    right_trigger: p.right_trigger.clamp(0.0, 1.0),
+                    left_x: p.left_x.clamp(-1.0, 1.0),
+                    left_y: p.left_y.clamp(-1.0, 1.0),
+                    right_x: p.right_x.clamp(-1.0, 1.0),
+                    right_y: p.right_y.clamp(-1.0, 1.0),
+                };
+                BENCH_PAD_ACTIVE.store(true, Ordering::Release);
+            }
+        }
+        None => {
+            BENCH_PAD_ACTIVE.store(false, Ordering::Release);
+            if let Ok(mut g) = BENCH_PAD.lock() {
+                *g = PadState::default();
+            }
+        }
+    }
+}
+
+#[inline]
+fn bench_pad_sample() -> Option<PadState> {
+    if !BENCH_PAD_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    BENCH_PAD.lock().ok().map(|g| *g)
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -908,7 +965,10 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         let gameplay_ms = vesper_gpu::gameplay_elapsed_ms();
-        let (pads, keys, mouse) = if let Some(pad) = script::replay_sample(gameplay_ms) {
+        let (pads, keys, mouse) = if let Some(pad) = bench_pad_sample() {
+            let pads = [(!self.one_pad).then_some(pad), None, None, None];
+            (pads, Vec::new(), pad)
+        } else if let Some(pad) = script::replay_sample(gameplay_ms) {
             let pads = [(!self.one_pad).then_some(pad), None, None, None];
             (pads, Vec::new(), pad)
         } else {

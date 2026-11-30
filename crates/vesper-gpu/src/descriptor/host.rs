@@ -3195,7 +3195,9 @@ impl HostHeap {
                     if self.is_dynamic_slot(index) {
                         if made.kept_on != list_key {
                             made.kept_on = list_key;
-                            if let Some(res) = &made.kept {
+                            if let Some((ref shadow, ..)) = cached_copy {
+                                list.keep_shadow(shadow);
+                            } else if let Some(res) = &made.kept {
                                 list.keep(res);
                             }
                         }
@@ -3262,7 +3264,7 @@ impl HostHeap {
                     }
                     let buf_raw = windows::core::Interface::as_raw(&shadow.buffer) as usize;
                     if views.last_cbv_kept != (list_key, buf_raw) {
-                        list.keep(&shadow.buffer);
+                        list.keep_shadow(&shadow);
                         views.last_cbv_kept = (list_key, buf_raw);
                     }
                 } else {
@@ -3328,7 +3330,9 @@ impl HostHeap {
             self.write_slot_meta_raw(index, made.stride_kind, made.address, made.count);
             if self.is_dynamic_slot(index) {
                 made.kept_on = list_key;
-                if let Some(res) = &made.kept {
+                if let Some((ref shadow, ..)) = cached_copy {
+                    list.keep_shadow(shadow);
+                } else if let Some(res) = &made.kept {
                     list.keep(res);
                 }
             } else {

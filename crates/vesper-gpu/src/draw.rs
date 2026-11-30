@@ -1485,6 +1485,17 @@ pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, and the frames the oldest due one has waited.
 pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Live `(due, waiting_for_memory)` texture upload queue depths for benchmark
+/// loading-screen readiness checks (`HEAP_TEXTURES_QUEUE` layout:
+/// `[slots, due, waiting_for_memory, uploaded_in_part, oldest_frames]`).
+#[inline]
+pub(crate) fn pending_texture_queue() -> (u64, u64) {
+    (
+        HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
+        HEAP_TEXTURES_QUEUE[2].load(Ordering::Relaxed),
+    )
+}
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -3428,12 +3439,35 @@ impl State {
         };
         // Also within a time and byte budget per pass so streaming bursts stay paced
         // across frames instead of stalling one frame for hundreds of milliseconds.
-        let cap_mb = crate::live_controls::tex_stage_mb();
-        let per_frame = if cap_mb > 0 { per_frame.min(cap_mb << 20) } else { per_frame };
-        let span = std::time::Duration::from_millis(crate::live_controls::tex_stage_ms());
-        let catchup = crate::live_controls::tex_catchup();
+        // While the opaque benchmark loading screen is up between scenes (strictly
+        // AFTER initial boot has reached gameplay and outside active measurement),
+        // drain newly streamed area textures faster (only when memory isn't pressured)
+        // so active gameplay measurement starts with crisp textures without ever
+        // distorting cold-boot or active-gameplay behavior.
         let pressured = crate::residency::pressured();
-        let (per_frame, span) = if catchup && on_time >= 1024 && !pressured {
+        let critical = crate::residency::critical_commit();
+        // During opaque benchmark scene transitions (after gameplay starts),
+        // drain newly streamed textures eagerly as long as OS commit is not
+        // critical (`phys_free` routinely sits below 2.5 GiB on 32 GiB hosts
+        // even with 7-10 GiB of available commit).
+        let bench_loading = crate::host::telemetry::bench_loading_active()
+            && crate::host::telemetry::in_gameplay()
+            && !critical;
+        let cap_mb = crate::live_controls::tex_stage_mb();
+        let per_frame = if bench_loading {
+            per_frame.max(192 << 20)
+        } else if cap_mb > 0 {
+            per_frame.min(cap_mb << 20)
+        } else {
+            per_frame
+        };
+        let span = if bench_loading {
+            std::time::Duration::from_millis(48)
+        } else {
+            std::time::Duration::from_millis(crate::live_controls::tex_stage_ms())
+        };
+        let catchup = crate::live_controls::tex_catchup();
+        let (per_frame, span) = if !bench_loading && catchup && on_time >= 1024 && !pressured {
             (
                 per_frame.saturating_add(per_frame / 2),
                 span.saturating_add(span / 2).min(std::time::Duration::from_millis(10)),
@@ -3454,8 +3488,7 @@ impl State {
         // under memory pressure, even when `VESPER_TEXTURE_STAGE_MB` is set; not for
         // a bake, which samples its textures at once.)
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let critical = crate::residency::critical_commit();
-        let bytes_at_most = if required || (asked.is_some() && !pressured && !critical) {
+        let bytes_at_most = if required || bench_loading || (asked.is_some() && !pressured && !critical) {
             bytes_at_most
         } else {
             crate::residency::prefetch_limit(

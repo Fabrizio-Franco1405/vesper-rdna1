@@ -216,8 +216,9 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>, wave: Option<
                                 continue;
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(1000) {
+                            if n.is_multiple_of(100) {
                                 println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
                             }
                             let which = match vesper_hle::modules::d3d12x::warm_shader(&bytes) {
                                 Ok(true) => 0,
@@ -463,8 +464,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                             match vesper_hle::modules::d3d12x::precompile(&bytes) {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
+                                    if n == 25 || n == 50 || n.is_multiple_of(100) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        let _ = std::io::Write::flush(&mut std::io::stdout());
                                     }
                                 }
                                 Err(why) => {

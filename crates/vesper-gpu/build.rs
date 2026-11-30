@@ -42,4 +42,38 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VESPER_TRANSLATOR={}", hash.finalize().to_hex());
+
+    // Emit centralized build version (from root VERSION.txt) + short git hash for UI headers.
+    let version_file = root.join("VERSION.txt");
+    println!("cargo:rerun-if-changed={}", version_file.display());
+    let git_dir = root.join(".git");
+    if git_dir.join("HEAD").exists() {
+        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
+        if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD"))
+            && let Some(ref_path) = head.trim().strip_prefix("ref: ")
+        {
+            let full = git_dir.join(ref_path);
+            if full.exists() {
+                println!("cargo:rerun-if-changed={}", full.display());
+            }
+        }
+    }
+    let pkg_ver = std::fs::read_to_string(&version_file)
+        .ok()
+        .map(|s| s.trim().trim_start_matches('v').to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.9.0".to_owned()));
+    let git_sha = std::process::Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .current_dir(&root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let build_tag = match git_sha {
+        Some(sha) => format!("v{pkg_ver} · {sha}"),
+        None => format!("v{pkg_ver}"),
+    };
+    println!("cargo:rustc-env=VESPER_BUILD_TAG={build_tag}");
 }

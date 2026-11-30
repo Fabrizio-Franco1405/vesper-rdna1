@@ -1,10 +1,11 @@
 //! Release-mode OS health logging, per-frame present-interval CSV recording,
 //! and opt-in PIX CPU timeline markers for open-world driving triage.
 
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
@@ -18,12 +19,344 @@ pub(crate) const MENU_PAUSE_STREAK_MIN: u32 = 6;
 /// Consecutive high-draw frames required to resume active 3D gameplay after a menu pause.
 const GAMEPLAY_RESUME_STREAK_MIN: u32 = 6;
 
+static PRESENTED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_DRAWS_TOTAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static GAMEPLAY_STREAK: AtomicU32 = AtomicU32::new(0);
 static LOW_DRAWS_STREAK: AtomicU32 = AtomicU32::new(0);
 static IN_GAMEPLAY: AtomicBool = AtomicBool::new(false);
 static GAMEPLAY_ACTIVE_NOW: AtomicBool = AtomicBool::new(false);
 static GAMEPLAY_START: OnceLock<Instant> = OnceLock::new();
+static BENCH_MODE: AtomicBool = AtomicBool::new(false);
+static BENCH_SCENE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BENCH_SCENE_ID: AtomicU32 = AtomicU32::new(0);
+static BENCH_SHOT_PENDING: AtomicBool = AtomicBool::new(false);
+static BENCH_SHOT_QUEUE: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
+static BENCH_SHOT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+fn bench_shot_lock() -> &'static Mutex<VecDeque<PathBuf>> {
+    BENCH_SHOT_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Queue a zero-stall async D3D12 backbuffer PNG capture on the next presented frame.
+pub fn request_bench_shot(path: PathBuf) {
+    if let Ok(mut q) = bench_shot_lock().lock() {
+        q.push_back(path);
+        BENCH_SHOT_PENDING.store(true, Ordering::Release);
+    }
+}
+
+/// Pop the next pending benchmark screenshot destination, if any.
+#[inline]
+pub(crate) fn take_bench_shot() -> Option<PathBuf> {
+    if !BENCH_SHOT_PENDING.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut q = bench_shot_lock().lock().ok()?;
+    let next = q.pop_front();
+    if q.is_empty() {
+        BENCH_SHOT_PENDING.store(false, Ordering::Release);
+    }
+    next
+}
+
+struct BenchShotJob {
+    path: PathBuf,
+    w: u32,
+    h: u32,
+    raw: Vec<u8>,
+}
+
+static BENCH_SHOT_TX: OnceLock<Option<mpsc::Sender<BenchShotJob>>> = OnceLock::new();
+
+fn bench_shot_sender() -> Option<&'static mpsc::Sender<BenchShotJob>> {
+    BENCH_SHOT_TX
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<BenchShotJob>();
+            std::thread::Builder::new()
+                .name("vesper-bench-shot".into())
+                .spawn(move || {
+                    for job in rx {
+                        if let Some(parent) = job.path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let png = encode_bench_png(job.w, job.h, &job.raw);
+                        match std::fs::write(&job.path, png) {
+                            Ok(()) => tracing::info!(path = %job.path.display(), "bench screenshot saved"),
+                            Err(e) => tracing::warn!(error = %e, path = %job.path.display(), "bench screenshot write failed"),
+                        }
+                        BENCH_SHOT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+/// Total frames presented to the host swap chain since startup.
+#[inline]
+pub fn presented_frames() -> u64 {
+    PRESENTED_FRAMES.load(Ordering::Acquire)
+}
+
+/// Live `(due, waiting_for_memory)` texture upload queue depths.
+#[inline]
+pub fn bench_texture_queue() -> (u64, u64) {
+    crate::draw::pending_texture_queue()
+}
+
+/// Flush any in-flight GPU screenshot readbacks and wait for the background PNG
+/// encoder thread to finish writing all queued benchmark screenshots to disk.
+/// Only called at suite completion (outside active measurement).
+pub fn flush_bench_shots(timeout_ms: u64) {
+    let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    if let Some(h) = super::host() {
+        h.flush_pending_bench_shots(deadline);
+    }
+    while BENCH_SHOT_IN_FLIGHT.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// Record a GPU-to-readback copy of a texture already in `COPY_SOURCE` state.
+pub(crate) fn record_bench_readback(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+)> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0u64;
+    // SAFETY: live swapchain backbuffer and valid device.
+    unsafe {
+        let desc = texture.GetDesc();
+        device.GetCopyableFootprints(
+            &desc,
+            0,
+            1,
+            0,
+            Some(&mut footprint),
+            None,
+            None,
+            Some(&mut total),
+        );
+    }
+    if total == 0 {
+        return None;
+    }
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: total,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain readback buffer creation and valid open copy list.
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut buffer,
+            )
+            .ok()?;
+        let buffer = buffer?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        Some((buffer, footprint))
+    }
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xff << 23) | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn encode_bench_png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        !crc
+    }
+    fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        png.extend((data.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend(kind);
+        png.extend(data);
+        let crc = crc32(&png[start..]);
+        png.extend(crc.to_be_bytes());
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend(w.to_be_bytes());
+    ihdr.extend(h.to_be_bytes());
+    ihdr.extend([8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, _) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(2));
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Map a completed readback buffer and save a half-res PNG asynchronously.
+pub(crate) fn save_bench_shot_png(
+    path: PathBuf,
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    footprint: &windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let f = footprint.Footprint;
+    let step = if f.Width > 1600 { 2usize } else { 1usize };
+    let out_w = (f.Width as usize / step).max(1);
+    let out_h = (f.Height as usize / step).max(1);
+    let pitch = f.RowPitch as usize;
+
+    let mut data = std::ptr::null_mut();
+    // SAFETY: caller waited for the GPU copy to complete before mapping.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let mut raw = Vec::with_capacity((out_w * 3 + 1) * out_h);
+        for y in 0..out_h {
+            raw.push(0);
+            let row = &rows[(y * step).min(f.Height as usize - 1) * pitch..];
+            for x in 0..out_w {
+                let sx = (x * step).min(f.Width as usize - 1);
+                let rgb = match f.Format {
+                    DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                        let p = &row[sx * 4..];
+                        [p[0], p[1], p[2]]
+                    }
+                    DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                        let p = &row[sx * 4..];
+                        [p[2], p[1], p[0]]
+                    }
+                    DXGI_FORMAT_R10G10B10A2_UNORM => {
+                        let p = &row[sx * 4..];
+                        let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                        [
+                            ((v & 0x3ff) >> 2) as u8,
+                            (((v >> 10) & 0x3ff) >> 2) as u8,
+                            (((v >> 20) & 0x3ff) >> 2) as u8,
+                        ]
+                    }
+                    DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                        let p = &row[sx * 8..];
+                        let r = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+                        let g = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
+                        let b = f16_to_f32(u16::from_le_bytes([p[4], p[5]]));
+                        [
+                            (r.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8,
+                            (g.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8,
+                            (b.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8,
+                        ]
+                    }
+                    other => {
+                        tracing::warn!(format = other.0, "bench shot skipped: unsupported format");
+                        buffer.Unmap(0, None);
+                        return;
+                    }
+                };
+                raw.extend_from_slice(&rgb);
+            }
+        }
+        buffer.Unmap(0, None);
+
+        if let Some(tx) = bench_shot_sender() {
+            BENCH_SHOT_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+            if tx
+                .send(BenchShotJob {
+                    path,
+                    w: out_w as u32,
+                    h: out_h as u32,
+                    raw,
+                })
+                .is_err()
+            {
+                BENCH_SHOT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+struct BenchStatus {
+    scene_num: u32,
+    total_scenes: u32,
+    title: String,
+    detail: String,
+    progress_pct: u32,
+    started_at: Instant,
+    version: u64,
+}
+
+static BENCH_STATUS: OnceLock<Mutex<BenchStatus>> = OnceLock::new();
+
+fn bench_status_lock() -> &'static Mutex<BenchStatus> {
+    BENCH_STATUS.get_or_init(|| {
+        Mutex::new(BenchStatus {
+            scene_num: 0,
+            total_scenes: 0,
+            title: "INITIALIZING BENCHMARK".to_owned(),
+            detail: "Booting engine and streaming world...".to_owned(),
+            progress_pct: 5,
+            started_at: Instant::now(),
+            version: 1,
+        })
+    })
+}
 
 #[inline]
 fn step_gameplay_detector(
@@ -116,9 +449,183 @@ pub fn in_gameplay() -> bool {
 
 /// Whether 3D gameplay is currently active (true once [`in_gameplay`] latches,
 /// pausing during in-game / escape menus and resuming when 3D draws return).
+/// When an automated multi-scene benchmark is active (`set_bench_mode(true)`),
+/// this is gated directly by the active scene window so loading/streaming
+/// transitions never pollute telemetry or hitch captures.
 #[inline]
-pub(crate) fn in_active_gameplay() -> bool {
+pub fn in_active_gameplay() -> bool {
+    if BENCH_MODE.load(Ordering::Acquire) {
+        return BENCH_SCENE_ACTIVE.load(Ordering::Acquire)
+            && GAMEPLAY_ACTIVE_NOW.load(Ordering::Acquire);
+    }
     GAMEPLAY_ACTIVE_NOW.load(Ordering::Acquire)
+}
+
+/// Enable or disable automated multi-scene benchmark gating.
+#[inline]
+pub fn set_bench_mode(enabled: bool) {
+    BENCH_MODE.store(enabled, Ordering::Release);
+    if !enabled {
+        BENCH_SCENE_ACTIVE.store(false, Ordering::Release);
+        BENCH_SCENE_ID.store(0, Ordering::Release);
+    }
+}
+
+/// Set the active benchmark scene index (`0` = transition / inactive) and
+/// whether frame measurement is currently open.
+#[inline]
+pub fn set_bench_scene(scene_id: u32, active: bool) {
+    BENCH_SCENE_ID.store(scene_id, Ordering::Release);
+    BENCH_SCENE_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Currently active benchmark scene index (`0` when inactive or between scenes).
+#[inline]
+pub fn bench_scene_id() -> u32 {
+    BENCH_SCENE_ID.load(Ordering::Acquire)
+}
+
+/// True while an automated benchmark suite is active and currently in boot,
+/// world streaming, or between-scene setup (outside active measurement).
+#[inline]
+pub fn bench_loading_active() -> bool {
+    BENCH_MODE.load(Ordering::Acquire) && !BENCH_SCENE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Whether the Vesper Data-Streaming loading screen is enabled (`VESPER_LOADING_SCREEN=0` disables).
+#[inline]
+fn play_loading_screen_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("VESPER_LOADING_SCREEN").is_ok_and(|v| {
+            let t = v.trim();
+            t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+/// True while booting / streaming world assets during a normal Play launch
+/// (dismisses permanently the exact frame 3D gameplay latches).
+#[inline]
+pub fn play_loading_active() -> bool {
+    !in_gameplay() && !bench_loading_active() && play_loading_screen_enabled()
+}
+
+static STREAM_BYTES_READ: AtomicU64 = AtomicU64::new(0);
+static STREAM_READS_DONE: AtomicU64 = AtomicU64::new(0);
+static STREAM_FILES_OPENED: AtomicU64 = AtomicU64::new(0);
+static STREAM_BOOT_START: OnceLock<Instant> = OnceLock::new();
+static STREAM_LAST_ARCHIVE: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn stream_last_archive_lock() -> &'static Mutex<String> {
+    STREAM_LAST_ARCHIVE.get_or_init(|| Mutex::new(String::new()))
+}
+
+/// Records a DirectStorage archive/file open for the live loading screen.
+pub fn record_dstorage_open(archive: &str) {
+    let _ = STREAM_BOOT_START.get_or_init(Instant::now);
+    STREAM_FILES_OPENED.fetch_add(1, Ordering::Relaxed);
+    if !archive.is_empty()
+        && let Ok(mut last) = stream_last_archive_lock().try_lock()
+    {
+        last.clear();
+        last.push_str(archive);
+    }
+}
+
+/// Records completed DirectStorage read bytes (lock-free fast path during gameplay).
+pub fn record_dstorage_read(archive: &str, bytes: u64) {
+    let _ = STREAM_BOOT_START.get_or_init(Instant::now);
+    STREAM_BYTES_READ.fetch_add(bytes, Ordering::Relaxed);
+    STREAM_READS_DONE.fetch_add(1, Ordering::Relaxed);
+    if !in_gameplay()
+        && !archive.is_empty()
+        && let Ok(mut last) = stream_last_archive_lock().try_lock()
+        && *last != archive
+    {
+        last.clear();
+        last.push_str(archive);
+    }
+}
+
+/// Live data-streaming & pipeline loading snapshot for the Vesper loading overlay.
+#[derive(Clone, Debug)]
+pub(crate) struct LoadingTelemetrySnapshot {
+    pub bytes_read: u64,
+    pub reads_done: u64,
+    pub last_archive: String,
+    pub elapsed_secs: u64,
+    pub pipelines_loaded: u64,
+    pub pipelines_made: u64,
+    pub pipelines_early: u64,
+    pub pipelines_early_target: u64,
+    pub shaders_cached: u64,
+    pub shaders_translated: u64,
+}
+
+pub(crate) fn loading_telemetry_snapshot() -> LoadingTelemetrySnapshot {
+    let start = STREAM_BOOT_START.get_or_init(Instant::now);
+    let last_archive = stream_last_archive_lock()
+        .try_lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let (sh_hits, sh_misses) = crate::shader_cache::stats();
+    LoadingTelemetrySnapshot {
+        bytes_read: STREAM_BYTES_READ.load(Ordering::Relaxed),
+        reads_done: STREAM_READS_DONE.load(Ordering::Relaxed),
+        last_archive,
+        elapsed_secs: start.elapsed().as_secs(),
+        pipelines_loaded: crate::pipeline::library::LOADED.load(Ordering::Relaxed),
+        pipelines_made: crate::pipeline::library::MADE.load(Ordering::Relaxed),
+        pipelines_early: crate::pipeline::library::EARLY.load(Ordering::Relaxed),
+        pipelines_early_target: crate::pipeline::library::EARLY_TARGET.load(Ordering::Relaxed),
+        shaders_cached: sh_hits,
+        shaders_translated: sh_misses,
+    }
+}
+
+/// Updates the live status displayed on the Vesper Benchmark loading screen.
+pub fn set_bench_status(
+    scene_num: u32,
+    total_scenes: u32,
+    title: &str,
+    detail: &str,
+    progress_pct: u32,
+) {
+    if let Ok(mut s) = bench_status_lock().lock() {
+        s.scene_num = scene_num;
+        s.total_scenes = total_scenes;
+        s.title.clear();
+        s.title.push_str(title);
+        s.detail.clear();
+        s.detail.push_str(detail);
+        s.progress_pct = progress_pct.min(100);
+        s.version = s.version.wrapping_add(1);
+    }
+}
+
+/// Snapshot of the benchmark loading status for `panel/mod.rs`.
+pub(crate) fn bench_status_snapshot() -> (u32, u32, String, String, u32, u64, u64) {
+    if let Ok(s) = bench_status_lock().lock() {
+        return (
+            s.scene_num,
+            s.total_scenes,
+            s.title.clone(),
+            s.detail.clone(),
+            s.progress_pct,
+            s.started_at.elapsed().as_secs(),
+            s.version,
+        );
+    }
+    (0, 0, "VESPER BENCHMARK".to_owned(), "Loading...".to_owned(), 0, 0, 0)
+}
+
+/// Elapsed milliseconds on the same monotonic clock as `VESPER_FRAME_CSV`, or
+/// `None` if frame CSV logging is not enabled.
+pub fn csv_elapsed_ms() -> Option<f64> {
+    let logger = csv_logger()?;
+    let state = logger.state.lock().ok()?;
+    Some(state.start.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Milliseconds elapsed since 3D gameplay began, or `None` while still in boot/menus.
@@ -390,6 +897,7 @@ fn csv_logger() -> Option<&'static CsvLogger> {
 /// Records one presented frame to `VESPER_FRAME_CSV` when enabled, and updates
 /// the sustained-3D gameplay detector (`in_gameplay` / `gameplay_elapsed_ms`).
 pub(crate) fn record_frame(draws_total: u64) {
+    PRESENTED_FRAMES.fetch_add(1, Ordering::Release);
     observe_gameplay_draws(draws_total);
     let Some(logger) = csv_logger() else {
         return;

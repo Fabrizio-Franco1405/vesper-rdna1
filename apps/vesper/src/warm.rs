@@ -105,8 +105,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             state.0.push(ms);
             state.1 += usize::from(!there);
             let count = state.0.len();
-            if count.is_multiple_of(1000) {
+            if count == 25 || count == 50 || count.is_multiple_of(100) || count == all.len() {
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                let _ = std::io::stdout().flush();
             }
             drop(state);
             let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
@@ -140,7 +141,14 @@ fn run_batches(
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
 ) -> Result<()> {
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+    // Size chunks so small/medium remaining queues (e.g. 2,000 used PSOs) still
+    // saturate all requested compiler workers instead of under-utilizing CPU cores.
+    let chunk_size = if jobs > 0 && !all.is_empty() {
+        all.len().div_ceil(jobs).clamp(25, AT_ONCE)
+    } else {
+        AT_ONCE
+    };
+    let chunks: Vec<&[usize]> = all.chunks(chunk_size).collect();
     let next = AtomicUsize::new(0);
     // Stop launching workers after a setup failure. In-flight workers can still report.
     let failure = OnceLock::new();

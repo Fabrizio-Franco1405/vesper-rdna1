@@ -34,6 +34,11 @@ use vesper_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(cache_hits, cache_misses)` for live loading telemetry.
+pub(crate) fn stats() -> (u64, u64) {
+    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
 /// Hits on entries an earlier build of the translator made (served as they
 /// are, or when refreshing translated again); of those translated again,
 /// how many came out different.

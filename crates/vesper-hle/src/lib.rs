@@ -16,6 +16,8 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use vesper_gpu::frame_phase;
 pub use vesper_gpu::frames_begun;
+pub use vesper_gpu::bench_telemetry;
+pub use modules::gameinput::{BenchPad, set_bench_pad};
 
 pub mod modules;
 mod registry;

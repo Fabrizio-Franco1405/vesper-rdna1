@@ -1,64 +1,55 @@
-# Vesper Master To-Do List & Claimable Roadmap (`VSP-01` – `VSP-16`)
+# Vesper Master To-Do List & Claimable Roadmap
 
-> **Goal:** Break past our current ~21–24 FPS settled plateau (`~44–48 ms/frame` across 720p–1440p) to a rock-solid **30–60 native FPS** on Windows x64 D3D12 with clean interiors, lower system RAM (`<20 GB`), and multi-vendor GPU support — **without** downgrading to unsafe barrier hacks.
+> **Goal:** Advance from our current **`Phase 1C (45635f9)`** baseline (**`20.69 FPS` / `48.3 ms` p50, `131.3 ms` p95, `0` driving `>=150 ms` collapse windows** on RX 9070 XT + Ryzen 7 5800X3D) to a stable **native `30.0 FPS` (`33.3 ms`)** on **Xbox Series X (`2560x1440`, `VESPER_RENDER_SCALE=1.0`, HW RT)** with visually lossless output.
+>
+> **Scope Policy:** No upscaling (FSR / DLSS / XeSS) or frame-generation (AFMF 2 / Lossless Scaling) tuning PRs are accepted until native 1440p 30 FPS is reached. **Xbox Series X is the primary development focus**; Series S profiles are best-effort.
 
 ---
 
-## How Humans & AI Contributors Can Help Today
+## How Contributors Can Help Today
 
-Whether you contribute directly or with an AI coding agent (`AGENTS.md` / `CLAUDE.md` / Cursor / Copilot), pick one of three high-impact lanes:
-
-1. **Claim a Technical Task (`VSP-01` – `VSP-16`):** Pick an **Open** task below, open a **[Task Claim](.github/ISSUE_TEMPLATE/claim_task.yml)** issue first, stay strictly inside its `Primary Files` scope, and prove your change with tests + real benchmarks.
-2. **Independent Peer Review (Unblocks Maintainer Review!):** Because high PR volume overwhelms a single maintainer, **every PR requires 3 independent `APPROVED` peer reviews before `@monte-alt` reviews it**. Open PRs need careful human + AI-assisted audits against our [6-Point Peer Review Rubric](CONTRIBUTING.md#3-the-3-independent-peer-review-gate).
-3. **Reproducible Hardware Benchmarks:** Test `main` or open PR branches on NVIDIA RTX, Intel Arc, or AMD RDNA 3/4 rigs and file a **[Hardware Benchmark](.github/ISSUE_TEMPLATE/hardware_benchmark.yml)** report (especially `VESPER_GPU_TIMING=1` profiles).
+1. **Submit Driving Telemetry & Benchmarks (#1 Priority):** Download the latest release or build `main`, pre-warm shaders & pipelines in **`VesperLauncher.exe`** (**Warm Cache** tab), run **Benchmark** (7-scene suite) or **Play** (**1440p Native · HW RT**), and open a **[Telemetry & Benchmark Report](.github/ISSUE_TEMPLATE/telemetry_report.yml)** with `summary.txt` + `vesper_report_<run>.zip`.
+2. **Claim an Open Task (`VSP-17` – `VSP-23`):** Open a **[Task Claim](.github/ISSUE_TEMPLATE/claim_task.yml)** issue before coding, stay strictly inside its `Primary Files (Scope Lock)`, and avoid the **Maintainer Active Queue** below.
+3. **Independent Peer Review:** Audit open PRs against our [6-Point Peer Review Rubric](CONTRIBUTING.md#3-the-3-independent-peer-review-gate). **3 independent `APPROVED` reviews** are required before maintainer review (`@monte-alt`).
 
 ### Claiming Rules (Prevents Merge Conflicts)
 - **Claim first:** Open a `Task Claim` issue naming `VSP-XX` before writing code.
 - **One active claim per contributor** at a time; claims release automatically after **72 hours** without a linked draft PR or measurable progress update.
-- **Strict file-scope lock:** Do not touch files outside your task's `Primary Files` column so dozens of contributors can work in parallel safely.
+- **Strict file-scope lock:** Modify only the files listed under your task's `Primary Files (Scope Lock)` column.
 
 ---
 
-## Milestone A (P0) — Break the ~44 ms Fixed GPU Floor → 30+ Native FPS
+## Maintainer Active Queue (Internal Next Pass — Do Not Claim)
 
-Hardware GPU timing (`VESPER_GPU_TIMING=1`) proved why `720p`, `1080p`, and `1440p` all plateau around ~21–24 FPS: fixed per-frame command-list splits (`266` lists = `~13 ms` sync floor), `~1,082` indirect clamps (`~1,600` barrier groups), and host/VRAM copy churn dominate GPU + submit time.
+> [!WARNING]
+> **Hands-Off Files:** Active Phase 2B / Phase 3 engineering by `@monte-alt` is currently underway in the files below. **Do NOT claim tasks or open PRs touching these files** right now — overlapping PRs will be closed to prevent merge conflicts.
 
-| ID | Priority | Track | Task | Primary Files (Scope Lock) | Acceptance Criteria | Status |
-|---|---|---|---|---|---|---|
-| **`VSP-01`** | **P0** | GPU / Lists (Hard) | **Collapse `266` command lists/frame down to `<100`** | `crates/vesper-gpu/src/list.rs`, `crates/vesper-gpu/src/host/place.rs` | Keep one host list per console list across safe work boundaries; cut the `~13 ms` per-list sync floor (`VESPER_GPU_TIMING=1`) with zero geometry culling or `VESPER_WAIT_RESIDENT=textures` violations. | Open |
-| **`VSP-02`** | **P0** | GPU / Indirect (Hard) | **Batch or fuse `~1,082` indirect draw/dispatch argument clamps** | `crates/vesper-gpu/src/indirect.rs`, `crates/vesper-gpu/src/indirect/batch.rs`, `crates/vesper-gpu/src/draw.rs` | Replace per-draw sync splits with a batched compute pre-pass or amplification-shader validation guard; recover barrier/GPU frame time while preserving 100% clean character skin/shading (no corruption). | Open |
-| **`VSP-03`** | **P0** | Memory / Porting (Hard) | **GPU-resident memory + expand `VESPER_INPLACE_HOT` past single-stretch sections** | `crates/vesper-gpu/src/port.rs`, `crates/vesper-gpu/src/shadow.rs`, `crates/vesper-hle/src/modules/xmem.rs` | Keep title graphics heaps resident on GPU with on-demand page migration and promote the ~62 currently refused multi-stretch candidate regions (`~585 MB` host copies left per frame) safely in place. | Open |
-| **`VSP-04`** | **P0** | Loader / Porting (Hard) | **Static load-time allocator & descriptor patching ("Porting, not Emulating")** | `crates/vesper-loader/src/`, `crates/vesper-gpu/src/port_descriptors.rs` | Identify and patch title CPU-write vs GPU-only heap/descriptor allocators at load time (following `VESPER_PORT_CONSTANTS` / `VESPER_PORT_DESCRIPTORS`) to eliminate runtime shadow guesswork. | Open |
-
----
-
-## Milestone B (P1) — Eliminate Stutter, Shaders & Upscaling Overhead
-
-| ID | Priority | Track | Task | Primary Files (Scope Lock) | Acceptance Criteria | Status |
-|---|---|---|---|---|---|---|
-| **`VSP-05`** | **P1** | Pipelines (Medium) | **Async PSO/pipeline warmup & background pre-compilation** | `crates/vesper-pipeline/src/`, `apps/vesper/src/warm.rs` | Eliminate first-frame/late-frame PSO creation stutters cleanly without violating `VESPER_PIPELINE_WORKERS` memory limits on 32 GB RAM systems. | Open |
-| **`VSP-06`** | **P1** | FidelityFX (Medium) | **FSR 4.1.2 zero-copy dispatch & Series S PSO pass warmup** | `crates/vesper-hle/src/modules/fidelityfx.rs`, `crates/vesper-gpu/src/host.rs` | Eliminate the extra frame-time penalty currently making `VESPER_FSR_4K=quality` slower than native NO-FSR on GPU-sync-bound scenes, and resolve `FFX_FSR4_PASS_*` fallback stalls on Series S. | Open |
-| **`VSP-07`** | **P1** | Shaders (Hard) | **DXIL shader translator optimization for SM 6.6 / RDNA 4** | `crates/vesper-shader/src/emit/` | Trim redundant instructions, barrier waits, and register pressure in generated DXIL while passing every shader emitter unit test (`cube_lod`, `valu`, `wave64`, `raw_load`). | Open |
-| **`VSP-08`** | **P1** | CPU Hot Path (Medium) | **Reduce remaining `~53 ms` per-frame CPU prep & submit overhead** | `crates/vesper-gpu/src/list/thin.rs`, `crates/vesper-gpu/src/descriptor/host.rs`, `crates/vesper-gpu/src/host/send.rs` | Profile lock contention / allocations in `vesper-list`, descriptor staged tables, and queue sends; prove `prep_ms_mean` reduction with capture/profile logs. | Open |
+| Area | Active Files (Locked to Maintainer Queue) | Current Focus |
+|---|---|---|
+| Copy-Skip Hardening (Phase 2B/3) | `crates/vesper-gpu/src/shadow.rs`, `crates/vesper-gpu/src/host.rs`, `crates/vesper-gpu/src/watch.rs` | Eliminating redundant host/GPU shadow copies and refining watch invalidation safely |
+| `list::thin` CPU Submit Path | `crates/vesper-gpu/src/list/thin.rs` | Cutting per-draw CPU translation & command-list submit overhead toward `33.3 ms` |
 
 ---
 
-## Milestone C (P2) — Multi-Vendor GPUs, Hardware DXR & Backend Research
+## Curated Claimable Tasks (`VSP-03`, `VSP-17` – `VSP-23`)
+
+Only high-value, non-conflicting work worth doing right now is open for community claims:
 
 | ID | Priority | Track | Task | Primary Files (Scope Lock) | Acceptance Criteria | Status |
 |---|---|---|---|---|---|---|
-| **`VSP-09`** | **P2** | NVIDIA (Medium) | **RTX 32-lane wave emulation & barrier tuning** | `crates/vesper-shader/src/emit/wave.rs`, `crates/vesper-gpu/src/device.rs` | Resolve 64-lane console shader assumptions cleanly for NVIDIA 32-lane warps and measure before/after stability on RTX 30/40/50 GPUs. | Open |
-| **`VSP-10`** | **P2** | Intel Arc (Medium) | **Intel Arc Xe2 TDR & device-removal triage** | `crates/vesper-gpu/src/device.rs`, `crates/vesper-gpu/src/tdr.rs`, `crates/vesper-gpu/src/host.rs` | Reproduce and fix slow menu/early-world `DEVICE_REMOVED` failures reported on Arc GPUs. | Open |
-| **`VSP-11`** | **P2** | DXR / RT (Medium) | **RDNA 4 HW BVH4 fence-free RT scheduling (`VESPER_HW_BVH=1`)** | `crates/vesper-gpu/src/port_rt.rs`, `crates/vesper-gpu/src/memory.rs` | Profile RT pass bottlenecks and cut BVH upload/build synchronization overhead to improve optional HW ray tracing stability and frame rate. | Open |
-| **`VSP-12`** | **P2** | Research RFC | **Linux / Mesa RADV exploration RFC** | `docs/` (RFC doc only) | Design analysis covering Vulkan memory mapping vs Windows WDDM D3D12 tradeoffs before any backend work starts. | Open |
+| **`VSP-03`** | **P0** | Memory (`xmem`) | **Split large lazy title-memory sections** | `crates/vesper-hle/src/modules/xmem.rs` | Split oversized lazy title-memory sections cleanly so commit/mapping granularity improves without breaking section-view coherency or `xmem` tests. | **Claimed (`#4`)** |
+| **`VSP-17`** | **P1** | Audio DSP | **Audio DSP host-side convolution for phone/TV/underwater voices** | `crates/vesper-hle/src/modules/dsp.rs` | Implement clean host-side convolution/filtering for console DSP voice paths (phone, TV, underwater) with unit test coverage and zero audio-thread stalls. | **Open** |
+| **`VSP-18`** | **P1** | Memory (`xmem`) *(after `#4`)* | **Discard dead streaming-pool pages (`MEM_RESET` + `VirtualUnlock` in 4 MiB chunks) from lasting section views** | `crates/vesper-hle/src/modules/xmem.rs` | Sequenced after `#4`: safely reclaim dead streaming-pool pages from lasting section views in `4 MiB` chunks via `MEM_RESET` + `VirtualUnlock` without read/write faults or pop-in. | **Open *(after `#4`)*** |
+| **`VSP-19`** | **P1** | GPU Descriptors | **Placed-view table (`Views`) idle eviction & shape cap to bound memory growth** | `crates/vesper-gpu/src/descriptor.rs` | Evict idle entries and enforce a shape cap on the placed-view `Views` table to bound long-session memory growth without invalidating active descriptors. | **Open** |
+| **`VSP-20`** | **P1** | Shaders / UX | **Shader/pipeline cache-key mismatch diagnostics & warmup UX** | `apps/vesper/src/translate.rs`, `apps/vesper/src/warm.rs` | Surface clear diagnostics when cached shader/pipeline keys miss at runtime vs. `warm` / `translate`, and tighten `[5]` warmup progress/error reporting. | **Open** |
+| **`VSP-21`** | **P2** | Multi-Vendor Presets | **Calibrated `VESPER_PRESET` hardware profiles for NVIDIA RTX, AMD RDNA 2–3, and Intel Arc** | `crates/vesper-gpu/src/host/config.rs` | Add probed `VESPER_PRESET` profiles for NVIDIA RTX, AMD RDNA 2–3, and Intel Arc backed by real driving telemetry (`telemetry/runs/<run>/summary.txt`) and unit tests. | **Open** |
+| **`VSP-22`** | **P2** | Frame Pacing | **Non-quantizing 30 FPS frame pacer to prevent 33/66 ms tick oscillation** | `crates/vesper-gpu/src/dxgi.rs` | Replace quantized wait behavior with smooth 30 FPS (`33.3 ms`) pacing that avoids `33 ms` / `66 ms` cadence oscillation while keeping `ALLOW_TEARING` / swapchain safety intact. | **Open** |
+| **`VSP-23`** | **P3** | Series S (Best-Effort) | **Series S best-effort stability & budget tuning** | `crates/vesper-gpu/src/console.rs`, `scripts/launch.cmd` | Improve Series S (`[3]` / `[4]`) memory budget stability and defaults without altering Series X (`[1]` / `[2]`) behavior. | **Open** |
 
 ---
 
-## Milestone D (P2–P3) — 16 GB RAM Fit, Automated QA & Good First Tasks
+## Status of Earlier Roadmap Items (`VSP-01` – `VSP-16`)
 
-| ID | Priority | Track | Task | Primary Files (Scope Lock) | Acceptance Criteria | Status |
-|---|---|---|---|---|---|---|
-| **`VSP-13`** | **P2** | Memory (Medium) | **Push Peak Private Commit below `20 GB` for 16 GB RAM hosts** | `crates/vesper-gpu/src/texture.rs`, `crates/vesper-gpu/src/residency.rs` | Safely evict idle/unmapped placed texture twins earlier under tight commit pressure without causing texture pop-in regressions. | Open |
-| **`VSP-14`** | **P2** | QA Tooling (**Good First Task**) | **Automated visual regression & artifact detector** | `apps/vesper/src/replay.rs`, `crates/vesper-gpu/src/capture.rs` | Compare steady-state captured frames against baseline metrics to automatically flag culled geometry, black skin pixels, or confetti corruption. | Open |
-| **`VSP-15`** | **P3** | UX / HUD (**Good First Task**) | **Vesper Basic/Advanced HUD (`VESPER_PANEL=1`) & `~` Control Menu** | `crates/vesper-gpu/src/host/panel/mod.rs`, `crates/vesper-gpu/src/live_controls.rs` | Basic (`F3`) + Advanced telemetry HUD with live AA frame-time graph, VRAM/RAM/core meters, and interactive `~` live-tuning menu. | **Done** |
-| **`VSP-16`** | **P3** | Input (**Good First Task**) | **Controller hotplug & `VESPER_KBM_PC` ergonomics** | `crates/vesper-hle/src/modules/gameinput.rs`, `crates/vesper-hle/src/modules/lifecycle.rs` | Improve multi-pad switching, mouse-look smoothing edge cases, and raw focus-loss cursor restore reliability with unit test coverage. | Open |
+- **Landed on `main` (`v0.5.0` → `Phase 1C · 45635f9`):** Enhanced barrier summarization & coalescing, `SEND_OWN` pre-warmed `128 MiB` slab + `CREATE_NOT_ZEROED` upload buffers (`04e1a70`), `xmem` contiguous page coalescing (`52bda3b`), O(log N) port alias map & zero-alloc `memory_ready` (`94799de`), release DRED `light`/faults (`45635f9`), and the `F3`/`~` HUD & control menu (`VSP-15` **Done**).
+- **Moved to Maintainer Active Queue:** Copy-skip hardening (`shadow.rs`, `host.rs`, `watch.rs`) and `list::thin` CPU submit path (`list/thin.rs`).
+- **Deferred / Narrowed:** Spatial upscaling (`VESPER_FSR_4K`) and frame generation are deferred until native 1440p 30 FPS is achieved; `VSP-03` was narrowed to `xmem.rs` section splitting (`#4`).

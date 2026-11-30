@@ -6,20 +6,20 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check `ROADMAP.md` first to confirm the task is **Open**. Only one active claim per contributor; claims release after 72h without progress.
+        Check `ROADMAP.md` first to confirm the task is **Open** and does **not** touch the **Maintainer Active Queue** (`shadow.rs`, `host.rs`, `watch.rs`, `list/thin.rs`). Upscaling/frame-gen PRs are not accepted until native 1440p 30 FPS is reached. One active claim per contributor; claims release after 72h without progress.
   - type: input
     id: task_id
     attributes:
       label: Roadmap Task ID
-      description: Must match an open ID in ROADMAP.md (e.g., VSP-01)
-      placeholder: "VSP-01"
+      description: Must match an Open ID in ROADMAP.md (e.g., VSP-17 through VSP-23)
+      placeholder: "VSP-17"
     validations:
       required: true
   - type: textarea
     id: approach
     attributes:
       label: Technical Plan & File Scope
-      description: List the exact crates/files you plan to touch and how you will benchmark/verify.
+      description: List the exact files matching ROADMAP.md Primary Files (Scope Lock) and how you will verify/benchmark.
     validations:
       required: true
   - type: checkboxes
@@ -27,7 +27,7 @@ body:
     attributes:
       label: Contributor Rules
       options:
-        - label: I confirmed no other open Task Claim holds this ID.
+        - label: I confirmed this task is Open, not held by another claim, and outside the Maintainer Active Queue.
           required: true
-        - label: I will include local clippy + xtask test results and real before/after benchmarks in my PR.
+        - label: I will include local xtask + clippy + test results and real before/after telemetry in my PR.
           required: true

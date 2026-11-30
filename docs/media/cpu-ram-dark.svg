@@ -1,49 +1,67 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 340" width="1100" height="340" role="img" aria-label="Vesper RAM and CPU Overhead Reduction Charts">
-  <rect width="1100" height="340" rx="16" fill="#0b0f1a" stroke="#262b44" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 340" width="1100" height="340" role="img" aria-label="Vesper Stall Elimination and v0.9.0 Snapshot">
+  <rect x="0.75" y="0.75" width="1098.5" height="338.5" rx="16" fill="#08090B" stroke="#222630" stroke-width="1.5"/>
 
-  <!-- Left Panel: Peak Private RAM -->
-  <rect x="24" y="24" width="510" height="292" rx="12" fill="#111729" stroke="#1e2742"/>
-  <text x="44" y="54" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#f8fafc">Peak RAM &amp; Dead VRAM Hygiene (-32%)</text>
-  <text x="44" y="74" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" fill="#94a3b8">Fits inside 32 GB host RAM · 3.1 GB dead VRAM swept asynchronously</text>
+  <!-- Left Panel: Stall & Lock Kills -->
+  <g transform="translate(24, 20)">
+    <rect x="0" y="0" width="516" height="300" rx="12" fill="#101216" stroke="#222630" stroke-width="1"/>
+    <text x="20" y="30" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700" fill="#F2F3F5">Stall &amp; Startup Bottlenecks Eliminated</text>
+    <text x="20" y="49" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="500" fill="#9CA1AC">Top bar: Before · Bottom bar: v0.9.0 residual</text>
+    <line x1="20" y1="63" x2="496" y2="63" stroke="#1D2129" stroke-width="1"/>
 
-  <text x="44" y="114" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">Stock Baseline (4K)</text>
-  <rect x="44" y="122" width="365" height="20" rx="4" fill="#ef4444" opacity="0.8"/>
-  <text x="418" y="137" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#fca5a5">36.2 GB (paged)</text>
+    <g transform="translate(20, 78)" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12">
+      <text x="0" y="13" font-weight="500" fill="#D4D8E0">Cold D3D12CreateDevice Startup</text>
+      <text x="476" y="13" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="700" fill="#2EC27E">25.45 s -&gt; 66 ms (-99.7%)</text>
+      <rect x="0" y="22" width="476" height="5.5" rx="2.75" fill="#373D4B"/>
+      <rect x="0" y="31" width="476" height="6.5" rx="3.25" fill="#16191F"/>
+      <rect x="0" y="31" width="6.5" height="6.5" rx="3.25" fill="#2EC27E"/>
 
-  <text x="44" y="168" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">Phase 4 Tuned (1440p FSR)</text>
-  <rect x="44" y="176" width="284" height="20" rx="4" fill="#6366f1"/>
-  <text x="338" y="191" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">28.2 GB priv</text>
+      <text x="0" y="67" font-weight="500" fill="#D4D8E0">Upload Slab Hitch (SEND_OWN)</text>
+      <text x="476" y="67" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="700" fill="#2EC27E">862.9 ms -&gt; 2.1 ms (-99.8%)</text>
+      <rect x="0" y="76" width="476" height="5.5" rx="2.75" fill="#373D4B"/>
+      <rect x="0" y="85" width="476" height="6.5" rx="3.25" fill="#16191F"/>
+      <rect x="0" y="85" width="6.5" height="6.5" rx="3.25" fill="#2EC27E"/>
 
-  <text x="44" y="222" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#f8fafc">v0.5.0 1440p Native + ReBAR Staging</text>
-  <rect x="44" y="230" width="269" height="20" rx="4" fill="#8b5cf6"/>
-  <text x="322" y="245" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#e9d5ff">26.7 GB priv / 21.6 GB WS</text>
+      <text x="0" y="121" font-weight="500" fill="#D4D8E0">Kernel Lock Contention (WrPushLock)</text>
+      <text x="476" y="121" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="700" fill="#F47A7E">35.9% -&gt; 4.1% (-88.6%)</text>
+      <rect x="0" y="130" width="476" height="5.5" rx="2.75" fill="#373D4B"/>
+      <rect x="0" y="139" width="476" height="6.5" rx="3.25" fill="#16191F"/>
+      <rect x="0" y="139" width="54.4" height="6.5" rx="3.25" fill="#DC3E42"/>
 
-  <text x="44" y="276" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#f8fafc">Phase 6 Series S (Native + In-Place)</text>
-  <rect x="44" y="284" width="249" height="20" rx="4" fill="#10b981"/>
-  <text x="303" y="299" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#6ee7b7">24.7 GB (-11.5 GB)</text>
+      <text x="0" y="175" font-weight="500" fill="#D4D8E0">Submit Ask-Prep Stall</text>
+      <text x="476" y="175" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="700" fill="#F47A7E">44.1 ms -&gt; 1.3 ms (-97.1%)</text>
+      <rect x="0" y="184" width="476" height="5.5" rx="2.75" fill="#373D4B"/>
+      <rect x="0" y="193" width="476" height="6.5" rx="3.25" fill="#16191F"/>
+      <rect x="0" y="193" width="14" height="6.5" rx="3.25" fill="#DC3E42"/>
+    </g>
+  </g>
 
-  <!-- Right Panel: CPU & Frame Pipeline Cuts -->
-  <rect x="566" y="24" width="510" height="292" rx="12" fill="#111729" stroke="#1e2742"/>
-  <text x="586" y="54" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#f8fafc">CPU, Sync &amp; 1440p Frame Pipeline Cuts</text>
-  <text x="586" y="74" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" fill="#94a3b8">MSVC + GDKX memory/barrier semantics + Agility 1.614.1 ReBAR Staging</text>
+  <!-- Right Panel: v0.9.0 Snapshot -->
+  <g transform="translate(560, 20)">
+    <rect x="0" y="0" width="516" height="300" rx="12" fill="#101216" stroke="#222630" stroke-width="1"/>
+    <text x="20" y="30" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700" fill="#F2F3F5">v0.9.0 Release Snapshot · RX 9070 XT</text>
+    <text x="20" y="49" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="500" fill="#9CA1AC">Series X Native 1440p HW RT · ReBAR ON · Agility SDK 1.614.1</text>
+    <line x1="20" y1="63" x2="496" y2="63" stroke="#1D2129" stroke-width="1"/>
 
-  <text x="586" y="114" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">Command List Translation (GNU -&gt; MSVC)</text>
-  <rect x="586" y="122" width="305" height="10" rx="3" fill="#475569"/>
-  <rect x="586" y="135" width="118" height="10" rx="3" fill="#8b5cf6"/>
-  <text x="900" y="136" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#c4b5fd">28.95s -&gt; 11.22s (-61%)</text>
+    <g transform="translate(20, 78)" font-family="Inter, Segoe UI, system-ui, sans-serif">
+      <rect x="0" y="0" width="476" height="45" rx="9" fill="#16191F" stroke="#262B36" stroke-width="1"/>
+      <circle cx="16" cy="22.5" r="3.5" fill="#2EC27E"/>
+      <text x="28" y="26.5" font-size="12.5" font-weight="500" fill="#D4D8E0">Open-Road GPU Utilization</text>
+      <text x="460" y="27.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="700" fill="#2EC27E">92% – 94%</text>
 
-  <text x="586" y="170" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">1440p Frame-Time p95 (Ph.6 -&gt; v0.5.0 ReBAR)</text>
-  <rect x="586" y="178" width="305" height="10" rx="3" fill="#475569"/>
-  <rect x="586" y="191" width="85" height="10" rx="3" fill="#10b981"/>
-  <text x="900" y="192" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#6ee7b7">182.0 -&gt; 51.0 ms (-72%)</text>
+      <rect x="0" y="53" width="476" height="45" rx="9" fill="#16191F" stroke="#262B36" stroke-width="1"/>
+      <circle cx="16" cy="75.5" r="3.5" fill="#2EC27E"/>
+      <text x="28" y="79.5" font-size="12.5" font-weight="500" fill="#D4D8E0">Dropped PSOs / Indirect Draws</text>
+      <text x="460" y="80.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="700" fill="#2EC27E">0 / 0</text>
 
-  <text x="586" y="226" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">1440p Submit Prep (v0.5.0 Base -&gt; ReBAR)</text>
-  <rect x="586" y="234" width="250" height="10" rx="3" fill="#475569"/>
-  <rect x="586" y="247" width="203" height="10" rx="3" fill="#fb923c"/>
-  <text x="848" y="248" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#fdba74">23.3 -&gt; 18.9 ms (-19%)</text>
+      <rect x="0" y="106" width="476" height="45" rx="9" fill="#16191F" stroke="#262B36" stroke-width="1"/>
+      <circle cx="16" cy="128.5" r="3.5" fill="#E5A50A"/>
+      <text x="28" y="132.5" font-size="12.5" font-weight="500" fill="#D4D8E0">Benchmark Suite Coverage</text>
+      <text x="460" y="133.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="700" fill="#F2F3F5">7 Deterministic Scenes</text>
 
-  <text x="586" y="282" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12.5" fill="#cbd5e1">1440p Copy + Copyback (Base -&gt; ReBAR)</text>
-  <rect x="586" y="290" width="225" height="10" rx="3" fill="#475569"/>
-  <rect x="586" y="303" width="170" height="10" rx="3" fill="#38bdf8"/>
-  <text x="822" y="304" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="12" font-weight="700" fill="#bae6fd">10.2 -&gt; 7.7 ms (-24%)</text>
+      <rect x="0" y="159" width="476" height="45" rx="9" fill="#241216" stroke="#6C262A" stroke-width="1"/>
+      <circle cx="16" cy="181.5" r="3.5" fill="#DC3E42"/>
+      <text x="28" y="185.5" font-size="12.5" font-weight="600" fill="#F2F3F5">Next Milestone</text>
+      <text x="460" y="186.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="13.5" font-weight="700" fill="#F47A7E">Locked Native 1440p 30 FPS</text>
+    </g>
+  </g>
 </svg>

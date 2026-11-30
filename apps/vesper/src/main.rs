@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod bench_runner;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -262,7 +264,12 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these } => {
+            if these.is_none() {
+                configure_amd_driver_cache(true);
+            }
+            warm::run(jobs, limit, again, used, these)
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -271,6 +278,10 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            #[cfg(windows)]
+            if execute {
+                configure_amd_driver_cache(false);
+            }
             vesper_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
@@ -278,6 +289,38 @@ fn main() -> Result<()> {
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
     }
+}
+
+/// Keeps AMD's D3D12 shader disk cache (`amdxc64.dll` `.parc` archives) inside
+/// `<cache_dir>/driver-cache` so Vesper is isolated from multi-gigabyte bloat in
+/// `%LOCALAPPDATA%\AMD\DxcCache` (which otherwise stalls `D3D12CreateDevice` for
+/// 25+ seconds on every launch).
+///
+/// Both `vesper warm` and `vesper run` MUST share this exact persistent folder
+/// because AMD's `ID3D12PipelineLibrary` stores only cache keys while the real
+/// compiled RDNA ISA machine code lives in `AMD_SHADER_DISK_CACHE_PATH`.
+/// Respects an explicit user `AMD_SHADER_DISK_CACHE_PATH`.
+#[cfg(windows)]
+fn configure_amd_driver_cache(is_warm: bool) {
+    if std::env::var_os("AMD_SHADER_DISK_CACHE_PATH").is_some() {
+        return;
+    }
+    let persistent = vesper_core::Config::load()
+        .ok()
+        .and_then(|cfg| cfg.cache_subdir("driver-cache").ok())
+        .unwrap_or_else(|| {
+            let d = std::env::temp_dir().join("vesper-amd-driver-cache");
+            let _ = std::fs::create_dir_all(&d);
+            d
+        });
+    // SAFETY: called on the main thread before any worker threads or D3D12 DLLs
+    // are initialized.
+    unsafe { std::env::set_var("AMD_SHADER_DISK_CACHE_PATH", &persistent) };
+    tracing::info!(
+        dir = %persistent.display(),
+        mode = if is_warm { "warm" } else { "run" },
+        "AMD shader disk cache isolated (AMD_SHADER_DISK_CACHE_PATH)"
+    );
 }
 
 fn show_config() -> Result<()> {

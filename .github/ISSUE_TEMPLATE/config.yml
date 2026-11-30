@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Claimable Roadmap (Read First)
+  - name: Vesper Releases & SHA-256 Checksums
+    url: https://github.com/monte-alt/vesper/releases
+    about: Download the latest portable VesperLauncher.exe + vesper.exe release bundle.
+  - name: Claimable Roadmap (Contributors)
     url: https://github.com/monte-alt/vesper/blob/main/ROADMAP.md
     about: Pick an Open VSP-XX task before opening a Task Claim or Pull Request.

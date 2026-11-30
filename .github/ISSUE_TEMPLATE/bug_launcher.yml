@@ -1,0 +1,62 @@
+name: Launcher Bug Report (VesperLauncher.exe)
+description: Report a UI, scaling, path detection, Warm Cache, Benchmark tab, or Updater issue in VesperLauncher.exe.
+title: "[LAUNCHER] <concise summary>"
+labels: ["bug", "launcher"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this template for issues with **`VesperLauncher.exe`** (desktop UI, DPI scaling, path auto-detection, Warm Cache tab, Telemetry tab, or GitHub updater).
+        For crashes, rendering bugs, audio, or performance inside the game window, use **Runtime / In-Game Bug Report** instead.
+  - type: checkboxes
+    id: known_bugs
+    attributes:
+      label: Known Launcher Issues Checklist
+      description: Please confirm this isn't already a known issue before submitting.
+      options:
+        - label: I checked that I am running the latest release of `VesperLauncher.exe` (shown top-left next to the Vesper emblem).
+          required: true
+        - label: If Warm Cache size briefly shows "Scanning…", I waited for the background folder scan to finish.
+          required: false
+        - label: I verified all green checks under **Windows & Runtime Checks** (or reviewed the Fix Guides for any yellow/red items).
+          required: false
+  - type: input
+    id: env
+    attributes:
+      label: Launcher Version, OS & Display
+      placeholder: "VesperLauncher v0.9.0 · Windows 11 24H2 · 2560x1440 @ 125% DPI (or 4K @ 150%)"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Launcher Tab / Area
+      options:
+        - Boot Screen / Startup
+        - Home (Play / Quick Launch / Readiness Checks)
+        - Graphics (Presets / Profile Switching / Tuning)
+        - Benchmark (7-Scene Runner / Scorecard)
+        - Warm Cache (Pipeline Warming / Compile Shaders)
+        - Telemetry (Archives / ZIP Export / Summary)
+        - Paths (Auto-Detection / Folder Pickers)
+        - Updates (GitHub Release Updater)
+        - Window Scaling / DPI / Layout
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What Happened & Steps to Reproduce
+      placeholder: |
+        1. Opened VesperLauncher.exe
+        2. Clicked ...
+        3. Expected ... but saw ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Process Console Output / Screenshots (Optional)
+      description: Paste any relevant lines from the bottom Process Console drawer (paths are safe to redact). Do not attach proprietary game files.
+    validations:
+      required: false

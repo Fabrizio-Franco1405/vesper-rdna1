@@ -1,149 +1,193 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg">
-  <img src="docs/media/hero-dark.svg" alt="Vesper: DirectX 12 Compatibility & Renderer-Porting Runtime for Windows x64">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg?v=4">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg?v=4">
+  <img src="docs/media/hero-dark.svg?v=4" alt="Vesper v0.9.0 — DirectX 12 Compatibility & Renderer-Porting Runtime for Windows x64">
 </picture>
 
-# Vesper
+<div align="center">
 
-![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-10b981) ![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-6366f1) ![Language: Rust 2024](https://img.shields.io/badge/language-Rust%202024-8b5cf6) ![D3D12: Agility 1.614.1 + ReBAR](https://img.shields.io/badge/D3D12-Agility%201.614.1%20%2B%20ReBAR-a855f7) ![RX 9070 XT: 30.0 med / 28.5 avg fps (1440p)](https://img.shields.io/badge/RX%209070%20XT-30.0%20med%20%2F%2028.5%20avg%20fps%20(1440p)-10b981) ![1440p p95: 51.0 ms](https://img.shields.io/badge/1440p%20p95-51.0%20ms-fb923c) ![RAM: 21.6 GB WS](https://img.shields.io/badge/working%20set-21.6%20GB-10b981)
+[![Release: v0.9.0](https://img.shields.io/badge/Release-v0.9.0-DC3E42?style=flat-square&labelColor=101216)](https://github.com/monte-alt/vesper/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-2EC27E?style=flat-square&labelColor=101216)](LICENSE)
+[![Target: Native 1440p 30 FPS](https://img.shields.io/badge/Target-Native%201440p%2030%20FPS-16191F?style=flat-square&labelColor=101216)](#performance--benchmark-results)
+[![p95: 87.5 ms (-59.6%)](https://img.shields.io/badge/p95-87.5%20ms%20(%E2%88%9259.6%25)-2EC27E?style=flat-square&labelColor=101216)](#performance--benchmark-results)
+[![1% Low: 6.46 FPS (+182%)](https://img.shields.io/badge/1%25%20Low-6.46%20FPS%20(%2B182%25)-DC3E42?style=flat-square&labelColor=101216)](#performance--benchmark-results)
+[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-16191F?style=flat-square&labelColor=101216)](#getting-started)
 
-**Vesper** is a high-performance Windows x64 compatibility and DirectX 12 renderer-porting layer for Xbox Series ("Scarlett") executables, built in Rust. Rather than relying strictly on brute-force shared-memory emulation every frame, Vesper patches console rendering paths toward native PC GPU execution while translating shaders offline ahead of time.
+**Clean-room Windows x64 DirectX 12 compatibility & renderer-porting runtime for Xbox Series ("Scarlett") titles, written in Rust.**
+
+[Download Release](https://github.com/monte-alt/vesper/releases/latest) · [How Benchmarking Works](#how-benchmarking-works) · [Build From Source](#build-from-source) · [Submit Telemetry](https://github.com/monte-alt/vesper/issues/new?template=telemetry_report.yml) · [Brand Kit](docs/brand/BRAND.md)
+
+</div>
+
+---
 
 > [!IMPORTANT]
-> **Bring Your Own Lawful Dump.** Vesper contains **no game files, no proprietary executables, no decrypted assets, no keys, and no download links**. Everything runs locally against binaries supplied by the user under strict static verification (`cargo test -p xtask`). Requests for game files, keys, dumps, or unauthorized downloads are closed immediately. See [Asset Policy](docs/asset-policy.md).
+> **Bring Your Own Lawful Dump.** Vesper ships **zero game files, proprietary executables, decrypted assets, keys, or downloads**. Everything runs locally against user-supplied files under static clean-room enforcement (`cargo test -p xtask`). See [docs/asset-policy.md](docs/asset-policy.md).
 
 ---
 
-## Upstream Attribution & Lineage
+## What `v0.9.0` Is About
 
-Vesper is free software licensed under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)):
-- Built upon the open-source **[VIctory](https://github.com/Marvisak/VIctory)** compatibility runtime and its **AMD RDNA 4 / 32 GB RAM community fork** engineering (`VIctory-Belobug-AMD`).
-- Architectural direction for in-place GPU memory and renderer porting is also informed by research in **[XCL](https://github.com/xcl-dev/xcl)**.
+`v0.9.0` is **not solely an FPS-chasing patch**—it is the **tooling, testing, and benchmarking foundation** that lets us measure every future optimization reliably across real hardware. Alongside major stutter, residency, and startup fixes, `v0.9.0` replaces manual batch scripts with a unified portable launcher, an automated 7-scene benchmark harness, a redesigned in-game telemetry HUD, and one-click local telemetry packaging.
 
----
-
-## Highlights & Engineering Wins
-
-- **30.0 FPS Median at Native 1440p & 1080p (NO-FSR):** Combining GDKX memory-attribute semantics, Agility `1.614.1` ReBAR GPU Upload Heaps (`VESPER_REBAR_STAGING=1`), batched descriptor mirroring, and scoped enhanced barriers pushed native **1440p** from **`13.04` avg / `182.0 ms` p95** (Phase 6) to **`28.55` avg / `30.0` med / `51.0 ms` p95** (`-72%` tail latency, `0` crashes, `0` indirect drops).
-- **GDKX Memory & Barrier Semantics (`VESPER_GPU_ONLY_COPYBACK=2`):** Propagates Xbox write-combined (`PAGE_WRITECOMBINE`) and coherency attributes from `xmem` into GPU shadow tracking so non-coherent GPU-only regions skip redundant host readback, cutting copyback overhead to `1.81 ms/frame` while scoping UAV/aliasing barriers cleanly.
-- **D3D12 Agility SDK `1.614.1` Enhanced Barriers & ReBAR `GPU_UPLOAD` Heaps:** Exports `D3D12SDKVersion=614` (`D3D12Core.dll`), logs live `D3D12Core.dll` binding + `D3D12_FEATURE_D3D12_OPTIONS16` (`GPUUploadHeapSupported`), coalesces barriers, and uses `D3D12_HEAP_TYPE_GPU_UPLOAD` staging (`VESPER_REBAR_STAGING=1`) to cut 1440p submit prep from `23.3 ms` to `18.9 ms` (`+2.03 FPS` mean).
-- **Descriptor Slot Metadata, Table Batching & Visual Fidelity (`VESPER_TABLE_BATCH=1`):** Fixed dynamic descriptor slot metadata and decoration-bake synchronization (eliminating character face corruption, skinning/hair desync, and `1.32M` missed descriptor writes down to `0.00/frame`), paired with per-thread dynamic slabs and in-place CBV caching.
-- **Native MSVC Pipeline & 32 GB Host Friendly (`21.6 GB` WS / `26.7 GB` Priv @ 1440p):** Building natively on `x86_64-pc-windows-msvc` (`-C target-cpu=native`) cut `vesper-list` CPU time by **-61%**, while `VESPER_DEAD_SWEEP` reclaims `3.1 GB` of dead VRAM asynchronously and `VESPER_DSTORAGE_IO=direct` removes streaming copies on 32 GB hosts.
-- **RDNA 4 Native Shader Pipeline & Optional DXR:** Translates shaders ahead of time into a disk cache (`VESPER_RDNA_WAVE32=2`, `native f16` on RDNA 4), GPU-detiles streamed textures (`VESPER_GPU_DETILE=1`), supports PC FidelityFX FSR 4.1.2 (`VESPER_FSR_4K`), and includes experimental RDNA 4 hardware BVH4 ray tracing (`VESPER_HW_BVH=1`).
+| Pillar | What Shipped in `v0.9.0` |
+|---|---|
+| **Portable Desktop Launcher** | Single portable **`VesperLauncher.exe`** (automatically creates and manages its adjacent `vesper/` folder). Auto-detects paths with zero hardcoded directories, runs live Windows / WDDM / PCIe ReBAR / Developer Mode / Agility SDK readiness checks with Fix Guides, manages Warm Cache & Graphics profiles, bundles auto-redacted telemetry ZIPs, and pulls GitHub Releases updates. |
+| **Deterministic Benchmarking** | Automated **7-scene in-engine benchmark suite** (`VESPER_BENCH_SCRIPT`), live per-scene progress & scorecard breakdown (Avg FPS, p50, p99, 1% Low), plus gameplay-anchored input record/replay (`VESPER_INPUT_RECORD` / `VESPER_INPUT_PLAY`) for apples-to-apples comparisons. |
+| **Unified Vesper UI & Loading** | One shared Carbon-Graphite + Studio Crimson design language across `VesperLauncher.exe`, the in-game **`F3`** Telemetry HUD, the **`~`** Control Center, and the new **Vesper Data-Streaming Loading Screen** (live DirectStorage MB/s, active archive, pipeline hydration, auto-muted loading audio, and **`F3` Peek**). |
+| **Startup, Stutter & Stability** | Isolated persistent AMD shader disk cache (`driver-cache` — cutting cold `D3D12CreateDevice` init from **25.45 s → 66 ms**), true Bink2 boot intro skip (`VESPER_SKIP_INTRO=1`), adaptive multi-worker pipeline warming, O(1) `CleanCache` epoch invalidation, serialized `xmem`/`watch` remap locks, and BVH reclaim / VRAM deadlock fixes (`Phase 1D–2C`). |
 
 ---
 
-## Subsystem Status
+## Getting Started
 
-| Subsystem | Crates | Status | Scope |
-|---|---|---|---|
-| PE32+ Loader & Imports | `vesper-pe`, `vesper-loader` | Working | Maps x64 images, resolves `imports`, and redirects static `TLS` slots |
-| Console HLE & Input | `vesper-hle` | Working | Implements `xgameruntime`, DirectStorage (`direct`), and `VESPER_KBM_PC` |
-| D3D12 Translation & Barriers | `vesper-gpu` | Working | Agility `1.614.1` enhanced barriers, ReBAR staging, descriptor porting |
-| Shader Pipeline & DXR | `vesper-shader`, `vesper-pipeline` | Working | SSA IR structurization and offline disk cache; HW BVH4 RT experimental |
-| Formats & Asset Codecs | `vesper-formats` | Working | `BCPack` stream decoding, GPU texture `tiling` / detiling, audio codecs |
-| Telemetry HUD & Control Menu | `vesper-gpu` (`host/panel`) | Working | `F3` Basic/Advanced frame-time HUD and `~` live-tuning overlay (`VESPER_PANEL`) |
+### Option 1 — Portable Release (Recommended)
+
+1. Download **`Vesper-v0.9.0-win64.zip`** from **[GitHub Releases](https://github.com/monte-alt/vesper/releases/latest)** and verify its checksum against **`SHA256SUMS.txt`**:
+   ```powershell
+   Get-FileHash .\Vesper-v0.9.0-win64.zip -Algorithm SHA256
+   ```
+2. Extract the archive anywhere **outside** any git repository (e.g. `D:\Vesper\`).
+3. Run **`VesperLauncher.exe`** — it automatically creates and manages its portable `vesper\` workspace (`cache\`, `data\`, `telemetry\`, `launcher.json`) right beside the executable, with `vesper.exe` and DirectX 12 Agility SDK `1.614.1` (`D3D12\D3D12Core.dll`) pre-staged.
+4. Open the **Paths** tab to point to your own lawful title directory, check **Windows & Runtime Checks** on **Home** (click any warning for a step-by-step Fix Guide), and launch.
+
+> **In-Game Hotkeys:** `~` Control Center · `F3` Cycle Telemetry HUD (or Peek during loading) · `F2` Mouse Look
 
 ---
 
-## Benchmarks & Progression
+## How Benchmarking Works
 
-All measurements below were captured on a **Windows 11 23H2** system (Developer Mode enabled for WDDM 3.1 `GPU_UPLOAD` heaps) running an **AMD Ryzen 7 5800X3D** (8C/16T, **32 GB DDR4**) and **AMD Radeon RX 9070 XT (16 GB VRAM, Smart Access Memory enabled)** across heavy opening and open-world gameplay sequences (ray tracing off unless noted):
+> [!TIP]
+> **Always Pre-Warm Shaders & Pipelines Before Benchmarking.**
+> First-time shader translation and GPU driver PSO compilation cause heavy background CPU spikes that skew p95 frame times and 1% lows. Always warm your cache once per Vesper release or GPU driver update before recording numbers.
+
+### Step-by-Step Benchmark & Telemetry Workflow
+
+1. **Pre-Warm Your Cache (`Warm Cache` tab):**
+   - Run **Compile Shaders** to populate `<cache_dir>\shaders\` ahead of time.
+   - Run **Warm Pipelines Now** (with **Warm Used Pipelines Only** enabled for a fast ~2-minute pass) to pre-compile RDNA/DXIL pipelines into the isolated `<cache_dir>\driver-cache\`.
+   - Progress updates every 100 pipelines (with early 25/50 ticks) so you can track live completion.
+2. **Verify System Readiness (`Home` tab):**
+   - Confirm **PCIe Resizable BAR / SAM**, **WDDM 3.1+**, **Windows Developer Mode** (required on Win11 23H2 for `GPU_UPLOAD` heaps; automatic on 24H2+), and **Agility SDK `1.614.1`** are green.
+3. **Run Your Benchmark or Driving Session:**
+   - **Deterministic Suite (`Benchmark` tab):** Runs the automated 7-scene open-world circuit covering coastal driving, downtown dense traffic, street walking, sunset/twilight RT lighting, aerial flyover, and open-water traversal—scoring each scene into a single composite scorecard.
+   - **Open-World Play (`Home` tab):** Pick **1440p Native · HW RT** (or **Series S · Low RAM** on 8–12 GB GPUs) with **Telemetry** enabled and drive freely for 5–10 minutes.
+4. **Submit Your Telemetry Issue (`Telemetry` tab):**
+   - Telemetry is **100% local-only**—nothing is ever uploaded automatically, and local paths are automatically `<redacted>`.
+   - Open a **[Telemetry & Benchmark Report](https://github.com/monte-alt/vesper/issues/new?template=telemetry_report.yml)**, paste `summary.txt`, and drag-and-drop your `vesper_report_*.zip` directly from the **Telemetry** tab.
+
+---
+
+## Performance & Benchmark Results
+
+All measurements below were captured on **Windows 11**, **AMD Ryzen 7 5800X3D (8C/16T)**, **32 GB DDR4**, and **AMD Radeon RX 9070 XT (16 GB VRAM, SAM/ReBAR ON)** using **DirectX 12 Agility SDK `1.614.1`** at **Native Series X `2560x1440` (`VESPER_RENDER_SCALE=1.0`, HW RT)**—zero upscaling and zero frame generation.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/perf-progression-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/perf-progression-light.svg">
-  <img src="docs/media/perf-progression-dark.svg" alt="Vesper Performance Progression Chart">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/perf-progression-dark.svg?v=4">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/perf-progression-light.svg?v=4">
+  <img src="docs/media/perf-progression-dark.svg?v=4" alt="Vesper Verified Driving Telemetry Progression (Phase 0 to v0.9.0)">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/cpu-ram-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/cpu-ram-light.svg">
-  <img src="docs/media/cpu-ram-dark.svg" alt="Vesper RAM and CPU Overhead Reduction Charts">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/cpu-ram-dark.svg?v=4">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/cpu-ram-light.svg?v=4">
+  <img src="docs/media/cpu-ram-dark.svg?v=4" alt="Vesper Stall Elimination and v0.9.0 Release Snapshot">
 </picture>
 
-| Configuration / Preset | Avg FPS | Med FPS | Max FPS | Tail FPS | Med / p95 ms | GPU Busy | Peak Priv RAM | VRAM (Local / Shared) |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Stock Baseline (4K `diag`) | 4.44 | 4.60 | 11.5 | — | 218.5 / 1,456.1 | — | 36,193 MB | 13.6 / 14.0 GB |
-| Phase 4 Tuned (1440p FSR Quality) | 9.62 | 9.00 | 15.3 | — | 111.2 / 201.0 | 39.3% | 28,234 MB | 10.4 / 7.9 GB |
-| Phase 5 Agility 1.614 (1440p NO-FSR GNU) | 11.76 | 10.40 | 18.7 | 17.6–18.7 | 96.2 / 191.9 | 56.3% | 27,642 MB | 10.4 / 7.4 GB |
-| Phase 6 Series X 1080p NO-FSR (`INPLACE_HOT`) | 14.85 | 15.20 | 22.8 | 22.2–22.8 | 66.1 / 174.6 | 70.25% | 26,753 MB | 10.4 / 8.0 GB |
-| Phase 6 Series X 1440p NO-FSR (`INPLACE_HOT`) | 13.04 | 12.40 | 20.9 | 20.7–20.9 | 80.7 / 182.0 | 70.21% | 27,090 MB | 10.4 / 7.4 GB |
-| Phase 6 Series S Native (`INPLACE_HOT`) | 18.72 | 19.60 | 22.9 | 20.4–21.3 | 50.9 / 78.6 | 77.89% | 24,659 MB | 10.4 / 7.5 GB |
-| Phase 6 Series X 1080p FSR 4.1.2 Quality | 10.65 | 8.85 | 21.6 | 13.4–21.6 | 112.7 / 343.3 | 51.67% | 26,189 MB | 10.3 / 8.1 GB |
-| Phase 6 720p Ceiling Probe (Fixed-GPU check) | 13.54 | 11.60 | 26.8 | 22.9–24.0 | 86.6 / 509.2 | 54.82% | 26,486 MB | 10.4 / 7.2 GB |
-| **v0.5.0 GDKX Series X 1080p NO-FSR (`release`)** | **27.17** | **30.00** | **32.0** | **27.3–30.1** | **33.3 / 56.1** | **45.9%** | **26,187 MB** | **10.1 / 5.0 GB** |
-| **v0.5.0 GDKX Series X 1440p NO-FSR Baseline (`release`)** | **26.52** | **30.00** | **30.7** | **26.5–28.4** | **33.4 / 53.8** | **47.3%** | **26,607 MB** | **10.0 / 5.6 GB** |
-| **v0.5.0 GDKX + ReBAR Staging 1440p NO-FSR (`release`)** | **28.55** | **30.00** | **31.0** | **26.9–30.0** | **33.3 / 51.0** | **53.5%** | **26,707 MB** | **9.9 / 6.5 GB** |
+### Open-World Driving Progression (`1440p Native · HW RT`)
 
-### Where the Remaining Frame Time Goes
+| Milestone | p50 FPS (ms) | p95 Frame Time | p99 / 1% Low | Frames > 100 ms | Key Engineering Win |
+|---|---:|---:|---:|---:|---|
+| Phase 0 (`8daed29`) | 18.27 (54.7 ms) | 216.4 ms | 436.1 ms (2.29 FPS) | 23.52% | Unoptimized baseline (`25` collapse windows) |
+| Phase 1A (`04e1a70`) | 18.26 (54.8 ms) | 176.4 ms (`-18.5%`) | 313.6 ms (3.19 FPS) | 20.94% | Pre-warmed `128 MiB` `SEND_OWN` slab (`862.9 ms → 2.1 ms`) |
+| Phase 1B (`52bda3b`) | 16.71 (59.8 ms) | 154.2 ms (`-28.7%`) | 233.9 ms (4.28 FPS) | 20.17% | Coalesced `xmem` mapping (`WrPushLock` `35.9% → 4.1%`) |
+| Phase 1C (`45635f9`) | **20.69 (48.3 ms)** | 131.3 ms (`-39.3%`) | 221.4 ms (4.52 FPS) | 11.29% | O(log N) alias map, zero-alloc residency (`0` collapse windows) |
+| **`v0.9.0` (`710a73f`)** | **20.08 (49.8 ms)** | **87.5 ms (`-59.6%`)** | **154.7 ms (6.46 FPS · `+182%`)** | **2.57% (`-89.1%`)** | **BVH/VRAM deadlock fix, O(1) CleanCache, `66 ms` D3D12 init** |
 
-At **1440p Native (`VESPER_REBAR_STAGING=1`)**, Vesper now holds a locked **`30.0 FPS` (`33.3 ms`) median** across opening and mid-complexity open-world scenes (`3,300–5,100` draws/frame, `53.5%` GPU busy, `18.89 ms` submit prep, `5.92 ms` copy, `1.81 ms` copyback, `8.4 ms` max heap sync):
-- **Heavy open-world bursts (`5,800–6,700+` draws/frame):** Frame times occasionally dip to **`19.6–27.1 FPS` (`37–51 ms`)** on the Ryzen 7 5800X3D due to per-draw CPU translation and barrier tracking in `list::thin` rather than GPU shading (`VESPER_GPU_TIMING=1` confirms substantial RX 9070 XT headroom).
-- **ReBAR A/B findings (`D3D12_HEAP_TYPE_GPU_UPLOAD`):** Isolating all three ReBAR knobs on the same `release` build showed `VESPER_REBAR_STAGING=1` alone delivers the full win (**`26.52 -> 28.55` avg FPS**, `p95` `53.8 -> 51.0 ms`, max spike `69.2 -> 56.6 ms`), whereas enabling `VESPER_REBAR_WINDOW_MB=1024` (`25.38` avg / `184.1 ms` max) or `VESPER_REBAR_UPLOAD=1` (`27.36` avg / `84.4 ms` max) regressed worst-case submit spikes and stays off by default.
-- With DXGI borderless tearing active (`VESPER_BORDERLESS=1` + `ALLOW_TEARING`), enabling **AMD AFMF 2** (or Lossless Scaling 2x) on **1440p Native** smoothly doubles the `28.5–30.0 FPS` base to **`57–60 FPS`** without spatial upscaling shimmer.
+### 7-Scene Deterministic Benchmark Baseline (`v0.9.0`)
+
+| Scene | 1440p Native · HW RT (Avg / p50) | Series S · Low RAM (Avg / 1% Low) |
+|---|---:|---:|
+| 1 · Coastal Highway Cruise | `19.44 FPS` (`42.5 ms`) | `21.65 FPS` (`10.47 FPS` 1% low) |
+| 2 · Financial District (Sunset RT) | `14.86 FPS` (`64.7 ms`) | `15.51 FPS` (`7.60 FPS` 1% low) |
+| 3 · Dense Downtown Drive (Midday) | `9.63 FPS` (`78.2 ms`) | `11.69 FPS` (`3.35 FPS` 1% low) |
+| 4 · Downtown Street Walk | `16.71 FPS` (`55.7 ms`) | `17.94 FPS` (`9.74 FPS` 1% low) |
+| 5 · Neon Boulevard (Twilight) | `15.13 FPS` (`63.4 ms`) | `16.44 FPS` (`8.18 FPS` 1% low) |
+| 6 · High-Speed Aerial Flyover | `15.97 FPS` (`56.2 ms`) | `19.82 FPS` (`7.90 FPS` 1% low) |
+| 7 · Open-Water Speedboat Run | **`26.28 FPS`** (`35.9 ms`) | **`29.24 FPS`** (`21.08 FPS` 1% low) |
+| **7-Scene Composite** | **`16.85 FPS` avg · `4.84 FPS` 1% low** | **`18.89 FPS` avg · `7.38 FPS` 1% low** |
+
+> **Target:** Locked **30 FPS native Xbox Series X `1440p` HW RT** before accepting upscaling or frame-generation tuning.
 
 ---
 
-## Build & Quick Start
+## Build From Source
 
-### Prerequisites
-- **Windows 10/11 x64**, AVX2 CPU, DirectX 12 GPU (Shader Model 6.6 + Mesh Shaders; 16 GB+ VRAM and 32 GB+ RAM recommended).
-- **Rust MSVC toolchain** (`1.98.1-x86_64-pc-windows-msvc` + Visual Studio C++ Build Tools).
-- **DirectX 12 Agility SDK `1.614.1`** (`D3D12Core.dll` placed under `target\release\D3D12\` next to `vesper.exe` for native Enhanced Barriers and `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR staging).
-- **Windows Developer Mode (Windows 11 23H2 / WDDM 3.1):** Required on OS builds `< 26080` to unlock `D3D12_HEAP_TYPE_GPU_UPLOAD` (`GPUUploadHeapSupported=true`) with Smart Access Memory / ReBAR; enabled automatically on Windows 11 24H2+.
-- Your own legally obtained Xbox Series title files configured **outside** this repository.
+Building Vesper locally requires **zero hardcoded paths** and takes one command:
 
-### Build Native MSVC Binary
+### 1. Prerequisites
+- **OS:** Windows 10/11 x64 (Windows 11 24H2+ recommended for automatic `GPU_UPLOAD` ReBAR support; enable Developer Mode on 23H2)
+- **CPU / GPU:** AVX2 CPU · DirectX 12 GPU with Shader Model 6.6 & Mesh Shaders (16 GB+ VRAM / 32 GB+ RAM recommended for native 1440p HW RT)
+- **Toolchain:** [rustup](https://rustup.rs/) (`rust-toolchain.toml` pins **`1.98.1-x86_64-pc-windows-msvc`** automatically) + Visual Studio C++ Build Tools
+- **DirectX 12 Agility SDK `1.614.1`:** Place `D3D12Core.dll` under `D3D12\` next to `vesper.exe`
 
+### 2. Clone, Configure & Build
 ```powershell
+git clone https://github.com/monte-alt/vesper.git
+cd vesper
+
+# Copy example config and point `game_dir` at your lawful dump (outside the repo)
+Copy-Item vesper.example.toml vesper.toml
+
+# Build optimized native release binary
 $env:RUSTFLAGS = "-C target-cpu=native"
 cargo +1.98.1-x86_64-pc-windows-msvc build --release --locked --bin vesper
 ```
 
-Copy `vesper.example.toml` to `vesper.toml` (git-ignored) and set paths outside the repo:
-
+### 3. Verify Clean-Room Policy & Tests
 ```powershell
-copy vesper.example.toml vesper.toml
-# Or use the interactive multi-preset Windows launcher:
-scripts\launch.cmd "D:\path\to\your\title.exe"
+cargo +1.98.1-x86_64-pc-windows-msvc test --workspace --locked
 ```
 
----
+### 4. Launcher Profile Presets
 
-## Configuration Switches
+| Profile | Target & Scale | Ray Tracing | Best For |
+|---|---|---|---|
+| **1440p Native · HW RT** | Series X · `2560x1440`, `1.0x` | **HW RT** (`VESPER_HW_BVH=1`, `VESPER_BVH_BUILDER=1`) | **Primary Focus** · Native 30 FPS tuning & telemetry |
+| **1080p Native · HW RT** | Series X · `1920x1080`, `1.0x` | **HW RT** | Lower pixel-load comparison on Series X path |
+| **1440p Native · Non-RT Fast** | Series X · `2560x1440`, `1.0x` | **Raster** (`VESPER_HW_BVH=0`, `VESPER_BVH_NO_HIT=1`) | High-FPS raster baseline with calibrated ambient |
+| **Series S · Low RAM** | Series S · Native, `1.0x` | **Raster** (`VESPER_HW_BVH=0`, `VESPER_BVH_BUILDER=0`) | Best-effort 8–12 GB VRAM / lower host RAM GPUs |
+| **Clean Play · Zero Telemetry** | Series X · `2560x1440`, `1.0x` | **HW RT** | Pure play with CSV/DRED/PIX logging off |
 
-| Switch | Default / Value | Purpose |
-|---|---|---|
-| `VESPER_REBAR_STAGING` / `VESPER_REBAR_WINDOW_MB` / `VESPER_REBAR_UPLOAD` | `1` / `0` / `0` in launcher | Agility `1.614.1` `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR staging (`+2.0 FPS` avg, `-2.8 ms` p95 at 1440p) |
-| `VESPER_GPU_ONLY_COPYBACK` / `VESPER_DEAD_SWEEP` | `2` / `1` in launcher | Skip redundant copyback on GDKX write-combined GPU-only buffers (`-83%`) and asynchronously sweep dead VRAM |
-| `VESPER_INPLACE_HOT` / `VESPER_INPLACE_HOT_MB` | `1` / `512` | Keep hot title graphics memory regions in place (avoids host bounce copies & cuts `p95` spikes) |
-| `VESPER_PORT_CONSTANTS` / `VESPER_PORT_CBV` | `1` / `1` | Let shaders read console constant heaps directly as raw buffers (`0` constant fills) |
-| `VESPER_PORT_DESCRIPTORS` / `VESPER_PORT_GUARD` / `VESPER_PORT_JOURNAL` | `1` / `1` / `1` | Patched descriptor slot tracking, block-level write guards, and partitioned submission journals |
-| `VESPER_TABLE_BATCH` / `VESPER_THIN_BAKE` | `1` / `1` in launcher | Batch descriptor table updates and pre-bake thin command-list state for lower submit CPU time |
-| `VESPER_WAIT_RESIDENT` / `VESPER_GPU_DETILE` | `textures` / `1` | Wait for streamed textures before use (**required** for clean faces) and detile textures on GPU |
-| `VESPER_PARALLEL_LISTS` / `VESPER_LIST_THREADS` / `VESPER_LANE_CORE` | `1` / `8` / `0` | Parallel command-list translation worker pool (`VESPER_LANE_CORE=0` avoids 8-core SMT pinning stalls) |
-| `VESPER_COALESCE_BARRIERS` / `VESPER_SMART_BARRIERS` / `VESPER_MERGE_LISTS` | `1` / `1` / `96` | Coalesce adjacent D3D12 barriers, summarize enhanced barrier hazards, and merge small command lists |
-| `VESPER_DSTORAGE_IO` / `VESPER_SUBMIT_FRAMES` | `direct` / `2` | Direct-to-guest DirectStorage I/O and 2-frame-in-flight pacing |
-| `VESPER_RESIDENCY` / `VESPER_PRESSURE_PHYSICAL` / `VESPER_PRESSURE_FREE_MB` | `1` / `1` / `2048` in launcher | Host RAM residency admission, physical-memory pressure floor, and idle upload trimming |
-| `VESPER_TEXTURE_STAGE_MS` / `VESPER_TEXTURE_STAGE_MB` / `VESPER_TEXTURE_CATCHUP` | `4` / `48` / `1` in launcher | Anti-stutter per-frame texture staging budget and smooth catchup |
-| `VESPER_WINDOW_BUDGET_MB` / `VESPER_DEFER_FREE_FRAMES` | `1024` / `2` in launcher | Loose title-window copy byte budget and fast deferred resource/list cleanup |
-| `VESPER_OUTPUT` / `VESPER_BORDERLESS` / `VESPER_TEARING` | `2560x1440` / `1` / `1` | Override Series X render/output size (`unset` on Series S); borderless window with `ALLOW_TEARING` |
-| `VESPER_RDNA_WAVE32` / `VESPER_AMBIENT_AIR` | `2` / `0.10` in launcher | RDNA 4 wave32 shader heuristic and calibrated interior/exterior ambient haze |
-| `VESPER_FSR_4K` / `VESPER_PC_FSR` | `quality` / `1` | Optional FidelityFX SDK 2.4 (`amd_fidelityfx_upscaler_dx12.dll`) upscaling |
-| `VESPER_HW_BVH` / `VESPER_BVH_BUILDER` | `0` / `0` | Experimental DXR / RDNA 4 hardware BVH4 indirect lighting |
-| `VESPER_PANEL` | `0` (`1` in launcher) | Interactive telemetry HUD (`F3`: Basic / Advanced / Off) and `~` live Control Center menu |
-| `VESPER_KBM_PC` | `0` (`1` in launcher) | Optional PC keyboard & mouse mapping (`F2` mouse look lock, `VESPER_MOUSE_SENS`, `VESPER_MOUSE_INVERT_Y`) |
+<details>
+<summary>Exact verified <code>VESPER_*</code> runtime switches emitted by the Launcher</summary>
 
-See [`docs/architecture.md`](docs/architecture.md) and [`docs/fork-ray-tracing.md`](docs/fork-ray-tracing.md) for deep architectural notes.
+All switches below are verified against Rust sources by `cargo test -p xtask`:
+
+- **Display, HUD & Loading:** `VESPER_PRESET=auto`, `VESPER_RENDER_SCALE=1.0`, `VESPER_OUTPUT=2560x1440` (or `1920x1080`), `VESPER_BORDERLESS=1`, `VESPER_PANEL=1`, `VESPER_KBM_PC=1`, `VESPER_METER_OCCLUDED=1`, `VESPER_SKIP_INTRO=1`, `VESPER_LOADING_SCREEN=1` (set `0` for stock loading screen)
+- **Ray Tracing & Ambient:** `VESPER_HW_BVH`, `VESPER_BVH_BUILDER`, `VESPER_BVH_NO_HIT`, `VESPER_BVH_INPUT_SKIP=0`, `VESPER_BVH_MAX_MB=1536`, `VESPER_AMBIENT`, `VESPER_AMBIENT_AIR`, `VESPER_AMBIENT_REFLECT`, `VESPER_AMBIENT_FLOOR`, `VESPER_HDR_SCRUB=1`
+- **Command Lists, Barriers & Indirects:** `VESPER_MESH_LAUNCH=1`, `VESPER_ENHANCED_CLAMP=1`, `VESPER_COALESCE_BARRIERS=1`, `VESPER_DISPATCH_RUNS=1`, `VESPER_INDIRECT_MERGE=0`, `VESPER_INDIRECT_BATCH=2`, `VESPER_INDIRECT_WINDOW=1`, `VESPER_PARALLEL_LISTS=1`, `VESPER_THIN_BAKE=1`, `VESPER_TABLE_BATCH=1`, `VESPER_LIST_THREADS=8`, `VESPER_LANE_CORE=0`, `VESPER_MERGE_LISTS=192`, `VESPER_LIST_POOL_MAX=384`, `VESPER_SUBMIT_FRAMES=2`, `VESPER_JOIN_PARTS=16`, `VESPER_DSTORAGE_IO=direct`
+- **Memory, ReBAR & Renderer Porting:** `VESPER_REBAR_STAGING=1`, `VESPER_REBAR_WINDOW_MB=0`, `VESPER_REBAR_UPLOAD=0`, `VESPER_INPLACE=0`, `VESPER_PORT_EXPAND=1`, `VESPER_INPLACE_HOT=1`, `VESPER_INPLACE_HOT_MB=512`, `VESPER_PORT_CONSTANTS=1`, `VESPER_PORT_DESCRIPTORS=1`, `VESPER_PORT_CBV=1`, `VESPER_PORT_JOURNAL=1`, `VESPER_PORT_RT=1`, `VESPER_PORT_GUARD=1`, `VESPER_GPU_ONLY_COPYBACK=2`, `VESPER_MAP_THREADS=1`, `VESPER_GPU_DETILE=1`, `VESPER_PARTIAL_DETILE=1`, `VESPER_TEXBACK_FREE=1`, `VESPER_SEND_OWN`, `VESPER_SEND_OWN_SLAB_MB`
+- **Residency & Anti-Stutter Pacing:** `VESPER_RESIDENCY=1`, `VESPER_PRESSURE_PHYSICAL=1`, `VESPER_PRESSURE_FREE_MB=1536`, `VESPER_WAIT_RESIDENT=textures`, `VESPER_TEXTURE_NO_WAIT=1`, `VESPER_TEXTURE_STAGE_MS=6`, `VESPER_TEXTURE_STAGE_MB=64`, `VESPER_TEXTURE_CATCHUP=1`, `VESPER_DEFER_FREE_FRAMES=2`, `VESPER_MEMORY_CARD_MB=1792`, `VESPER_CARD_WINDOWS_MB=1536`, `VESPER_WINDOW_BUDGET_MB=1024`
+- **Shader Tuning & Diagnostics:** `VESPER_RDNA_WAVE32=2`, `VESPER_NARROW_BARRIER=1`, `VESPER_LDS_INIT_HOIST=1`, `VESPER_FAST_RCP=1`, `VESPER_SHADER_OPT=3007`, `VESPER_D3D12_DRED=light`, `VESPER_PIX_MARKERS=1`, `VESPER_FRAME_CSV`, `VESPER_BENCH_SCRIPT`, `VESPER_INPUT_RECORD`, `VESPER_INPUT_PLAY`
+
+</details>
 
 ---
 
-## Contributing & Claimable Roadmap (`VSP-01` – `VSP-16`)
+## Reporting Issues & Contributing
 
-Both human engineers and AI-assisted contributors are welcome — **with strict claim discipline and peer verification built into the repository**:
+Pick the right template so bugs and telemetry reach the right place immediately:
 
-- **AI Agents Auto-Governed:** [`AGENTS.md`](AGENTS.md), [`CLAUDE.md`](CLAUDE.md), [`.cursor/rules/vesper.mdc`](.cursor/rules/vesper.mdc), and [`.github/copilot-instructions.md`](.github/copilot-instructions.md) automatically enforce claim checks, file scope locks, safety barriers, and clean-room rules.
-- **Claim First:** Pick an **Open** task (`VSP-01` – `VSP-16`) from **[`ROADMAP.md`](ROADMAP.md)** and open a **`Task Claim` issue** before coding.
-- **3-Independent-Review Gate:** Every PR must pass CI, automated `pr-intake`, and earn **3 independent `APPROVED` peer reviews** (using the audit rubric in **[`CONTRIBUTING.md`](CONTRIBUTING.md)**) before maintainer review.
+- **Share Benchmarks & Telemetry:** [Telemetry & Benchmark Report](https://github.com/monte-alt/vesper/issues/new?template=telemetry_report.yml)
+- **Launcher UI / Updater / Paths Bug:** [Launcher Bug Report (`VesperLauncher.exe`)](https://github.com/monte-alt/vesper/issues/new?template=bug_launcher.yml)
+- **In-Game Crash / Rendering / Audio / Loading Bug:** [Runtime / In-Game Bug Report (`vesper.exe`)](https://github.com/monte-alt/vesper/issues/new?template=bug_runtime.yml)
+- **Claim a Roadmap Task:** Check [ROADMAP.md](ROADMAP.md) and open a [Task Claim](https://github.com/monte-alt/vesper/issues/new?template=claim_task.yml)
+
+### Docs & Architecture
+- [docs/architecture.md](docs/architecture.md) — Crate map, memory architecture, and renderer-porting pipeline
+- [docs/brand/BRAND.md](docs/brand/BRAND.md) — Canonical Vesper design tokens, emblem SVGs, and typography
+- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — Hardware BVH4 ray-tracing architecture
+- [docs/replay.md](docs/replay.md) — Single-frame GPU capture & replay debugging
+- [docs/asset-policy.md](docs/asset-policy.md) — Strict clean-room repository rules
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [ROADMAP.md](ROADMAP.md) · [LICENSE](LICENSE) (GPL-3.0)

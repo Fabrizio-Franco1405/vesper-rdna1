@@ -1,6 +1,7 @@
-//! Interactive Tilde (`~`) Vesper Control Center menu.
+//! Interactive Tilde (`~`) Vesper Control Center menu — dark neutral graphite aesthetic
+//! with smooth micro-animations and exact optical text alignment.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, POINT as WIN_POINT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -9,11 +10,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::draw2d::Canvas;
-use super::font::text_width;
+use super::draw2d::{Canvas, ease_out_cubic, lerp_rgb, smooth_exp};
+use super::font::Weight;
 use super::{
-    AMBER, BORDER, CARD_BOT, CARD_TOP, CORAL, CYAN, EMERALD, GOLD, GraphCeiling, HudCorner, HudMode, HudScale,
-    HudSettings, INDIGO, MENU_H, MENU_W, MUTED, SEP, Snapshot, VIOLET, WELL_BG, WELL_BORDER, WHITE, client_rect_px,
+    BORDER, BORDER_BRIGHT, BUILD_TAG, CRIMSON, CRIMSON_BORDER, CRIMSON_FILL, CRIMSON_SOFT, DIM, DIVIDER, GREEN,
+    GraphCeiling, HudCorner, HudMode, HudScale, HudSettings, MENU_H, MENU_W, MUTED, ORANGE, RED, SURFACE,
+    SURFACE_ACTIVE, SURFACE_HOVER, SURFACE_RAISED, Snapshot, TRACK, WELL_BG, WHITE, client_rect_px,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +24,17 @@ pub(super) enum MenuTab {
     Lighting,
     Pacing,
     Lab,
+}
+
+impl MenuTab {
+    const fn index(self) -> usize {
+        match self {
+            MenuTab::Overlay => 0,
+            MenuTab::Lighting => 1,
+            MenuTab::Pacing => 2,
+            MenuTab::Lab => 3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +71,180 @@ impl Rect {
     }
 }
 
+const MAX_ROWS: usize = 7;
+
+/// Smooth spring/exponential animation state for menu transitions & controls.
+struct MenuAnim {
+    started: Instant,
+    last_step: Instant,
+    last_pulse: Instant,
+    open_t: f32,
+    tab_pos: f32,
+    focus_pos: f32,
+    seg_pos: [f32; MAX_ROWS],
+    toggle_t: [f32; MAX_ROWS],
+    slider_hot: [f32; MAX_ROWS],
+    pulse_phase: f32,
+}
+
+impl MenuAnim {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last_step: now,
+            last_pulse: now,
+            open_t: 1.0,
+            tab_pos: 0.0,
+            focus_pos: 0.0,
+            seg_pos: [0.0; MAX_ROWS],
+            toggle_t: [0.0; MAX_ROWS],
+            slider_hot: [0.0; MAX_ROWS],
+            pulse_phase: 1.0,
+        }
+    }
+
+    fn snap_for_tab(&mut self, tab: MenuTab, focus_row: usize, hud: &HudSettings) {
+        self.open_t = 1.0;
+        self.tab_pos = tab.index() as f32;
+        self.focus_pos = focus_row as f32;
+        self.seg_pos = target_seg_positions(tab, hud);
+        self.toggle_t = target_toggle_states(tab);
+        self.slider_hot = [0.0; MAX_ROWS];
+    }
+
+    fn snap_controls_only(&mut self, tab: MenuTab, hud: &HudSettings) {
+        self.seg_pos = target_seg_positions(tab, hud);
+        self.toggle_t = target_toggle_states(tab);
+        self.slider_hot = [0.0; MAX_ROWS];
+    }
+
+    fn step(
+        &mut self,
+        now: Instant,
+        tab: MenuTab,
+        focus_row: usize,
+        hud: &HudSettings,
+        hover_pt: Option<(i32, i32)>,
+        active_slider: Option<ActiveSlider>,
+    ) -> bool {
+        let dt = (now - self.last_step).as_secs_f32().clamp(0.001, 0.08);
+        self.last_step = now;
+        self.pulse_phase = (now - self.started).as_secs_f32() * 2.4;
+
+        let mut moved = false;
+        let (ot, m) = smooth_exp(self.open_t, 1.0, 18.0, dt);
+        self.open_t = ot;
+        moved |= m;
+
+        let (tp, m) = smooth_exp(self.tab_pos, tab.index() as f32, 20.0, dt);
+        self.tab_pos = tp;
+        moved |= m;
+
+        let (fp, m) = smooth_exp(self.focus_pos, focus_row as f32, 22.0, dt);
+        self.focus_pos = fp;
+        moved |= m;
+
+        let seg_targets = target_seg_positions(tab, hud);
+        let tog_targets = target_toggle_states(tab);
+        for i in 0..MAX_ROWS {
+            let (sp, m1) = smooth_exp(self.seg_pos[i], seg_targets[i], 20.0, dt);
+            let (tt, m2) = smooth_exp(self.toggle_t[i], tog_targets[i], 18.0, dt);
+            self.seg_pos[i] = sp;
+            self.toggle_t[i] = tt;
+            moved |= m1 || m2;
+
+            let y = row_y(i);
+            let is_drag = slider_for_row(tab, i).is_some_and(|s| active_slider == Some(s));
+            let is_hot = hover_pt.is_some_and(|(hx, hy)| slider_track_hit_rect(y).contains(hx, hy));
+            let tgt = if is_drag { 1.0 } else if is_hot { 0.55 } else { 0.0 };
+            let (hl, m3) = smooth_exp(self.slider_hot[i], tgt, 16.0, dt);
+            self.slider_hot[i] = hl;
+            moved |= m3;
+        }
+
+        if moved || now.duration_since(self.last_pulse) >= Duration::from_millis(50) {
+            self.last_pulse = now;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn slider_for_row(tab: MenuTab, row: usize) -> Option<ActiveSlider> {
+    match (tab, row) {
+        (MenuTab::Lighting, 1) => Some(ActiveSlider::AmbientLevel),
+        (MenuTab::Lighting, 2) => Some(ActiveSlider::AmbientFloor),
+        (MenuTab::Lighting, 3) => Some(ActiveSlider::AmbientAir),
+        (MenuTab::Lighting, 4) => Some(ActiveSlider::AmbientReflect),
+        (MenuTab::Lighting, 5) => Some(ActiveSlider::AmbientShade),
+        (MenuTab::Pacing, 1) => Some(ActiveSlider::TexStageMs),
+        (MenuTab::Pacing, 2) => Some(ActiveSlider::TexStageMb),
+        (MenuTab::Pacing, 4) => Some(ActiveSlider::RamFloorGb),
+        (MenuTab::Lab, 2) => Some(ActiveSlider::MouseSens),
+        _ => None,
+    }
+}
+
+fn target_seg_positions(tab: MenuTab, hud: &HudSettings) -> [f32; MAX_ROWS] {
+    let mut out = [0.0; MAX_ROWS];
+    match tab {
+        MenuTab::Overlay => {
+            out[0] = match hud.mode {
+                HudMode::Off => 0.0,
+                HudMode::Basic => 1.0,
+                HudMode::Advanced => 2.0,
+            };
+            out[1] = match hud.corner {
+                HudCorner::TopLeft => 0.0,
+                HudCorner::TopRight => 1.0,
+                HudCorner::BottomLeft => 2.0,
+                HudCorner::BottomRight => 3.0,
+            };
+            out[2] = match hud.ceiling {
+                GraphCeiling::Ms50 => 0.0,
+                GraphCeiling::Ms100 => 1.0,
+                GraphCeiling::Ms200 => 2.0,
+            };
+            out[3] = if hud.target_fps >= 60 { 1.0 } else { 0.0 };
+            out[4] = match hud.scale {
+                HudScale::Auto => 0.0,
+                HudScale::X1 => 1.0,
+                HudScale::X2 => 2.0,
+            };
+        }
+        MenuTab::Pacing => {
+            out[0] = pacing_preset_idx() as f32;
+        }
+        MenuTab::Lab => {
+            out[5] = speed_preset_idx() as f32;
+        }
+        MenuTab::Lighting => {}
+    }
+    out
+}
+
+fn target_toggle_states(tab: MenuTab) -> [f32; MAX_ROWS] {
+    let mut out = [0.0; MAX_ROWS];
+    let f = |b: bool| if b { 1.0 } else { 0.0 };
+    match tab {
+        MenuTab::Lighting => {
+            out[0] = f(crate::ambient::live_state().enabled);
+        }
+        MenuTab::Pacing => {
+            out[3] = f(crate::live_controls::tex_catchup());
+        }
+        MenuTab::Lab => {
+            out[0] = f(crate::live_controls::tearing_enabled());
+            out[1] = f(crate::live_controls::kbm_enabled());
+            out[3] = f(crate::live_controls::mouse_invert_y());
+            out[4] = f(crate::draw::live_indirect_clamp());
+        }
+        MenuTab::Overlay => {}
+    }
+    out
+}
+
 pub(super) struct MenuState {
     pub(super) open: bool,
     pub(super) tab: MenuTab,
@@ -74,10 +261,12 @@ pub(super) struct MenuState {
     was_right: bool,
     was_enter: bool,
     last_repeat: Instant,
+    anim: MenuAnim,
 }
 
 impl MenuState {
     pub(super) fn new() -> Self {
+        let now = Instant::now();
         Self {
             open: false,
             tab: MenuTab::Overlay,
@@ -93,8 +282,19 @@ impl MenuState {
             was_left: false,
             was_right: false,
             was_enter: false,
-            last_repeat: Instant::now(),
+            last_repeat: now,
+            anim: MenuAnim::new(now),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn snap_animations(&mut self, hud: &HudSettings) {
+        self.anim.snap_for_tab(self.tab, self.focus_row, hud);
+    }
+
+    pub(super) fn open_offset_y(&self) -> i32 {
+        let ease = ease_out_cubic(self.anim.open_t);
+        ((1.0 - ease) * 6.0).round() as i32
     }
 
     fn rows_in_tab(&self) -> usize {
@@ -106,8 +306,6 @@ impl MenuState {
         }
     }
 
-    /// Polls toggle (`~`), close (`Esc`), mouse interactions, and keyboard navigation.
-    /// Returns `true` when the menu canvas should be re-rendered.
     pub(super) fn poll(
         &mut self,
         hwnd: isize,
@@ -133,6 +331,11 @@ impl MenuState {
             self.open = !self.open;
             self.active_slider = None;
             crate::live_controls::set_menu_open(self.open);
+            if self.open {
+                self.anim.snap_for_tab(self.tab, self.focus_row, hud);
+                self.anim.open_t = 0.0;
+                self.anim.last_step = Instant::now();
+            }
             dirty = true;
         }
         self.was_tilde = tilde;
@@ -154,7 +357,6 @@ impl MenuState {
         }
         self.was_esc = esc;
 
-        // Keyboard navigation (Tab / Up / Down / Left / Right / Enter).
         let tab_k = key_down(i32::from(VK_TAB));
         if tab_k && !self.was_tab {
             self.tab = match self.tab {
@@ -164,6 +366,7 @@ impl MenuState {
                 MenuTab::Lab => MenuTab::Overlay,
             };
             self.focus_row = 0;
+            self.anim.snap_controls_only(self.tab, hud);
             dirty = true;
         }
         self.was_tab = tab_k;
@@ -207,10 +410,9 @@ impl MenuState {
             dirty = true;
         }
 
-        // Mouse coordinate mapping into centered MENU_W x MENU_H logical coordinates.
         let lbtn = key_down(i32::from(VK_LBUTTON));
         let clicked = lbtn && !self.was_lbutton;
-        if let Some((lx, ly)) = menu_cursor_logical(hwnd, win_size, scale) {
+        if let Some((lx, ly)) = menu_cursor_logical(hwnd, win_size, scale, self.open_offset_y()) {
             if self.hover_pt != Some((lx, ly)) {
                 self.hover_pt = Some((lx, ly));
                 dirty = true;
@@ -220,22 +422,33 @@ impl MenuState {
                     self.active_slider = None;
                     dirty = true;
                 }
-            } else {
-                if clicked {
-                    if self.handle_click(lx, ly, hud) {
-                        dirty = true;
-                    }
-                } else if let Some(slider) = self.active_slider
-                    && apply_slider_drag(slider, lx)
-                {
+            } else if clicked {
+                if self.handle_click(lx, ly, hud) {
                     dirty = true;
                 }
+            } else if let Some(slider) = self.active_slider
+                && apply_slider_drag(slider, lx)
+            {
+                dirty = true;
             }
         } else if !lbtn && self.active_slider.is_some() {
             self.active_slider = None;
             dirty = true;
         }
         self.was_lbutton = lbtn;
+
+        if self.open
+            && self.anim.step(
+                Instant::now(),
+                self.tab,
+                self.focus_row,
+                hud,
+                self.hover_pt,
+                self.active_slider,
+            )
+        {
+            dirty = true;
+        }
 
         dirty
     }
@@ -335,20 +548,21 @@ impl MenuState {
     }
 
     fn handle_click(&mut self, lx: i32, ly: i32, hud: &mut HudSettings) -> bool {
-        // Close button [X]
-        if Rect::new(480, 14, 24, 24).contains(lx, ly) {
+        if close_btn_rect().contains(lx, ly) {
             self.open = false;
             self.active_slider = None;
             crate::live_controls::set_menu_open(false);
             return true;
         }
-        // Tabs
         for (i, tab) in [MenuTab::Overlay, MenuTab::Lighting, MenuTab::Pacing, MenuTab::Lab].iter().enumerate() {
             let r = tab_rect(i);
             if r.contains(lx, ly) {
-                self.tab = *tab;
-                self.focus_row = 0;
-                self.active_slider = None;
+                if self.tab != *tab {
+                    self.tab = *tab;
+                    self.focus_row = 0;
+                    self.active_slider = None;
+                    self.anim.snap_controls_only(self.tab, hud);
+                }
                 return true;
             }
         }
@@ -624,16 +838,30 @@ fn apply_slider_drag(id: ActiveSlider, lx: i32) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------
+// Layout Geometry (568 × 544) — Clean Flat Architectural Rows (No Nested Boxes)
+// ---------------------------------------------------------------------------
+
+const TAB_BAR_X: u32 = 16;
+const TAB_BAR_Y: u32 = 64;
+const TAB_BAR_W: u32 = MENU_W - 32; // 536
+const TAB_BAR_H: u32 = 34;
+const TAB_SLOT_W: u32 = (TAB_BAR_W - 6) / 4; // 132
+
+const fn close_btn_rect() -> Rect {
+    Rect::new(MENU_W - 44, 15, 28, 28)
+}
+
 const fn tab_rect(i: usize) -> Rect {
-    Rect::new(18 + i as u32 * 122, 56, 116, 26)
+    Rect::new(TAB_BAR_X + 3 + i as u32 * TAB_SLOT_W, TAB_BAR_Y + 3, TAB_SLOT_W, TAB_BAR_H - 6)
 }
 
 const fn row_y(row: usize) -> u32 {
-    102 + row as u32 * 48
+    110 + row as u32 * 54
 }
 
 const fn seg_group_rect(y: u32) -> Rect {
-    Rect::new(236, y + 6, 256, 26)
+    Rect::new(272, y + 10, 276, 30)
 }
 
 fn hit_seg(lx: i32, ly: i32, y: u32, count: usize) -> Option<usize> {
@@ -646,43 +874,42 @@ fn hit_seg(lx: i32, ly: i32, y: u32, count: usize) -> Option<usize> {
 }
 
 const fn toggle_rect(y: u32) -> Rect {
-    Rect::new(408, y + 6, 84, 26)
+    Rect::new(476, y + 11, 72, 28)
 }
 
 const fn wide_toggle_rect(y: u32) -> Rect {
-    Rect::new(360, y + 6, 132, 26)
+    Rect::new(422, y + 11, 126, 28)
 }
 
 const fn slider_minus_rect(y: u32) -> Rect {
-    Rect::new(236, y + 8, 22, 22)
+    Rect::new(272, y + 13, 24, 24)
 }
 
 const fn slider_track_rect(y: u32) -> Rect {
-    Rect::new(266, y + 16, 142, 6)
+    Rect::new(304, y + 22, 152, 6)
 }
 
 const fn slider_track_hit_rect(y: u32) -> Rect {
-    Rect::new(262, y + 6, 150, 26)
+    Rect::new(300, y + 9, 160, 32)
 }
 
 const fn slider_plus_rect(y: u32) -> Rect {
-    Rect::new(416, y + 8, 22, 22)
+    Rect::new(464, y + 13, 24, 24)
 }
 
 const fn reset_btn_rect(y: u32) -> Rect {
-    Rect::new(312, y + 6, 180, 28)
+    Rect::new(364, y + 10, 184, 30)
 }
 
-pub(super) fn menu_origin(win_size: (u32, u32), scale: u32) -> (u32, u32) {
+pub(super) fn menu_origin(win_size: (u32, u32), scale: u32, offset_y_logical: i32) -> (u32, u32) {
     let mw = MENU_W * scale;
     let mh = MENU_H * scale;
-    (
-        win_size.0.saturating_sub(mw) / 2,
-        win_size.1.saturating_sub(mh) / 2,
-    )
+    let base_y = win_size.1.saturating_sub(mh) / 2;
+    let y = (base_y as i32 + offset_y_logical * scale as i32).max(0) as u32;
+    (win_size.0.saturating_sub(mw) / 2, y)
 }
 
-fn menu_cursor_logical(hwnd: isize, win_size: (u32, u32), scale: u32) -> Option<(i32, i32)> {
+fn menu_cursor_logical(hwnd: isize, win_size: (u32, u32), scale: u32, offset_y: i32) -> Option<(i32, i32)> {
     let (cw, ch) = client_rect_px(hwnd)?;
     if cw == 0 || ch == 0 || win_size.0 == 0 || win_size.1 == 0 {
         return None;
@@ -698,7 +925,7 @@ fn menu_cursor_logical(hwnd: isize, win_size: (u32, u32), scale: u32) -> Option<
     }
     let bx = (pt.x as f32 * win_size.0 as f32 / cw as f32).round() as i32;
     let by = (pt.y as f32 * win_size.1 as f32 / ch as f32).round() as i32;
-    let (ox, oy) = menu_origin(win_size, scale);
+    let (ox, oy) = menu_origin(win_size, scale, offset_y);
     let lx = (bx - ox as i32) / scale as i32;
     let ly = (by - oy as i32) / scale as i32;
     Some((lx, ly))
@@ -718,134 +945,196 @@ fn is_foreground() -> bool {
 
 pub(super) fn paint_menu(menu: &MenuState, hud: &HudSettings, snap: Option<&Snapshot>) -> Canvas {
     let mut c = Canvas::new(MENU_W, MENU_H, WELL_BG);
-    c.rounded_rect_grad_v(0, 0, MENU_W, MENU_H, 12.0, CARD_TOP, CARD_BOT);
-    c.fill_grad_h(12, 1, MENU_W - 24, 2, INDIGO, AMBER);
-    c.rounded_rect_stroke(0, 0, MENU_W, MENU_H, 12.0, BORDER, 1.0);
+    c.draw_graphite_shell(MENU_W, MENU_H, 12.0, SURFACE, BORDER);
 
-    // Header
-    c.draw_vesper_emblem(18, 12, 28);
-    c.text(56, 12, 2, WHITE, "VESPER CONTROL");
-    c.text(56, 32, 1, MUTED, "Live Runtime & Visual Tuning");
+    // Header (mathematically centered on shared optical axes)
+    let hdr_cy = 29.0f32;
+    c.draw_vesper_mark(16, 16, 26);
+    let title_cy = 23.0f32;
+    let end_v = c.txt_tracked_mid(52.0, title_cy, Weight::Bold, 14, 1.5, WHITE, "VESPER");
+    let tag_x = end_v.ceil() as u32 + 10;
+    let tag_w = c.measure_txt(Weight::Medium, 9, BUILD_TAG).ceil() as u32 + 14;
+    let tag_y = (title_cy - 8.5).round() as u32;
+    c.rounded_rect_fill(tag_x, tag_y, tag_w, 17, 4.0, SURFACE_RAISED, 1.0);
+    c.rounded_rect_stroke(tag_x, tag_y, tag_w, 17, 4.0, BORDER, 1.0);
+    c.txt_center_mid(tag_x as f32 + tag_w as f32 * 0.5, title_cy, Weight::Medium, 9, MUTED, BUILD_TAG);
+    c.txt_mid(52.0, 38.5, Weight::Regular, 10, DIM, "Live Runtime & Visual Controls");
 
+    // Live FPS telemetry badge (strictly aligned with close button on `hdr_cy`)
+    let close_r = close_btn_rect();
     if let Some(s) = snap {
         let ts = crate::live_controls::time_scale();
         let badge = if (ts - 1.0).abs() > 0.01 {
-            format!("{:.1} FPS | {:.1}ms | {:.1}x", s.fps, s.frame_ms, ts)
+            format!("{:.1} FPS · {:.1}ms · {:.1}x", s.fps, s.frame_ms, ts)
         } else {
-            format!("{:.1} FPS | {:.1}ms", s.fps, s.frame_ms)
+            format!("{:.1} FPS · {:.1}ms", s.fps, s.frame_ms)
         };
-        let bw = text_width(&badge, 1) + 18;
-        let bx = 468u32.saturating_sub(bw);
-        c.rounded_rect_fill(bx, 15, bw, 22, 6.0, WELL_BG, 1.0);
-        c.rounded_rect_stroke(bx, 15, bw, 22, 6.0, WELL_BORDER, 1.0);
-        c.text(bx + 9, 22, 1, super::fps_color(s.fps), &badge);
+        let bw = c.measure_tabular(Weight::SemiBold, 10, &badge).ceil() as u32 + 26;
+        let bx = close_r.x.saturating_sub(bw + 10);
+        let by = (hdr_cy - 13.0).round() as u32;
+        let col = super::fps_color(s.fps);
+        c.rounded_rect_fill(bx, by, bw, 26, 6.0, WELL_BG, 1.0);
+        c.rounded_rect_stroke(bx, by, bw, 26, 6.0, DIVIDER, 1.0);
+        c.draw_status_dot(bx as f32 + 11.0, hdr_cy, col, menu.anim.pulse_phase);
+        c.txt_tabular_mid(bx as f32 + 19.0, hdr_cy, Weight::SemiBold, 10, col, &badge);
     }
 
-    // Close [X]
-    let close_r = Rect::new(480, 14, 24, 24);
+    // Close [×] button
     let close_hot = menu.hover_pt.is_some_and(|(hx, hy)| close_r.contains(hx, hy));
-    c.rounded_rect_fill(close_r.x, close_r.y, close_r.w, close_r.h, 6.0, if close_hot { [58, 28, 42] } else { [22, 28, 48] }, 1.0);
-    c.rounded_rect_stroke(close_r.x, close_r.y, close_r.w, close_r.h, 6.0, if close_hot { CORAL } else { WELL_BORDER }, 1.0);
-    c.text(close_r.x + 9, close_r.y + 8, 1, if close_hot { CORAL } else { WHITE }, "X");
+    c.rounded_rect_fill(
+        close_r.x,
+        close_r.y,
+        close_r.w,
+        close_r.h,
+        6.0,
+        if close_hot { CRIMSON_FILL } else { SURFACE_RAISED },
+        1.0,
+    );
+    c.rounded_rect_stroke(
+        close_r.x,
+        close_r.y,
+        close_r.w,
+        close_r.h,
+        6.0,
+        if close_hot { CRIMSON } else { BORDER },
+        1.0,
+    );
+    let cx = close_r.x as f32 + close_r.w as f32 * 0.5;
+    let cy = close_r.y as f32 + close_r.h as f32 * 0.5;
+    let x_col = if close_hot { CRIMSON_SOFT } else { MUTED };
+    c.line_aa(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 1.5, x_col, 1.0);
+    c.line_aa(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 1.5, x_col, 1.0);
 
-    // Tab strip
+    // Unified recessed Pill-Nav Tab Bar matching VesperLauncher.exe TitleBar
+    c.rounded_rect_fill(TAB_BAR_X, TAB_BAR_Y, TAB_BAR_W, TAB_BAR_H, 8.0, WELL_BG, 1.0);
+    c.rounded_rect_stroke(TAB_BAR_X, TAB_BAR_Y, TAB_BAR_W, TAB_BAR_H, 8.0, DIVIDER, 1.0);
+
     let tabs = [
         (MenuTab::Overlay, "Overlay"),
         (MenuTab::Lighting, "Lighting"),
         (MenuTab::Pacing, "Pacing"),
         (MenuTab::Lab, "Controls"),
     ];
+    for (i, &(tab, _)) in tabs.iter().enumerate() {
+        let r = tab_rect(i);
+        let is_hover = menu.hover_pt.is_some_and(|(hx, hy)| r.contains(hx, hy));
+        if is_hover && menu.tab != tab {
+            c.rounded_rect_fill(r.x, r.y, r.w, r.h, 6.0, SURFACE_RAISED, 0.9);
+        }
+    }
+    let active_x = (TAB_BAR_X + 3) as f32 + menu.anim.tab_pos * TAB_SLOT_W as f32;
+    let active_y = (TAB_BAR_Y + 3) as f32;
+    let active_w = TAB_SLOT_W as f32;
+    let active_h = (TAB_BAR_H - 6) as f32;
+    c.rounded_rect_fill_f(active_x, active_y, active_w, active_h, 6.0, CRIMSON_FILL, 1.0);
+    c.rounded_rect_stroke_f(active_x, active_y, active_w, active_h, 6.0, CRIMSON_BORDER, 0.95);
+
+    let tab_cy = TAB_BAR_Y as f32 + TAB_BAR_H as f32 * 0.5;
     for (i, &(tab, lbl)) in tabs.iter().enumerate() {
         let r = tab_rect(i);
         let active = menu.tab == tab;
         let hovered = menu.hover_pt.is_some_and(|(hx, hy)| r.contains(hx, hy));
-        let fill = if active { [34, 38, 72] } else if hovered { [24, 29, 54] } else { [15, 19, 34] };
-        let stroke = if active { INDIGO } else { WELL_BORDER };
-        c.rounded_rect_fill(r.x, r.y, r.w, r.h, 6.0, fill, 1.0);
-        c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 6.0, stroke, 1.0);
-        if active {
-            c.fill_grad_h(r.x + 12, r.y + r.h - 2, r.w - 24, 2, INDIGO, VIOLET);
-        }
-        let tw = text_width(lbl, 1);
-        c.text(r.x + (r.w - tw) / 2, r.y + 9, 1, if active { WHITE } else { MUTED }, lbl);
+        let col = if active {
+            CRIMSON_SOFT
+        } else if hovered {
+            lerp_rgb(MUTED, WHITE, 0.55)
+        } else {
+            MUTED
+        };
+        c.txt_center_mid(
+            r.x as f32 + r.w as f32 * 0.5,
+            tab_cy,
+            if active { Weight::SemiBold } else { Weight::Medium },
+            11,
+            col,
+            lbl,
+        );
     }
 
-    // Content body well
-    c.rounded_rect_fill(14, 92, MENU_W - 28, 360, 8.0, WELL_BG, 1.0);
-    c.rounded_rect_stroke(14, 92, MENU_W - 28, 360, 8.0, WELL_BORDER, 1.0);
+    // Flat architectural setting list (clean hairline dividers, no nested boxes)
+    let row_count = menu.rows_in_tab();
+    for row in 1..row_count {
+        let sep_y = row_y(row) - 2;
+        c.rect(20, sep_y, MENU_W - 40, 1, DIVIDER);
+    }
+
+    // Smoothly gliding subtle focus surface with hairline border
+    let fy = 110.0 + menu.anim.focus_pos * 54.0;
+    c.rounded_rect_fill_f(16.0, fy, (MENU_W - 32) as f32, 50.0, 8.0, SURFACE_RAISED, 1.0);
+    c.rounded_rect_stroke_f(16.0, fy, (MENU_W - 32) as f32, 50.0, 8.0, CRIMSON_BORDER, 0.55);
 
     match menu.tab {
         MenuTab::Overlay => {
-            draw_row_bg(&mut c, 0, menu.focus_row == 0, "HUD Mode", "F3 cycles modes anytime");
+            draw_row_text(&mut c, 0, menu.focus_row == 0, "HUD Mode", "F3 cycles telemetry modes anytime");
             let mode_idx = match hud.mode {
                 HudMode::Off => 0,
                 HudMode::Basic => 1,
                 HudMode::Advanced => 2,
             };
-            draw_segmented(&mut c, row_y(0), &["Off", "Basic", "Advanced"], mode_idx, menu.hover_pt);
+            draw_segmented(&mut c, row_y(0), &["Off", "Basic", "Advanced"], mode_idx, menu.anim.seg_pos[0], menu.hover_pt);
 
-            draw_row_bg(&mut c, 1, menu.focus_row == 1, "HUD Corner", "Anchor corner with 16px margin");
+            draw_row_text(&mut c, 1, menu.focus_row == 1, "HUD Corner", "Anchor corner with 16px margin");
             let corner_idx = match hud.corner {
                 HudCorner::TopLeft => 0,
                 HudCorner::TopRight => 1,
                 HudCorner::BottomLeft => 2,
                 HudCorner::BottomRight => 3,
             };
-            draw_segmented(&mut c, row_y(1), &["Top-L", "Top-R", "Bot-L", "Bot-R"], corner_idx, menu.hover_pt);
+            draw_segmented(&mut c, row_y(1), &["Top-L", "Top-R", "Bot-L", "Bot-R"], corner_idx, menu.anim.seg_pos[1], menu.hover_pt);
 
-            draw_row_bg(&mut c, 2, menu.focus_row == 2, "Graph Ceiling", "Vertical frame-time ms scale");
+            draw_row_text(&mut c, 2, menu.focus_row == 2, "Graph Ceiling", "Vertical frame-time chart ceiling");
             let ceil_idx = match hud.ceiling {
                 GraphCeiling::Ms50 => 0,
                 GraphCeiling::Ms100 => 1,
                 GraphCeiling::Ms200 => 2,
             };
-            draw_segmented(&mut c, row_y(2), &["50ms", "100ms", "200ms"], ceil_idx, menu.hover_pt);
+            draw_segmented(&mut c, row_y(2), &["50ms", "100ms", "200ms"], ceil_idx, menu.anim.seg_pos[2], menu.hover_pt);
 
-            draw_row_bg(&mut c, 3, menu.focus_row == 3, "Target Reference", "Dashed target pace guide");
+            draw_row_text(&mut c, 3, menu.focus_row == 3, "Target Reference", "Dashed target frame pace guide");
             let tgt_idx = if hud.target_fps >= 60 { 1 } else { 0 };
-            draw_segmented(&mut c, row_y(3), &["30 FPS", "60 FPS"], tgt_idx, menu.hover_pt);
+            draw_segmented(&mut c, row_y(3), &["30 FPS", "60 FPS"], tgt_idx, menu.anim.seg_pos[3], menu.hover_pt);
 
-            draw_row_bg(&mut c, 4, menu.focus_row == 4, "UI Scale", "2x auto-activates at 4K");
+            draw_row_text(&mut c, 4, menu.focus_row == 4, "UI Scale", "2x auto-activates at 4K displays");
             let scale_idx = match hud.scale {
                 HudScale::Auto => 0,
                 HudScale::X1 => 1,
                 HudScale::X2 => 2,
             };
-            draw_segmented(&mut c, row_y(4), &["Auto", "1x", "2x"], scale_idx, menu.hover_pt);
+            draw_segmented(&mut c, row_y(4), &["Auto", "1x", "2x"], scale_idx, menu.anim.seg_pos[4], menu.hover_pt);
 
-            draw_row_bg(&mut c, 5, menu.focus_row == 5, "Defaults", "Restore clean HUD layout");
+            draw_row_text(&mut c, 5, menu.focus_row == 5, "Defaults", "Restore clean HUD configuration");
             draw_action_button(&mut c, row_y(5), "Reset Overlay Defaults", menu.hover_pt);
         }
         MenuTab::Lighting => {
             let st = crate::ambient::live_state();
-            draw_row_bg(&mut c, 0, menu.focus_row == 0, "Ambient Stand-In", "Live D3D12 indirect estimate");
-            draw_toggle(&mut c, row_y(0), st.enabled, menu.hover_pt);
+            draw_row_text(&mut c, 0, menu.focus_row == 0, "Ambient Stand-In", "Live D3D12 indirect estimate");
+            draw_toggle(&mut c, row_y(0), menu.anim.toggle_t[0], menu.hover_pt);
 
-            draw_row_bg(&mut c, 1, menu.focus_row == 1, "Ambient Strength", "Scene diffuse lift (default 0.80)");
-            draw_slider(&mut c, row_y(1), st.level, 0.0, 2.0, menu.hover_pt, menu.active_slider == Some(ActiveSlider::AmbientLevel));
+            draw_row_text(&mut c, 1, menu.focus_row == 1, "Ambient Strength", "Scene diffuse lift (default 0.80)");
+            draw_slider(&mut c, row_y(1), st.level, 0.0, 2.0, menu.hover_pt, menu.anim.slider_hot[1]);
 
-            draw_row_bg(&mut c, 2, menu.focus_row == 2, "Interior Floor", "Minimum dark-room ambient lift");
-            draw_slider(&mut c, row_y(2), st.floor, 0.0, 0.5, menu.hover_pt, menu.active_slider == Some(ActiveSlider::AmbientFloor));
+            draw_row_text(&mut c, 2, menu.focus_row == 2, "Interior Floor", "Minimum dark-room ambient lift");
+            draw_slider(&mut c, row_y(2), st.floor, 0.0, 0.5, menu.hover_pt, menu.anim.slider_hot[2]);
 
-            draw_row_bg(&mut c, 3, menu.focus_row == 3, "Air Scatter", "Atmospheric volume veil multiple");
-            draw_slider(&mut c, row_y(3), st.air, 0.0, 1.5, menu.hover_pt, menu.active_slider == Some(ActiveSlider::AmbientAir));
+            draw_row_text(&mut c, 3, menu.focus_row == 3, "Air Scatter", "Atmospheric volume veil multiple");
+            draw_slider(&mut c, row_y(3), st.air, 0.0, 1.5, menu.hover_pt, menu.anim.slider_hot[3]);
 
-            draw_row_bg(&mut c, 4, menu.focus_row == 4, "Reflection Clamp", "Caps specular bounce energy");
-            draw_slider(&mut c, row_y(4), st.reflect, 0.0, 3.0, menu.hover_pt, menu.active_slider == Some(ActiveSlider::AmbientReflect));
+            draw_row_text(&mut c, 4, menu.focus_row == 4, "Reflection Clamp", "Caps specular bounce energy");
+            draw_slider(&mut c, row_y(4), st.reflect, 0.0, 3.0, menu.hover_pt, menu.anim.slider_hot[4]);
 
-            draw_row_bg(&mut c, 5, menu.focus_row == 5, "Crease Shade", "Ambient occlusion contact shadow");
-            draw_slider(&mut c, row_y(5), st.shade, 0.0, 2.5, menu.hover_pt, menu.active_slider == Some(ActiveSlider::AmbientShade));
+            draw_row_text(&mut c, 5, menu.focus_row == 5, "Crease Shade", "Ambient occlusion contact shadow");
+            draw_slider(&mut c, row_y(5), st.shade, 0.0, 2.5, menu.hover_pt, menu.anim.slider_hot[5]);
 
-            draw_row_bg(&mut c, 6, menu.focus_row == 6, "Lighting Defaults", "Restore calibrated startup values");
+            draw_row_text(&mut c, 6, menu.focus_row == 6, "Lighting Defaults", "Restore calibrated startup values");
             draw_action_button(&mut c, row_y(6), "Reset Lighting Defaults", menu.hover_pt);
         }
         MenuTab::Pacing => {
-            draw_row_bg(&mut c, 0, menu.focus_row == 0, "Pacing Preset", "Instant anti-stutter tuning");
-            draw_segmented(&mut c, row_y(0), &["Ultra 12ms", "Smooth 35ms", "Stock"], pacing_preset_idx(), menu.hover_pt);
+            draw_row_text(&mut c, 0, menu.focus_row == 0, "Pacing Preset", "Instant anti-stutter streaming profile");
+            draw_segmented(&mut c, row_y(0), &["Ultra 12ms", "Smooth 35ms", "Stock"], pacing_preset_idx(), menu.anim.seg_pos[0], menu.hover_pt);
 
             let stage_ms = crate::live_controls::tex_stage_ms();
             let ms_lbl = format!("{stage_ms}ms");
-            draw_row_bg(&mut c, 1, menu.focus_row == 1, "Tex Stage Cap", "Max CPU ms/frame for textures");
+            draw_row_text(&mut c, 1, menu.focus_row == 1, "Tex Stage Cap", "Max CPU ms/frame for textures");
             draw_slider_fmt(
                 &mut c,
                 row_y(1),
@@ -854,12 +1143,12 @@ pub(super) fn paint_menu(menu: &MenuState, hud: &HudSettings, snap: Option<&Snap
                 250.0,
                 &ms_lbl,
                 menu.hover_pt,
-                menu.active_slider == Some(ActiveSlider::TexStageMs),
+                menu.anim.slider_hot[1],
             );
 
             let stage_mb = crate::live_controls::tex_stage_mb();
             let mb_lbl = if stage_mb == 0 { String::from("Auto") } else { format!("{stage_mb}MB") };
-            draw_row_bg(&mut c, 2, menu.focus_row == 2, "Tex Budget/Frame", "MB/frame ceiling (0 = Auto)");
+            draw_row_text(&mut c, 2, menu.focus_row == 2, "Tex Budget/Frame", "MB/frame ceiling (0 = Auto)");
             draw_slider_fmt(
                 &mut c,
                 row_y(2),
@@ -868,16 +1157,15 @@ pub(super) fn paint_menu(menu: &MenuState, hud: &HudSettings, snap: Option<&Snap
                 256.0,
                 &mb_lbl,
                 menu.hover_pt,
-                menu.active_slider == Some(ActiveSlider::TexStageMb),
+                menu.anim.slider_hot[2],
             );
 
-            let catchup = crate::live_controls::tex_catchup();
-            draw_row_bg(&mut c, 3, menu.focus_row == 3, "Backlog 3x Catchup", "Off prevents 750ms upload stalls");
-            draw_toggle(&mut c, row_y(3), catchup, menu.hover_pt);
+            draw_row_text(&mut c, 3, menu.focus_row == 3, "Backlog 3x Catchup", "Off prevents 750ms upload stalls");
+            draw_toggle(&mut c, row_y(3), menu.anim.toggle_t[3], menu.hover_pt);
 
             let floor_gb = crate::live_controls::pressure_free_mb() as f32 / 1024.0;
             let gb_lbl = format!("{floor_gb:.2}GB");
-            draw_row_bg(&mut c, 4, menu.focus_row == 4, "RAM Trim Floor", "Free RAM threshold before swap");
+            draw_row_text(&mut c, 4, menu.focus_row == 4, "RAM Trim Floor", "Free RAM threshold before swap");
             draw_slider_fmt(
                 &mut c,
                 row_y(4),
@@ -886,110 +1174,150 @@ pub(super) fn paint_menu(menu: &MenuState, hud: &HudSettings, snap: Option<&Snap
                 4.0,
                 &gb_lbl,
                 menu.hover_pt,
-                menu.active_slider == Some(ActiveSlider::RamFloorGb),
+                menu.anim.slider_hot[4],
             );
 
-            draw_row_bg(&mut c, 5, menu.focus_row == 5, "Pacing Defaults", "Restore startup pacing switches");
+            draw_row_text(&mut c, 5, menu.focus_row == 5, "Pacing Defaults", "Restore startup pacing switches");
             draw_action_button(&mut c, row_y(5), "Reset Pacing Defaults", menu.hover_pt);
         }
         MenuTab::Lab => {
-            let tearing = crate::live_controls::tearing_enabled();
-            draw_row_bg(&mut c, 0, menu.focus_row == 0, "Allow Tearing", "Borderless low-latency present");
-            draw_toggle(&mut c, row_y(0), tearing, menu.hover_pt);
+            draw_row_text(&mut c, 0, menu.focus_row == 0, "Allow Tearing", "Borderless low-latency present");
+            draw_toggle(&mut c, row_y(0), menu.anim.toggle_t[0], menu.hover_pt);
 
-            let kbm = crate::live_controls::kbm_enabled();
-            draw_row_bg(&mut c, 1, menu.focus_row == 1, "PC KBM Input", "Mouse look + LMB/RMB triggers");
-            draw_toggle(&mut c, row_y(1), kbm, menu.hover_pt);
+            draw_row_text(&mut c, 1, menu.focus_row == 1, "PC KBM Input", "Mouse look + LMB/RMB triggers");
+            draw_toggle(&mut c, row_y(1), menu.anim.toggle_t[1], menu.hover_pt);
 
             let sens = crate::live_controls::mouse_sens();
-            draw_row_bg(&mut c, 2, menu.focus_row == 2, "Mouse Sensitivity", "Right-stick look multiplier");
-            draw_slider(&mut c, row_y(2), sens, 0.2, 3.0, menu.hover_pt, menu.active_slider == Some(ActiveSlider::MouseSens));
+            draw_row_text(&mut c, 2, menu.focus_row == 2, "Mouse Sensitivity", "Right-stick look multiplier");
+            draw_slider(&mut c, row_y(2), sens, 0.2, 3.0, menu.hover_pt, menu.anim.slider_hot[2]);
 
-            let inv = crate::live_controls::mouse_invert_y();
-            draw_row_bg(&mut c, 3, menu.focus_row == 3, "Invert Mouse Y", "Flip vertical camera pitch");
-            draw_toggle(&mut c, row_y(3), inv, menu.hover_pt);
+            draw_row_text(&mut c, 3, menu.focus_row == 3, "Invert Mouse Y", "Flip vertical camera pitch");
+            draw_toggle(&mut c, row_y(3), menu.anim.toggle_t[3], menu.hover_pt);
 
             let clamp = crate::draw::live_indirect_clamp();
-            draw_row_bg(&mut c, 4, menu.focus_row == 4, "Indirect Arg Clamp", "Unsafe off can corrupt skin");
-            draw_safety_toggle(&mut c, row_y(4), clamp, menu.hover_pt);
+            draw_row_text(&mut c, 4, menu.focus_row == 4, "Indirect Arg Clamp", "Unsafe off can corrupt skin");
+            draw_safety_toggle(&mut c, row_y(4), clamp, menu.anim.toggle_t[4], menu.hover_pt);
 
-            draw_row_bg(&mut c, 5, menu.focus_row == 5, "Game Speed", "Skip intro/cutscenes faster");
-            draw_segmented(&mut c, row_y(5), &["1x", "1.5x", "2x", "3x", "4x"], speed_preset_idx(), menu.hover_pt);
+            draw_row_text(&mut c, 5, menu.focus_row == 5, "Game Speed", "Skip intro & cutscenes faster");
+            draw_segmented(&mut c, row_y(5), &["1x", "1.5x", "2x", "3x", "4x"], speed_preset_idx(), menu.anim.seg_pos[5], menu.hover_pt);
 
-            draw_row_bg(&mut c, 6, menu.focus_row == 6, "All Live Settings", "Restore all tabs to startup state");
+            draw_row_text(&mut c, 6, menu.focus_row == 6, "All Live Settings", "Restore all tabs to startup state");
             draw_action_button(&mut c, row_y(6), "Reset All Defaults", menu.hover_pt);
         }
     }
 
-    // Footer hints
-    let footer = "~ Toggle Menu  |  Tab Switch Tab  |  F3 Cycle HUD  |  F2 Mouse Look";
-    c.text_sep(28, 466, 1, MUTED, SEP, footer);
+    // Crisp footer divider + keycap hints
+    c.rect(1, 500, MENU_W - 2, 1, DIVIDER);
+    draw_footer_hints(&mut c);
+
+    if menu.anim.open_t < 0.995 {
+        let dim = (1.0 - ease_out_cubic(menu.anim.open_t)) * 0.30;
+        c.fill_rect_alpha(0, 0, MENU_W, MENU_H, WELL_BG, dim);
+    }
 
     c
 }
 
-fn draw_row_bg(c: &mut Canvas, row: usize, focused: bool, title: &str, subtitle: &str) {
-    let y = row_y(row);
-    let fill = if focused { [20, 25, 45] } else if row.is_multiple_of(2) { [12, 16, 29] } else { [10, 13, 24] };
-    c.rounded_rect_fill(20, y, MENU_W - 40, 40, 6.0, fill, 1.0);
-    if focused {
-        c.rounded_rect_stroke(20, y, MENU_W - 40, 40, 6.0, INDIGO, 0.7);
-    }
-    c.text(30, y + 7, 1, WHITE, title);
-    c.text(30, y + 23, 1, MUTED, subtitle);
+fn draw_row_text(c: &mut Canvas, row: usize, focused: bool, title: &str, subtitle: &str) {
+    let y = row_y(row) as f32;
+    c.txt_mid(28.0, y + 17.5, Weight::SemiBold, 12, if focused { WHITE } else { [224, 224, 230] }, title);
+    c.txt_mid(28.0, y + 34.0, Weight::Regular, 10, DIM, subtitle);
 }
 
-fn draw_segmented(c: &mut Canvas, y: u32, labels: &[&str], active: usize, hover: Option<(i32, i32)>) {
+fn draw_segmented(
+    c: &mut Canvas,
+    y: u32,
+    labels: &[&str],
+    active: usize,
+    anim_pos: f32,
+    hover: Option<(i32, i32)>,
+) {
     let g = seg_group_rect(y);
-    c.rounded_rect_fill(g.x, g.y, g.w, g.h, 6.0, [16, 21, 38], 1.0);
-    c.rounded_rect_stroke(g.x, g.y, g.w, g.h, 6.0, WELL_BORDER, 1.0);
-    let n = labels.len() as u32;
-    let cell_w = g.w / n;
-    for (i, &lbl) in labels.iter().enumerate() {
-        let cx = g.x + i as u32 * cell_w + 2;
-        let cw = if i + 1 == labels.len() { g.x + g.w - 2 - cx } else { cell_w - 4 };
-        let r = Rect::new(cx, g.y + 2, cw, g.h - 4);
-        let is_active = i == active;
-        let is_hover = hover.is_some_and(|(hx, hy)| r.contains(hx, hy));
-        if is_active {
-            c.rounded_rect_grad_v(r.x, r.y, r.w, r.h, 4.0, [79, 86, 200], [116, 62, 185]);
-        } else if is_hover {
-            c.rounded_rect_fill(r.x, r.y, r.w, r.h, 4.0, [28, 35, 62], 1.0);
+    c.rounded_rect_fill(g.x, g.y, g.w, g.h, 6.0, WELL_BG, 1.0);
+    c.rounded_rect_stroke(g.x, g.y, g.w, g.h, 6.0, DIVIDER, 1.0);
+    let n = labels.len().max(1);
+    let cell_w = (g.w - 4) as f32 / n as f32;
+
+    for i in 0..n {
+        let cx = (g.x + 2) as f32 + i as f32 * cell_w;
+        let r = Rect::new(cx.round() as u32, g.y + 2, cell_w.round() as u32, g.h - 4);
+        if i != active && hover.is_some_and(|(hx, hy)| r.contains(hx, hy)) {
+            c.rounded_rect_fill(r.x, r.y, r.w, r.h, 4.5, SURFACE_HOVER, 0.9);
         }
-        let tw = text_width(lbl, 1);
-        c.text(r.x + r.w.saturating_sub(tw) / 2, r.y + 7, 1, if is_active { WHITE } else { MUTED }, lbl);
+    }
+
+    // Gliding Studio Crimson tinted active pill matching Launcher segmented controls
+    let px = (g.x + 2) as f32 + anim_pos.clamp(0.0, (n - 1) as f32) * cell_w;
+    let py = (g.y + 2) as f32;
+    let ph = (g.h - 4) as f32;
+    c.rounded_rect_fill_f(px, py, cell_w, ph, 4.5, CRIMSON_FILL, 1.0);
+    c.rounded_rect_stroke_f(px, py, cell_w, ph, 4.5, CRIMSON_BORDER, 0.95);
+
+    let cy = g.y as f32 + g.h as f32 * 0.5;
+    for (i, &lbl) in labels.iter().enumerate() {
+        let cx = (g.x + 2) as f32 + (i as f32 + 0.5) * cell_w;
+        let is_active = i == active;
+        let col = if is_active { CRIMSON_SOFT } else { MUTED };
+        c.txt_center_mid(
+            cx,
+            cy,
+            if is_active { Weight::SemiBold } else { Weight::Medium },
+            10,
+            col,
+            lbl,
+        );
     }
 }
 
-fn draw_toggle(c: &mut Canvas, y: u32, on: bool, hover: Option<(i32, i32)>) {
+fn draw_toggle(c: &mut Canvas, y: u32, t: f32, hover: Option<(i32, i32)>) {
     let r = toggle_rect(y);
+    let t = t.clamp(0.0, 1.0);
     let hot = hover.is_some_and(|(hx, hy)| r.contains(hx, hy));
-    let fill = if on { [18, 62, 54] } else { [26, 31, 48] };
-    let border = if on { EMERALD } else if hot { INDIGO } else { WELL_BORDER };
-    c.rounded_rect_fill(r.x, r.y, r.w, r.h, 12.0, fill, 1.0);
-    c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 12.0, border, 1.0);
-    let knob_x = if on { r.x + r.w - 14 } else { r.x + 14 };
-    c.circle_aa(knob_x as f32, (r.y + r.h / 2) as f32, 7.5, if on { EMERALD } else { MUTED }, 1.0);
-    let lbl = if on { "ON" } else { "OFF" };
-    let lx = if on { r.x + 14 } else { r.x + r.w - 34 };
-    c.text(lx, r.y + 9, 1, if on { WHITE } else { MUTED }, lbl);
+    let fill = lerp_rgb(SURFACE_RAISED, CRIMSON, t);
+    let border = if hot {
+        lerp_rgb(BORDER_BRIGHT, CRIMSON_SOFT, t)
+    } else {
+        lerp_rgb(BORDER, CRIMSON, t * 0.9)
+    };
+    c.rounded_rect_fill(r.x, r.y, r.w, r.h, 14.0, fill, 1.0);
+    c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 14.0, border, 1.0);
+
+    let left_x = r.x as f32 + 14.0;
+    let right_x = (r.x + r.w) as f32 - 14.0;
+    let knob_x = left_x + (right_x - left_x) * t;
+    let cy = r.y as f32 + r.h as f32 * 0.5;
+    let knob_col = lerp_rgb([138, 144, 158], WHITE, t);
+    c.circle_aa(knob_x, cy, 8.0, knob_col, 1.0);
+
+    if t > 0.35 {
+        c.txt_mid_alpha(r.x as f32 + 14.0, cy, Weight::SemiBold, 10, WHITE, ((t - 0.35) / 0.65).min(1.0), "ON");
+    }
+    if t < 0.65 {
+        c.txt_mid_alpha((r.x + r.w) as f32 - 33.0, cy, Weight::SemiBold, 10, MUTED, ((0.65 - t) / 0.65).min(1.0), "OFF");
+    }
 }
 
-fn draw_safety_toggle(c: &mut Canvas, y: u32, safe_on: bool, hover: Option<(i32, i32)>) {
+fn draw_safety_toggle(c: &mut Canvas, y: u32, safe_on: bool, t: f32, hover: Option<(i32, i32)>) {
     let r = wide_toggle_rect(y);
+    let t = t.clamp(0.0, 1.0);
     let hot = hover.is_some_and(|(hx, hy)| r.contains(hx, hy));
-    let fill = if safe_on { [18, 62, 54] } else { [74, 30, 34] };
-    let border = if safe_on { EMERALD } else if hot { GOLD } else { CORAL };
-    c.rounded_rect_fill(r.x, r.y, r.w, r.h, 12.0, fill, 1.0);
-    c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 12.0, border, 1.0);
-    let lbl = if safe_on { "SAFE: ON" } else { "UNSAFE: OFF" };
-    let tw = text_width(lbl, 1);
-    c.text(r.x + (r.w - tw) / 2, r.y + 9, 1, if safe_on { EMERALD } else { CORAL }, lbl);
+    let fill = lerp_rgb(CRIMSON_FILL, [16, 38, 28], t);
+    let accent = lerp_rgb(RED, GREEN, t);
+    let border = if hot && !safe_on { ORANGE } else { accent };
+    c.rounded_rect_fill(r.x, r.y, r.w, r.h, 6.0, fill, 1.0);
+    c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 6.0, border, 0.85);
+    let lbl = if safe_on { "SAFE · ON" } else { "UNSAFE · OFF" };
+    let tw = c.measure_txt(Weight::SemiBold, 10, lbl);
+    let group_w = 11.0 + tw;
+    let start_x = r.x as f32 + (r.w as f32 - group_w) * 0.5;
+    let cy = r.y as f32 + r.h as f32 * 0.5;
+    c.circle_aa(start_x + 2.8, cy, 2.8, accent, 1.0);
+    c.txt_mid(start_x + 11.0, cy, Weight::SemiBold, 10, accent, lbl);
 }
 
-fn draw_slider(c: &mut Canvas, y: u32, val: f32, min: f32, max: f32, hover: Option<(i32, i32)>, dragging: bool) {
+fn draw_slider(c: &mut Canvas, y: u32, val: f32, min: f32, max: f32, hover: Option<(i32, i32)>, hot_t: f32) {
     let vstr = format!("{val:.2}");
-    draw_slider_fmt(c, y, val, min, max, &vstr, hover, dragging);
+    draw_slider_fmt(c, y, val, min, max, &vstr, hover, hot_t);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1001,39 +1329,87 @@ fn draw_slider_fmt(
     max: f32,
     vstr: &str,
     hover: Option<(i32, i32)>,
-    dragging: bool,
+    hot_t: f32,
 ) {
     let minus = slider_minus_rect(y);
     let plus = slider_plus_rect(y);
     let track = slider_track_rect(y);
 
-    for (r, sym) in [(minus, "-"), (plus, "+")] {
+    for (r, is_plus) in [(minus, false), (plus, true)] {
         let hot = hover.is_some_and(|(hx, hy)| r.contains(hx, hy));
-        c.rounded_rect_fill(r.x, r.y, r.w, r.h, 5.0, if hot { [36, 44, 78] } else { [20, 26, 46] }, 1.0);
-        c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 5.0, if hot { INDIGO } else { WELL_BORDER }, 1.0);
-        c.text(r.x + 8, r.y + 7, 1, WHITE, sym);
+        c.rounded_rect_fill(r.x, r.y, r.w, r.h, 5.0, if hot { SURFACE_HOVER } else { WELL_BG }, 1.0);
+        c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 5.0, if hot { CRIMSON_BORDER } else { BORDER }, 1.0);
+        let cx = r.x as f32 + r.w as f32 * 0.5;
+        let cy = r.y as f32 + r.h as f32 * 0.5;
+        let col = if hot { WHITE } else { MUTED };
+        c.line_aa(cx - 4.0, cy, cx + 4.0, cy, 1.4, col, 1.0);
+        if is_plus {
+            c.line_aa(cx, cy - 4.0, cx, cy + 4.0, 1.4, col, 1.0);
+        }
     }
 
-    c.rounded_rect_fill(track.x, track.y, track.w, track.h, 3.0, [24, 31, 52], 1.0);
+    // Track + Studio Crimson active fill & thumb (matching Launcher .vesper-slider)
+    c.rounded_rect_fill(track.x, track.y, track.w, track.h, 3.0, TRACK, 1.0);
     let t = ((val - min) / (max - min).max(1e-4)).clamp(0.0, 1.0);
-    let fill_w = ((t * track.w as f32).round() as u32).max(4);
-    c.fill_grad_h(track.x, track.y, fill_w.min(track.w), track.h, INDIGO, AMBER);
+    let fill_w = (t * track.w as f32).max(4.0);
+    c.rounded_rect_fill_f(
+        track.x as f32,
+        track.y as f32,
+        fill_w.min(track.w as f32),
+        track.h as f32,
+        3.0,
+        CRIMSON,
+        1.0,
+    );
+
     let thumb_x = track.x as f32 + t * track.w as f32;
     let thumb_y = track.y as f32 + track.h as f32 * 0.5;
-    c.circle_aa(thumb_x, thumb_y, if dragging { 7.0 } else { 5.8 }, WHITE, 1.0);
-    c.circle_aa(thumb_x, thumb_y, 3.0, VIOLET, 1.0);
+    let outer_r = 6.2 + hot_t * 1.1;
+    c.circle_aa(thumb_x, thumb_y, outer_r, WHITE, 1.0);
+    c.circle_aa(thumb_x, thumb_y, outer_r - 1.8, CRIMSON, 1.0);
 
-    c.rounded_rect_fill(444, y + 7, 50, 24, 5.0, [16, 21, 38], 1.0);
-    c.rounded_rect_stroke(444, y + 7, 50, 24, 5.0, WELL_BORDER, 1.0);
-    let vw = text_width(vstr, 1);
-    c.text(444 + (50u32.saturating_sub(vw)) / 2, y + 15, 1, CYAN, vstr);
+    // Tabular value pill
+    c.rounded_rect_fill(494, y + 12, 54, 26, 5.0, WELL_BG, 1.0);
+    c.rounded_rect_stroke(494, y + 12, 54, 26, 5.0, DIVIDER, 1.0);
+    c.txt_center_mid(521.0, y as f32 + 25.0, Weight::SemiBold, 10, WHITE, vstr);
 }
 
 fn draw_action_button(c: &mut Canvas, y: u32, label: &str, hover: Option<(i32, i32)>) {
     let r = reset_btn_rect(y);
     let hot = hover.is_some_and(|(hx, hy)| r.contains(hx, hy));
-    c.rounded_rect_fill(r.x, r.y, r.w, r.h, 6.0, if hot { [48, 34, 68] } else { [26, 30, 52] }, 1.0);
-    c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 6.0, if hot { AMBER } else { VIOLET }, 1.0);
-    let tw = text_width(label, 1);
-    c.text(r.x + (r.w - tw) / 2, r.y + 10, 1, WHITE, label);
+    c.rounded_rect_fill(r.x, r.y, r.w, r.h, 6.0, if hot { SURFACE_ACTIVE } else { SURFACE_RAISED }, 1.0);
+    c.rounded_rect_stroke(r.x, r.y, r.w, r.h, 6.0, if hot { CRIMSON_BORDER } else { BORDER_BRIGHT }, 1.0);
+    c.txt_center_mid(r.x as f32 + r.w as f32 * 0.5, r.y as f32 + r.h as f32 * 0.5, Weight::SemiBold, 10, if hot { CRIMSON_SOFT } else { WHITE }, label);
+}
+
+fn draw_footer_hints(c: &mut Canvas) {
+    let items = [
+        ("~", "Menu"),
+        ("Tab", "Switch Tab"),
+        ("F3", "Cycle HUD"),
+        ("F2", "Mouse Look"),
+    ];
+    let mut total_w = 0.0f32;
+    let mut widths = [(0.0f32, 0.0f32); 4];
+    for (i, &(k, desc)) in items.iter().enumerate() {
+        let kw = (c.measure_txt(Weight::SemiBold, 9, k) + 12.0).max(20.0);
+        let dw = c.measure_txt(Weight::Medium, 10, desc);
+        widths[i] = (kw, dw);
+        total_w += kw + 6.0 + dw;
+        if i + 1 < items.len() {
+            total_w += 22.0;
+        }
+    }
+    let mut x = (MENU_W as f32 - total_w) * 0.5;
+    let cy = 522.0f32;
+    let ky = (cy - 9.0).round() as u32;
+    for (i, &(k, desc)) in items.iter().enumerate() {
+        let (kw, dw) = widths[i];
+        let kwi = kw.ceil() as u32;
+        c.rounded_rect_fill(x.round() as u32, ky, kwi, 18, 4.0, SURFACE_RAISED, 1.0);
+        c.rounded_rect_stroke(x.round() as u32, ky, kwi, 18, 4.0, BORDER, 1.0);
+        c.txt_center_mid(x + kw * 0.5, cy, Weight::SemiBold, 9, WHITE, k);
+        c.txt_mid(x + kw + 6.0, cy, Weight::Medium, 10, DIM, desc);
+        x += kw + 6.0 + dw + 22.0;
+    }
 }

@@ -2968,8 +2968,12 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// Raw COM pointers already inserted into `kept` during this recording so
-    /// repeat [`HostList::keep`] calls on the same object skip AddRef/Release.
+    /// In-place shadows (`Shadow::in_place`) kept alive until the list is reset
+    /// (retaining `buffer`, `ID3D12Heap`, and `place_backing`) for paths like
+    /// `View::Constant` and ranged barriers that do not emit `Step::Refresh`.
+    kept_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Raw COM / `Arc<Shadow>` pointers already inserted during this recording
+    /// so repeat `keep` / `keep_shadow` calls skip extra ref-count traffic.
     kept_seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -3037,8 +3041,14 @@ impl Deferred {
         self.filled.clear();
     }
 
+    fn keep_shadow(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        if self.kept_seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+            self.kept_shadows.push(shadow.clone());
+        }
+    }
+
     /// Resets deferred state in place, retaining allocated heap capacities for
-    /// `copies`, `kept`, `kept_seen`, `bound`, `textures`, and scratch sets.
+    /// `copies`, `kept`, `kept_shadows`, `kept_seen`, `bound`, `textures`, and scratch sets.
     fn clear(&mut self) {
         ALIVE[6].fetch_sub((self.uploads.len() + self.pooled_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -3048,6 +3058,7 @@ impl Deferred {
         self.upload_bytes = 0;
         self.between.clear();
         self.kept.clear();
+        self.kept_shadows.clear();
         self.kept_seen.clear();
         self.bound.clear();
         self.refreshed.clear();
@@ -8817,6 +8828,12 @@ impl HostList {
         deferred.kept.push(unknown);
     }
 
+    /// Keeps an in-place [`Shadow`] (and its backing `ID3D12Heap` / view) alive
+    /// until the list is reset, deduplicating repeat calls in the same recording.
+    pub(crate) fn keep_shadow(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        self.deferred().keep_shadow(shadow);
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -10589,6 +10606,13 @@ fn allow_tearing_enabled() -> bool {
     std::env::var_os("VESPER_TEARING").is_none_or(|v| v != "0")
 }
 
+struct PendingBenchShot {
+    path: std::path::PathBuf,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    flown: u64,
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     allow_tearing: bool,
@@ -10600,11 +10624,28 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Async benchmark readback buffers flying on the GPU; drained on later
+    /// presents once `FINISHED >= flown` with zero GPU stall.
+    pending_shots: std::collections::VecDeque<PendingBenchShot>,
     hwnd: HWND,
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+}
+
+impl Presenter {
+    fn drain_completed_bench_shots(&mut self) {
+        let finished = FINISHED.load(Ordering::Acquire);
+        while let Some(front) = self.pending_shots.front() {
+            if front.flown > finished {
+                break;
+            }
+            if let Some(shot) = self.pending_shots.pop_front() {
+                telemetry::save_bench_shot_png(shot.path, &shot.buffer, &shot.footprint);
+            }
+        }
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -11151,9 +11192,14 @@ impl Host {
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // Drain any previously queued async benchmark readbacks whose GPU
+            // copies have already retired — zero synchronous stall.
+            p.drain_completed_bench_shots();
             // Sent ahead ([`late_free_present`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
-            // its own, one whose last flight has finished or a new one.
+            // read back synchronously (diagnostics capture/list). Benchmark
+            // screenshots stay on the async `execute_own` path so capturing
+            // 10 shots/scene adds zero GPU stall to frametime telemetry.
+            let bench_shot_path = telemetry::take_bench_shot();
             #[cfg(feature = "diagnostics")]
             let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
@@ -11281,12 +11327,27 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             p.panel.draw(self, copy, &back, (width, height), format);
+            let bench_readback = if bench_shot_path.is_some() {
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                telemetry::record_bench_readback(&self.device, list, &back)
+            } else {
+                None
+            };
+            let back_from = if bench_shot_path.is_some() {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            } else {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            };
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    back_from,
                     D3D12_RESOURCE_STATE_PRESENT,
                 )]);
             } else {
@@ -11296,7 +11357,7 @@ impl Host {
                 }
                 post.push(transition(
                     &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    back_from,
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
                 list.ResourceBarrier(&post);
@@ -11313,6 +11374,18 @@ impl Host {
                     0
                 }
             };
+            if let (Some(shot_path), Some((buffer, footprint))) = (bench_shot_path, bench_readback) {
+                if flown == 0 {
+                    telemetry::save_bench_shot_png(shot_path, &buffer, &footprint);
+                } else {
+                    p.pending_shots.push_back(PendingBenchShot {
+                        path: shot_path,
+                        buffer,
+                        footprint,
+                        flown,
+                    });
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
@@ -11403,6 +11476,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                pending_shots: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
@@ -11460,6 +11534,26 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// Wait for any in-flight async benchmark screenshot GPU copies to retire
+    /// and dispatch them to the background PNG encoder. Called only at suite
+    /// completion after measurement has stopped.
+    pub(crate) fn flush_pending_bench_shots(&self, deadline: std::time::Instant) {
+        while std::time::Instant::now() < deadline {
+            let remaining = {
+                let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(p) = presenter.as_mut() else {
+                    return;
+                };
+                p.drain_completed_bench_shots();
+                p.pending_shots.len()
+            };
+            if remaining == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does

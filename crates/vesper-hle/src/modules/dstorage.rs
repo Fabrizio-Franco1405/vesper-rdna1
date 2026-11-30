@@ -147,9 +147,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let kept = name.clone();
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
+    let archive = std::path::Path::new(&kept)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&kept)
+        .to_owned();
+    vesper_gpu::bench_telemetry::record_dstorage_open(&archive);
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { files, archive },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -276,6 +285,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    archive: String,
 }
 
 /// How files are read (`VESPER_DSTORAGE_IO`).
@@ -1641,9 +1651,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .files;
+    let file_state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let files = &file_state.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
@@ -1677,6 +1686,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         vesper_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
+    if done > 0 {
+        vesper_gpu::bench_telemetry::record_dstorage_read(&file_state.archive, done as u64);
+    }
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
 }

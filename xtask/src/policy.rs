@@ -30,10 +30,28 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/vesper-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/vesper-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "crates/vesper-gpu/assets/fonts/Montserrat-Regular.ttf",
+        "SIL Open Font License 1.1 (Google Fonts) typeface embedded for the in-game Vesper telemetry HUD & Control Center",
+    ),
+    (
+        "crates/vesper-gpu/assets/fonts/Montserrat-Medium.ttf",
+        "SIL Open Font License 1.1 (Google Fonts) typeface embedded for the in-game Vesper telemetry HUD & Control Center",
+    ),
+    (
+        "crates/vesper-gpu/assets/fonts/Montserrat-SemiBold.ttf",
+        "SIL Open Font License 1.1 (Google Fonts) typeface embedded for the in-game Vesper telemetry HUD & Control Center",
+    ),
+    (
+        "crates/vesper-gpu/assets/fonts/Montserrat-Bold.ttf",
+        "SIL Open Font License 1.1 (Google Fonts) typeface embedded for the in-game Vesper telemetry HUD & Control Center",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
