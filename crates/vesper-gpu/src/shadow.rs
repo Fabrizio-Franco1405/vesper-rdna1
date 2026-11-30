@@ -273,6 +273,20 @@ pub(crate) fn is_coherent_gpu_pool(addr: u64) -> bool {
     xmem_attrs_at(addr).is_some_and(|(protect, _)| (protect & PAGE_GRAPHICS_COHERENT) != 0)
 }
 
+/// Kill-switch (`VESPER_CLEAN_CACHE=0`, default on) for A/B bisecting `CleanCache`.
+#[inline]
+fn clean_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_CLEAN_CACHE").is_none_or(|v| v != "0"))
+}
+
+/// Cached `VESPER_REFRESH_CHECK=1` flag.
+#[inline]
+fn refresh_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_REFRESH_CHECK").is_some_and(|v| v == "1"))
+}
+
 /// Lock-free seqlock cache of the last cleanly refreshed range on a [`Shadow`].
 ///
 /// `seq` is even when stable and odd while a writer holds the CAS spin-lock.
@@ -4106,6 +4120,7 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if self.place.is_some() {
+            list.keep_shadow(self);
             return;
         }
         let len = len.min(self.start + self.len - address);
@@ -4128,7 +4143,8 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if !crate::watch::light()
+        if !clean_cache_on()
+            || !crate::watch::light()
             || self.watched.load(Ordering::Acquire) != GUARDED
             || self.has_pending.load(Ordering::Acquire)
         {
@@ -4137,10 +4153,14 @@ impl Shadow {
         let Some((clean_from, clean_to, g0, g1, _)) = self.clean.read() else {
             return false;
         };
-        g0 != 0
+        let hit = g0 != 0
             && clean_from <= from
             && to <= clean_to
-            && crate::watch::guard_epoch_of(clean_from, clean_to) == Some((g0, g1))
+            && crate::watch::guard_epoch_of(clean_from, clean_to) == Some((g0, g1));
+        if hit && refresh_check_on() {
+            self.refresh_check(from, to);
+        }
+        hit
     }
 
     /// The bytes of the host buffer.
@@ -5152,7 +5172,7 @@ impl Shadow {
         // O(1) lock-free fast path for write-watched shadows when `ask_once` has
         // drained `GetWriteWatch` for `[from, to)` and no 4 MiB bucket overlapping
         // `[from, to)` has a write epoch newer than `clean_write_epoch`.
-        if watched == 1 && !has_pending {
+        if watched == 1 && !has_pending && clean_cache_on() {
             let ask_gen = crate::watch::ask_once_gen();
             if ask_gen != 0
                 && let Some((clean_from, clean_to, _, _, clean_write_epoch)) = self.clean.read()
@@ -5163,6 +5183,9 @@ impl Shadow {
                 && crate::watch::ahead_holds_fast(from, to)
                 && crate::watch::ask_once_gen() == ask_gen
             {
+                if refresh_check_on() {
+                    self.refresh_check(from, to);
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -5200,9 +5223,10 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            // Snapshot guard epoch BEFORE `watch::writes` so any concurrent fault,
-            // `put_beside`, `landed_beside`, or remap during `writes` or `copy_stale`
-            // causes a mismatch and prevents caching stale state.
+            // Snapshot pending and guard epoch BEFORE `watch::writes` so any
+            // concurrent fault, `put_beside`, `landed_beside`, `gpu_writes`, or
+            // remap during `writes` or `copy_stale` prevents caching stale state.
+            let had_pending = self.has_pending.load(Ordering::Acquire);
             let g_before = crate::watch::guard_epoch_of(from, to);
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -5210,7 +5234,7 @@ impl Shadow {
                 let mode = if guarded { GUARDED } else { 1 };
                 self.watched.store(mode, Ordering::Release);
                 let copied = self.copy_stale(from, to, now, &written);
-                if !self.has_pending.load(Ordering::Acquire) {
+                if clean_cache_on() && !had_pending && !self.has_pending.load(Ordering::Acquire) {
                     if mode == GUARDED {
                         if let Some((g0, g1)) = g_before
                             && crate::watch::is_published(from, to)
@@ -5220,8 +5244,13 @@ impl Shadow {
                         } else {
                             self.clean.invalidate();
                         }
-                    } else if mode == 1 {
+                    } else if mode == 1
+                        && !crate::watch::is_known_view(from, to)
+                        && crate::watch::ahead_holds_fast(from, to)
+                    {
                         self.clean.set_watched(from, to, now);
+                    } else {
+                        self.clean.invalidate();
                     }
                 } else {
                     self.clean.invalidate();
@@ -5262,8 +5291,7 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VESPER_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !refresh_check_on() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -6052,6 +6080,7 @@ impl Shadow {
         {
             return 0;
         }
+        self.clean.invalidate();
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -6082,9 +6111,6 @@ impl Shadow {
                 self.note_landing(lo, hi);
             }
             put += merged;
-        }
-        if put > 0 {
-            self.clean.invalidate();
         }
         put
     }
@@ -8484,5 +8510,66 @@ mod track2_tests {
         assert!(s2.in_place());
         assert!(s2.is_clean_guarded(0x3431_0000, PAGE as u64));
         assert!(s2.nothing_new(0x3431_0000, PAGE));
+    }
+
+    #[test]
+    fn resting_view_first_update_never_populates_watched_clean_cache() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        // SAFETY: test-owned mapping and backing buffer cleaned up before returning.
+        unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let title = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize;
+            assert_ne!(title, 0);
+            crate::inplace::title_memory_section(section as usize, PAGE as u64, true);
+            crate::watch::title_memory_remapped(title, PAGE);
+            crate::inplace::title_memory_view(title, PAGE, section as usize, 0);
+
+            // Guard the view first, then trigger a write under a long rest so the
+            // block enters resting state (`VIEWS` set, `PROTECTED` cleared).
+            assert!(crate::watch::writes(title, title + PAGE, true).is_some());
+            let prev_rest = crate::watch::set_rest_for_test(std::time::Duration::from_secs(60));
+            (title as *mut u8).write_volatile(0x77);
+            assert!(!crate::watch::guarded(title, title + PAGE));
+            assert!(crate::watch::is_known_view(title, title + PAGE));
+
+            // Fresh Shadow observes mode == 1 while resting (even if ask_once is active).
+            let mut host_buf = vec![0u8; PAGE];
+            let shadow = Shadow::unbacked(title as u64, host_buf.as_mut_ptr(), PAGE as u64, false);
+            crate::watch::ask_once(&[(title, title + PAGE)]);
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x77);
+            assert_eq!(shadow.watched.load(Ordering::Acquire), 1);
+
+            // CleanCache MUST NOT be populated as either guarded or write-watched!
+            if let Some((_, _, g0, _, write_epoch)) = shadow.clean.read() {
+                assert_eq!(g0, 0, "resting view must not populate guarded CleanCache");
+                assert_eq!(write_epoch, 0, "resting view must not populate watched CleanCache");
+            }
+            assert!(!shadow.nothing_new(title, PAGE));
+
+            // Subsequent write via writing() + CPU write must be copied on next update.
+            crate::watch::writing(title, PAGE);
+            (title as *mut u8).write_volatile(0x88);
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x88);
+
+            crate::watch::ask_once_end();
+            crate::watch::set_rest_for_test(prev_rest);
+            crate::watch::title_memory_unmapping(title, PAGE);
+            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: title as *mut _ });
+            crate::inplace::title_memory_section_gone(section as usize);
+            CloseHandle(section);
+        }
     }
 }

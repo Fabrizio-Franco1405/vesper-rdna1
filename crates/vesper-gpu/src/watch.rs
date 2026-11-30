@@ -2695,6 +2695,17 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
     PROTECTED.any(start / BLOCK, end.div_ceil(BLOCK))
 }
 
+/// Whether any block of `[start, end)` is known to be guarded or `MEM_MAPPED`
+/// view memory ([`PROTECTED`] or [`VIEWS`]).
+#[inline]
+pub(crate) fn is_known_view(start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    PROTECTED.any(first, last) || VIEWS.any(first, last)
+}
+
 /// Whether nothing of `[start, end)` can have been written since an asking
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
@@ -3907,6 +3918,9 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
+    if len > 0 {
+        bump_guard_epoch_blocks(at / BLOCK, last);
+    }
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let g = guards_timed();
         let opened = open(&g, at, at.saturating_add(len));
@@ -4048,6 +4062,8 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     let mode = page_writes();
     let end = at.saturating_add(len);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    bump_guard_epoch_blocks(first, last);
     if pages {
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
@@ -4057,8 +4073,6 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
-    bump_guard_epoch_blocks(first, last);
     if PROTECTED.any(first, last) {
         let guarded = if port_guard() {
             let g = guards_shared();
@@ -4445,12 +4459,20 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let first = at / BLOCK;
     if len != 0 {
         let range_end = at.saturating_add(len).div_ceil(BLOCK);
+        bump_guard_epoch_blocks(first, range_end);
         let gs = guards_shared();
         let any_noted = gs.protected.range(first..range_end).next().is_some()
             || gs.absent.range(first..range_end).next().is_some()
             || gs.foreign.range(first..range_end).next().is_some();
         if !any_noted {
             return;
+        }
+    } else {
+        let alloc_end = allocation_end(at, at);
+        if alloc_end > at {
+            bump_guard_epoch_blocks(first, alloc_end.div_ceil(BLOCK));
+        } else {
+            bump_guard_epoch_block(first);
         }
     }
     let mut g = guards();
@@ -4463,6 +4485,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
     } else {
         allocation_end(at, noted * BLOCK).div_ceil(BLOCK)
     };
+    if len == 0 {
+        bump_guard_epoch_blocks(first, end);
+    }
     if noted >= end {
         return;
     }
@@ -7233,5 +7258,28 @@ mod reservation_tests {
         assert!(max_write_epoch_in(addr_a, addr_b + PAGE).is_some_and(|m| m >= epoch2));
         // > 4 buckets (> 16 MiB) returns None.
         assert_eq!(max_write_epoch_in(addr_a, addr_a + (5 << EPOCH_SHIFT)), None);
+    }
+
+    #[test]
+    fn guard_epoch_bumped_on_writing_plain_written_and_freed() {
+        // SAFETY: test-owned VirtualAlloc block released before returning.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+
+        let e0 = guard_epoch_of(at, at + BLOCK).unwrap();
+        writing(at, BLOCK);
+        let e1 = guard_epoch_of(at, at + BLOCK).unwrap();
+        assert!(e1.0 > e0.0, "writing() must bump GUARD_EPOCH even on unprotected blocks");
+
+        title_memory_written(at, BLOCK, false);
+        let e2 = guard_epoch_of(at, at + BLOCK).unwrap();
+        assert!(e2.0 > e1.0, "title_memory_written(false) must bump GUARD_EPOCH even with mode&4 == 0");
+
+        title_memory_freed(at, BLOCK);
+        let e3 = guard_epoch_of(at, at + BLOCK).unwrap();
+        assert!(e3.0 > e2.0, "title_memory_freed() must bump GUARD_EPOCH even on unnoted blocks");
+
+        // SAFETY: test-owned VirtualAlloc block released before returning.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 }
