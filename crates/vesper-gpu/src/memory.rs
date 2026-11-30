@@ -108,7 +108,22 @@ fn max_pages() -> usize {
 const RETIRE_FRAMES: u64 = 4;
 /// Frames a non-packed page may sit untouched before emergency cold
 /// reclamation in [`Memory::reclaim_for_room`] when `pages.len() >= cap`.
-const COLD_FRAMES: u64 = 3600;
+const COLD_FRAMES: u64 = 600;
+/// Minimum frames between emergency [`Memory::reclaim_for_room`] scans when
+/// reclamation leaves `pages.len() >= cap`.
+const RECLAIM_BACKOFF_FRAMES: u64 = 8;
+
+fn reclaim_cooldown_due(frame: u64, next_frame: u64) -> bool {
+    next_frame == 0 || frame == u64::MAX || frame >= next_frame
+}
+
+fn reclaim_next_allowed(frame: u64, held_after: usize, cap: usize) -> u64 {
+    if frame == u64::MAX {
+        return 0;
+    }
+    let step = if held_after < cap { 1 } else { RECLAIM_BACKOFF_FRAMES };
+    frame.saturating_add(step)
+}
 /// Bit 0 of a 64-bit host GPU VA entry in `SLOT_MEMORY_VAS`: set when `page + 1`
 /// is mapped at `va + PAGE` (contiguous in GPU VA space), letting hardware BVH
 /// traversal send straddling 64-byte nodes directly to hardware.
@@ -213,6 +228,10 @@ struct Memory {
     sweep: usize,
     /// Clock hand for bounded emergency reclamation ([`Memory::reclaim_for_room`]).
     reclaim_hand: usize,
+    /// Earliest frame when [`Memory::reclaim_for_room`] may scan again.
+    reclaim_next_frame: u64,
+    /// Last frame when [`Memory::reclaim_for_room`] emitted an info log.
+    reclaim_log_frame: u64,
     /// Windows of title memory itself ([`Memory::map`]).
     windows: usize,
     /// Packed structures the builder came to: the frame it last did.
@@ -357,6 +376,8 @@ impl Memory {
             order: Vec::new(),
             sweep: 0,
             reclaim_hand: 0,
+            reclaim_next_frame: 0,
+            reclaim_log_frame: 0,
             windows: 0,
             packed: HashMap::new(),
             packed_order: Vec::new(),
@@ -611,22 +632,55 @@ impl Memory {
     }
 
     /// Emergency bounded clock-hand sweep when `pages.len()` reaches `cap`:
-    /// inspects at most `MAX_INSPECT` (2,048) pages per pass, stopping once
-    /// `freed >= MAX_FREE` (512) or `pages.len() <= target`, reclaiming unmapped
-    /// pages first and then cold (`>= COLD_FRAMES`) non-packed pages so a single
-    /// call never stalls scanning all 24,576 pages with `VirtualQuery`.
+    /// first inspects up to `MAX_PACKED_INSPECT` (256) packed structures to
+    /// retire dead streamed-out builders via [`Self::gone`], then inspects at
+    /// most `MAX_INSPECT` (512) held pages, stopping once `freed >= MAX_FREE`
+    /// or `pages.len() <= target`. Reclaims unmapped pages first and then cold
+    /// (`>= COLD_FRAMES`) non-packed pages, backing off for
+    /// [`RECLAIM_BACKOFF_FRAMES`] when still at `cap`.
     fn reclaim_for_room(&mut self, cap: usize) {
-        const MAX_INSPECT: usize = 2048;
+        const MAX_PACKED_INSPECT: usize = 256;
+        const MAX_INSPECT: usize = 512;
         const MAX_FREE: usize = 512;
         self.drain_retiring();
         if self.pages.len() < cap {
             return;
         }
+        if !reclaim_cooldown_due(self.frame, self.reclaim_next_frame) {
+            return;
+        }
         let frame = self.frame;
         let target = cap * 85 / 100;
+        let mut freed = 0usize;
+
+        let packed_limit = self.packed_order.len().min(MAX_PACKED_INSPECT);
+        let mut packed_inspected = 0usize;
+        while packed_inspected < packed_limit
+            && freed < MAX_FREE
+            && self.pages.len() > target
+            && !self.packed_order.is_empty()
+        {
+            if self.packed_sweep >= self.packed_order.len() {
+                self.packed_sweep = 0;
+            }
+            let address = self.packed_order[self.packed_sweep];
+            packed_inspected += 1;
+            if !self.packed.contains_key(&address) {
+                self.packed_order.swap_remove(self.packed_sweep);
+                continue;
+            }
+            if !self.there(address) {
+                let before_len = self.pages.len();
+                self.gone(address);
+                self.packed_order.swap_remove(self.packed_sweep);
+                freed += before_len.saturating_sub(self.pages.len());
+                continue;
+            }
+            self.packed_sweep += 1;
+        }
+
         let mut cold: Vec<(u64, u64)> = Vec::new();
         let mut inspected = 0usize;
-        let mut freed = 0usize;
         let limit = self.order.len().min(MAX_INSPECT);
         while inspected < limit && freed < MAX_FREE && self.pages.len() > target && !self.order.is_empty() {
             if self.reclaim_hand >= self.order.len() {
@@ -662,7 +716,13 @@ impl Memory {
                 freed += 1;
             }
         }
-        if freed > 0 {
+        self.reclaim_next_frame = reclaim_next_allowed(frame, self.pages.len(), cap);
+        if freed > 0
+            && (self.reclaim_log_frame == 0
+                || frame == u64::MAX
+                || frame.saturating_sub(self.reclaim_log_frame) >= 60)
+        {
+            self.reclaim_log_frame = if frame == u64::MAX { 1 } else { frame.max(1) };
             tracing::info!(
                 frame,
                 inspected,
@@ -969,6 +1029,13 @@ impl Memory {
             || !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize)
             || crate::shadow::in_buffer(page * PAGE, PAGE).is_some()
         {
+            return false;
+        }
+        let cap = max_pages().min(MOST);
+        if self.pages.len() >= cap {
+            self.reclaim_for_room(cap);
+        }
+        if self.pages.len() >= cap {
             return false;
         }
         let Some((copy, at)) = self.free.pop() else {
@@ -2034,5 +2101,18 @@ mod tests {
         // Boundary: last page in table (PAGES - 1) handles page + 1 == max_pages cleanly.
         assert_eq!(unsafe { write_va_entry(ptr, PAGES as u64, (PAGES - 1) as u64, base + 30 * PAGE) }, None);
         assert_eq!(read((PAGES - 1) as u64), base + 30 * PAGE);
+    }
+
+    #[test]
+    fn reclaim_cooldown_backs_off_only_when_still_at_cap() {
+        assert!(reclaim_cooldown_due(0, 0));
+        assert!(reclaim_cooldown_due(u64::MAX, 100));
+        assert!(!reclaim_cooldown_due(99, 100));
+        assert!(reclaim_cooldown_due(100, 100));
+
+        assert_eq!(reclaim_next_allowed(100, 200, 256), 101);
+        assert_eq!(reclaim_next_allowed(100, 256, 256), 100 + RECLAIM_BACKOFF_FRAMES);
+        assert_eq!(reclaim_next_allowed(100, 270, 256), 100 + RECLAIM_BACKOFF_FRAMES);
+        assert_eq!(reclaim_next_allowed(u64::MAX, 256, 256), 0);
     }
 }

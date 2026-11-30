@@ -11333,12 +11333,11 @@ impl Host {
             };
             let status = p.swap_chain.Present(0, present_flags);
             showing.next("the frame meter");
-            if status == windows::Win32::Foundation::S_OK
-                || (meter_occluded() && status == windows::Win32::Foundation::DXGI_STATUS_OCCLUDED)
-            {
-                p.panel.frame(p.hwnd.0 as isize, p.meter.line_due());
-            }
+            let line_due = p.meter.line_due();
             let presented = p.meter.record_present(p.hwnd, status);
+            if presented {
+                p.panel.frame(p.hwnd.0 as isize, line_due);
+            }
             showing.end();
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]

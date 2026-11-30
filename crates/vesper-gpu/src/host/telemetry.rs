@@ -13,10 +13,16 @@ use std::time::Instant;
 /// boot logos, loading screens, or menus (which typically submit 3–40 draws).
 const GAMEPLAY_DRAWS_MIN: u64 = 200;
 const GAMEPLAY_STREAK_MIN: u32 = 20;
+/// Consecutive low-draw frames required to treat the session as paused / in a menu.
+pub(crate) const MENU_PAUSE_STREAK_MIN: u32 = 6;
+/// Consecutive high-draw frames required to resume active 3D gameplay after a menu pause.
+const GAMEPLAY_RESUME_STREAK_MIN: u32 = 6;
 
 static LAST_DRAWS_TOTAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static GAMEPLAY_STREAK: AtomicU32 = AtomicU32::new(0);
+static LOW_DRAWS_STREAK: AtomicU32 = AtomicU32::new(0);
 static IN_GAMEPLAY: AtomicBool = AtomicBool::new(false);
+static GAMEPLAY_ACTIVE_NOW: AtomicBool = AtomicBool::new(false);
 static GAMEPLAY_START: OnceLock<Instant> = OnceLock::new();
 
 #[inline]
@@ -48,8 +54,38 @@ fn step_gameplay_detector(
 }
 
 #[inline]
+fn step_active_gameplay(delta: u64, active_now: &AtomicBool, resume_streak: &AtomicU32, low_streak: &AtomicU32) {
+    if active_now.load(Ordering::Acquire) {
+        if delta < GAMEPLAY_DRAWS_MIN {
+            if low_streak.fetch_add(1, Ordering::AcqRel) + 1 >= MENU_PAUSE_STREAK_MIN {
+                active_now.store(false, Ordering::Release);
+                resume_streak.store(0, Ordering::Release);
+            }
+        } else {
+            low_streak.store(0, Ordering::Release);
+        }
+    } else if delta >= GAMEPLAY_DRAWS_MIN {
+        if resume_streak.fetch_add(1, Ordering::AcqRel) + 1 >= GAMEPLAY_RESUME_STREAK_MIN {
+            active_now.store(true, Ordering::Release);
+            low_streak.store(0, Ordering::Release);
+        }
+    } else {
+        resume_streak.store(0, Ordering::Release);
+    }
+}
+
+#[inline]
 fn observe_gameplay_draws(draws_total: u64) {
     if IN_GAMEPLAY.load(Ordering::Acquire) {
+        let prev = LAST_DRAWS_TOTAL.swap(draws_total, Ordering::AcqRel);
+        if prev != u64::MAX {
+            step_active_gameplay(
+                draws_total.saturating_sub(prev),
+                &GAMEPLAY_ACTIVE_NOW,
+                &GAMEPLAY_STREAK,
+                &LOW_DRAWS_STREAK,
+            );
+        }
         return;
     }
     let now = Instant::now();
@@ -61,6 +97,9 @@ fn observe_gameplay_draws(draws_total: u64) {
         &IN_GAMEPLAY,
         &GAMEPLAY_START,
     ) {
+        GAMEPLAY_ACTIVE_NOW.store(true, Ordering::Release);
+        LOW_DRAWS_STREAK.store(0, Ordering::Release);
+        GAMEPLAY_STREAK.store(0, Ordering::Release);
         tracing::info!(
             streak = GAMEPLAY_STREAK_MIN,
             min_draws = GAMEPLAY_DRAWS_MIN,
@@ -73,6 +112,13 @@ fn observe_gameplay_draws(draws_total: u64) {
 #[inline]
 pub fn in_gameplay() -> bool {
     IN_GAMEPLAY.load(Ordering::Acquire)
+}
+
+/// Whether 3D gameplay is currently active (true once [`in_gameplay`] latches,
+/// pausing during in-game / escape menus and resuming when 3D draws return).
+#[inline]
+pub(crate) fn in_active_gameplay() -> bool {
+    GAMEPLAY_ACTIVE_NOW.load(Ordering::Acquire)
 }
 
 /// Milliseconds elapsed since 3D gameplay began, or `None` while still in boot/menus.
@@ -526,5 +572,70 @@ mod tests {
         // Subsequent high-draw frames do not re-trigger transition.
         total += 5000;
         assert!(!step_gameplay_detector(total, t0, &last, &streak, &active, &started));
+    }
+
+    #[test]
+    fn active_gameplay_pauses_in_menus_and_tolerates_isolated_zero_draw_frames() {
+        let last = AtomicU64::new(u64::MAX);
+        let streak = AtomicU32::new(0);
+        let low = AtomicU32::new(0);
+        let in_gp = AtomicBool::new(false);
+        let active_now = AtomicBool::new(false);
+        let started = OnceLock::new();
+        let t0 = Instant::now();
+        let mut total = 0u64;
+
+        let step = |draws: u64, total: &mut u64| {
+            *total += draws;
+            if !in_gp.load(Ordering::Acquire) {
+                if step_gameplay_detector(*total, t0, &last, &streak, &in_gp, &started) {
+                    active_now.store(true, Ordering::Release);
+                    low.store(0, Ordering::Release);
+                    streak.store(0, Ordering::Release);
+                }
+            } else {
+                let prev = last.swap(*total, Ordering::AcqRel);
+                if prev != u64::MAX {
+                    step_active_gameplay(total.saturating_sub(prev), &active_now, &streak, &low);
+                }
+            }
+        };
+
+        // Boot menus keep both flags false.
+        for _ in 0..10 {
+            step(10, &mut total);
+            assert!(!active_now.load(Ordering::Acquire));
+        }
+
+        // 20 frames >= 200 draws latch both flags.
+        for _ in 0..GAMEPLAY_STREAK_MIN {
+            step(1000, &mut total);
+        }
+        assert!(in_gp.load(Ordering::Acquire));
+        assert!(active_now.load(Ordering::Acquire));
+
+        // 1-2 isolated 0-draw frames keep active_now = true (sawtooth tolerance).
+        step(0, &mut total);
+        step(0, &mut total);
+        assert!(active_now.load(Ordering::Acquire));
+        step(8000, &mut total);
+        assert!(active_now.load(Ordering::Acquire));
+
+        // 6 consecutive low-draw frames (escape menu) pause active_now while keeping in_gp true.
+        for _ in 0..(MENU_PAUSE_STREAK_MIN - 1) {
+            step(84, &mut total);
+            assert!(active_now.load(Ordering::Acquire));
+        }
+        step(84, &mut total);
+        assert!(in_gp.load(Ordering::Acquire));
+        assert!(!active_now.load(Ordering::Acquire));
+
+        // 6 consecutive >= 200 draw frames resume active_now.
+        for _ in 0..(GAMEPLAY_RESUME_STREAK_MIN - 1) {
+            step(5000, &mut total);
+            assert!(!active_now.load(Ordering::Acquire));
+        }
+        step(5000, &mut total);
+        assert!(active_now.load(Ordering::Acquire));
     }
 }

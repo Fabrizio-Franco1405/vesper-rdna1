@@ -775,6 +775,7 @@ pub(super) struct Panel {
     snap: Option<Snapshot>,
     settings: HudSettings,
     menu: MenuState,
+    was_active_gameplay: bool,
     hud_dirty: bool,
     menu_dirty: bool,
     hud_buffers: Option<Buffers>,
@@ -799,6 +800,7 @@ impl Panel {
             snap: None,
             settings: HudSettings::default(),
             menu: MenuState::new(),
+            was_active_gameplay: false,
             hud_dirty: false,
             menu_dirty: false,
             hud_buffers: None,
@@ -831,6 +833,28 @@ impl Panel {
         }
 
         let now = Instant::now();
+        let active = super::telemetry::in_active_gameplay();
+        if !active {
+            if self.was_active_gameplay {
+                let trim = (super::telemetry::MENU_PAUSE_STREAK_MIN as usize)
+                    .saturating_sub(1)
+                    .min(self.history.len());
+                self.history.truncate(self.history.len() - trim);
+                self.hud_dirty = true;
+            }
+            self.was_active_gameplay = false;
+            (self.since, self.last, self.frames, self.worst, self.before) =
+                (now, now, 0, 0.0, Counters::now());
+            return;
+        }
+        if !self.was_active_gameplay {
+            self.was_active_gameplay = true;
+            (self.since, self.last, self.frames, self.worst, self.before) =
+                (now, now, 0, 0.0, Counters::now());
+            self.cpu.sample();
+            return;
+        }
+
         let dt_ms = (now - self.last).as_secs_f64() * 1e3;
         if self.frames == 0 && now - self.last > 4 * EVERY {
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());

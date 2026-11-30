@@ -2537,6 +2537,21 @@ fn encode_pressure_backoff(until_ms: u64, idle_ms: u64) -> u64 {
 }
 
 #[cfg(windows)]
+fn room_deadlock_eviction(budget: u64, used: u64, room_pct: u64, (ms, evict): (u64, u64)) -> (u64, u64) {
+    if budget == 0 {
+        return (ms, evict);
+    }
+    let stop_line = budget / 100 * room_pct;
+    if used >= stop_line {
+        let target = budget / 100 * room_pct.saturating_sub(2);
+        let needed = used.saturating_sub(target).max(64 << 20);
+        let next_evict = if evict == u64::MAX { needed } else { evict.max(needed) };
+        (ms.min(2_500), next_evict)
+    } else {
+        (ms, evict)
+    }
+}
+
 fn skip_empty_pressure_sweep(state: u64, now_ms: u64, idle_ms: u64) -> bool {
     if state == 0 {
         return false;
@@ -2576,22 +2591,11 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            let (ms, evict) = crate::host::vram_keep(budget, used);
-            // Break the 80%-admission / 82%-eviction dead zone: once `room()`
-            // stops admitting textures at `room_percent()`, begin gentle
-            // 5s-idle eviction down to `(room_percent() - 2)%` so the queue
-            // never stalls indefinitely between `room_percent()` and 82%.
-            if evict == u64::MAX && budget > 0 {
-                let stop_line = budget / 100 * room_percent();
-                if used >= stop_line {
-                    let target = budget / 100 * room_percent().saturating_sub(2);
-                    (5_000, used.saturating_sub(target).max(64 << 20))
-                } else {
-                    (ms, evict)
-                }
-            } else {
-                (ms, evict)
-            }
+            // Break the admission/eviction dead zone: whenever `used` crosses
+            // `room_percent()`, tighten the idle sweep to <= 2.5 s and ensure
+            // at least `(room_percent() - 2)%` (min 64 MiB) of headroom is
+            // reclaimed so the streamed texture queue never stalls indefinitely.
+            room_deadlock_eviction(budget, used, room_percent(), crate::host::vram_keep(budget, used))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -5459,6 +5463,27 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!skip_empty_pressure_sweep(state, 1_500, 1_500));
         assert!(!skip_empty_pressure_sweep(state, 3_000, 5_000));
         assert!(!skip_empty_pressure_sweep(0, 1_500, 5_000));
+
+        // Below stop_line keeps vram_keep result unchanged; at/above stop_line clamps
+        // idle timeout to <= 2500 ms and requests at least 64 MiB down to (pct - 2)%.
+        const MIB: u64 = 1 << 20;
+        let budget = 10_000 * MIB;
+        assert_eq!(
+            room_deadlock_eviction(budget, 8_400 * MIB, 85, (5_000, 300 * MIB)),
+            (5_000, 300 * MIB)
+        );
+        assert_eq!(
+            room_deadlock_eviction(budget, 8_500 * MIB, 85, (5_000, u64::MAX)),
+            (2_500, 200 * MIB)
+        );
+        assert_eq!(
+            room_deadlock_eviction(budget, 8_500 * MIB, 85, (5_000, 100 * MIB)),
+            (2_500, 200 * MIB)
+        );
+        assert_eq!(
+            room_deadlock_eviction(budget, 9_500 * MIB, 85, (1_500, 1_700 * MIB)),
+            (1_500, 1_700 * MIB)
+        );
     }
 
     /// A placed texture viewed from a later level has a host copy of that
