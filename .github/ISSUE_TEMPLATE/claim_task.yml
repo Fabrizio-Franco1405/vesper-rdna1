@@ -11,8 +11,8 @@ body:
     id: task_id
     attributes:
       label: Roadmap Task ID
-      description: Must match an Open ID in ROADMAP.md (e.g., VSP-17 through VSP-23)
-      placeholder: "VSP-17"
+      description: Use an open implementation task from ROADMAP.md. Hardware test reports do not need a claim.
+      placeholder: "VSP-XX"
     validations:
       required: true
   - type: textarea

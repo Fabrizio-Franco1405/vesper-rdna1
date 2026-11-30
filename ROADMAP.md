@@ -9,7 +9,7 @@
 ## How Contributors Can Help Today
 
 1. **Submit Driving Telemetry & Benchmarks (#1 Priority):** Download the latest release or build `main`, pre-warm shaders & pipelines in **`VesperLauncher.exe`** (**Warm Cache** tab), run **Benchmark** (7-scene suite) or **Play** (**1440p Native · HW RT**), and open a **[Telemetry & Benchmark Report](.github/ISSUE_TEMPLATE/telemetry_report.yml)** with `summary.txt` + `vesper_report_<run>.zip`.
-2. **Claim an Open Task (`VSP-17` – `VSP-23`):** Open a **[Task Claim](.github/ISSUE_TEMPLATE/claim_task.yml)** issue before coding, stay strictly inside its `Primary Files (Scope Lock)`, and avoid the **Maintainer Active Queue** below.
+2. **Test on hardware we don't have:** [#14](https://github.com/monte-alt/vesper/issues/14) needs Series X driving runs on GeForce RTX, Intel Arc and RDNA 2/3. Include the build, driver and resolved preset. Anyone with one of these cards can contribute a run without opening a task claim.
 3. **Independent Peer Review:** Audit open PRs against our [6-Point Peer Review Rubric](CONTRIBUTING.md#3-the-3-independent-peer-review-gate). **3 independent `APPROVED` reviews** are required before maintainer review (`@monte-alt`).
 
 ### Claiming Rules (Prevents Merge Conflicts)
@@ -31,20 +31,21 @@
 
 ---
 
-## Curated Claimable Tasks (`VSP-03`, `VSP-17` – `VSP-23`)
+## Community tasks
 
-Only high-value, non-conflicting work worth doing right now is open for community claims:
+| Task | Where help is useful |
+|---|---|
+| **VSP-21 · Cross-hardware testing** ([#14](https://github.com/monte-alt/vesper/issues/14)) | Collect a warmed Series X native 1440p HW RT baseline on RTX, Arc or RDNA 2/3. Compare one setting at a time on the same route. Record p50, p99, frames over 100 ms and any visual errors. A preset change needs a repeatable result on the affected card. |
+| **VSP-03 · Split lazy memory sections** ([claim #4](https://github.com/monte-alt/vesper/issues/4), [PR #17](https://github.com/monte-alt/vesper/pull/17)) | Claimed. Independent testers can replay the same drive on current main with the patch applied, using the same binary for both settings. Reverse the order of the 0 and 64 MiB runs. Scope is `crates/vesper-hle/src/modules/xmem.rs`. |
+| **VSP-17 · Convolution audio** ([claim #21](https://github.com/monte-alt/vesper/issues/21), [PR #23](https://github.com/monte-alt/vesper/pull/23)) | Claimed. Verify a previously silent caller on the same scene before and after the patch. Scope is `crates/vesper-hle/src/modules/dsp.rs`. |
+| **VSP-19 · Descriptor memory growth** ([claim #24](https://github.com/monte-alt/vesper/issues/24), [PR #25](https://github.com/monte-alt/vesper/pull/25)) | Claimed. Check that long-lived descriptors still resolve after idle eviction and slot reuse. Compare table growth on drives of equal duration. Scope is `crates/vesper-gpu/src/descriptor.rs`. |
 
-| ID | Priority | Track | Task | Primary Files (Scope Lock) | Acceptance Criteria | Status |
-|---|---|---|---|---|---|---|
-| **`VSP-03`** | **P0** | Memory (`xmem`) | **Split large lazy title-memory sections** | `crates/vesper-hle/src/modules/xmem.rs` | Split oversized lazy title-memory sections cleanly so commit/mapping granularity improves without breaking section-view coherency or `xmem` tests. | **Claimed (`#4`)** |
-| **`VSP-17`** | **P1** | Audio DSP | **Audio DSP host-side convolution for phone/TV/underwater voices** | `crates/vesper-hle/src/modules/dsp.rs` | Implement clean host-side convolution/filtering for console DSP voice paths (phone, TV, underwater) with unit test coverage and zero audio-thread stalls. | **Open** |
-| **`VSP-18`** | **P1** | Memory (`xmem`) *(after `#4`)* | **Discard dead streaming-pool pages (`MEM_RESET` + `VirtualUnlock` in 4 MiB chunks) from lasting section views** | `crates/vesper-hle/src/modules/xmem.rs` | Sequenced after `#4`: safely reclaim dead streaming-pool pages from lasting section views in `4 MiB` chunks via `MEM_RESET` + `VirtualUnlock` without read/write faults or pop-in. | **Open *(after `#4`)*** |
-| **`VSP-19`** | **P1** | GPU Descriptors | **Placed-view table (`Views`) idle eviction & shape cap to bound memory growth** | `crates/vesper-gpu/src/descriptor.rs` | Evict idle entries and enforce a shape cap on the placed-view `Views` table to bound long-session memory growth without invalidating active descriptors. | **Open** |
-| **`VSP-20`** | **P1** | Shaders / UX | **Shader/pipeline cache-key mismatch diagnostics & warmup UX** | `apps/vesper/src/translate.rs`, `apps/vesper/src/warm.rs` | Surface clear diagnostics when cached shader/pipeline keys miss at runtime vs. `warm` / `translate`, and tighten `[5]` warmup progress/error reporting. | **Open** |
-| **`VSP-21`** | **P2** | Multi-Vendor Presets | **Calibrated `VESPER_PRESET` hardware profiles for NVIDIA RTX, AMD RDNA 2–3, and Intel Arc** | `crates/vesper-gpu/src/host/config.rs` | Add probed `VESPER_PRESET` profiles for NVIDIA RTX, AMD RDNA 2–3, and Intel Arc backed by real driving telemetry (`telemetry/runs/<run>/summary.txt`) and unit tests. | **Open** |
-| **`VSP-22`** | **P2** | Frame Pacing | **Non-quantizing 30 FPS frame pacer to prevent 33/66 ms tick oscillation** | `crates/vesper-gpu/src/dxgi.rs` | Replace quantized wait behavior with smooth 30 FPS (`33.3 ms`) pacing that avoids `33 ms` / `66 ms` cadence oscillation while keeping `ALLOW_TEARING` / swapchain safety intact. | **Open** |
-| **`VSP-23`** | **P3** | Series S (Best-Effort) | **Series S best-effort stability & budget tuning** | `crates/vesper-gpu/src/console.rs`, `scripts/launch.cmd` | Improve Series S (`[3]` / `[4]`) memory budget stability and defaults without altering Series X (`[1]` / `[2]`) behavior. | **Open** |
+### Deferred tasks
+
+- **VSP-18 · Streaming-pool discard.** Revisit after #17 if a trace still shows these pages consuming the working set. Verify their contents can be discarded safely across later remaps.
+- **VSP-20 · Warmup diagnostics.** Revisit if a warmed profile on the current launcher reproducibly misses its cache. Black-screen reports belong in #2.
+- **VSP-22 · Frame pacer.** Revisit once a repeatable drive sustains the 33.3 ms budget and still shows alternating 33/66 ms frames.
+- **VSP-23 · Series S tuning.** Series S is best-effort while native Series X 1440p is the priority. Specific regressions can still be reported.
 
 ---
 
