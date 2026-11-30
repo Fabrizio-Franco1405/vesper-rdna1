@@ -414,8 +414,9 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 // Physical pages: on the console, 64 KiB frames a title maps into its own
 // reservations, at more than one address if it likes. Here each allocation
-// is a pagefile-backed section, its pages are 64 KiB slices of it, and a
-// mapping is a view of consecutive slices in place of a host placeholder.
+// is a pagefile-backed section (a large one several, `section_pages_most`),
+// its pages are 64 KiB slices of it, and a mapping is a view of consecutive
+// slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
 
@@ -809,6 +810,97 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Most pages of a section that is committed lazily (`VESPER_SECTION_MB`, 64
+/// unless set; 0: an allocation is one section, whatever its size).
+///
+/// The host keeps the views of a section in one list under one lock. When it
+/// moves pages about to put large ones together again, it walks that list for
+/// each shared page it takes, and whoever maps or unmaps a view of the section
+/// waits: 1 to 4 ms a page with a pool's views, a hundred thousand of one page
+/// each, all of one section. In one profile the title's thread that copies
+/// page mappings waited for that walk 225 times, 342 of 367 ms without a
+/// frame. A section of 64 MB has some thousand views at most.
+fn section_pages_most() -> usize {
+    static MOST: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VESPER_SECTION_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .saturating_mul(MIB / PAGE)
+    });
+    *MOST
+}
+
+/// How many pages each section of an allocation of `n` has, in order.
+///
+/// A section committed whole can be opened as a host heap, and a buffer placed
+/// there has to lie in one: it is never cut.
+fn section_lengths(n: usize, whole_committed: bool, most: usize) -> Vec<usize> {
+    if whole_committed || most == 0 || n <= most {
+        return vec![n];
+    }
+    let mut lengths = vec![most; n / most];
+    if !n.is_multiple_of(most) {
+        lengths.push(n % most);
+    }
+    lengths
+}
+
+/// A pagefile-backed section of `pages` pages; null if the host has none.
+fn make_section(pages: usize, whole_committed: bool) -> HANDLE {
+    let size = (pages * PAGE) as u64;
+    // SAFETY: plain section creation.
+    unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | if whole_committed { SEC_COMMIT } else { SEC_RESERVE },
+            (size >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    }
+}
+
+/// The sections of an allocation of `size` bytes, in order: handle, pages,
+/// whether committed whole. `None` (with the host's last error): not all of
+/// them could be made, and none is left.
+///
+/// Upfront `SEC_COMMIT` is used only under Wine, for 32-bit graphics heaps
+/// (`ADDRESS_32BIT`), or for sections small enough to be opened in place
+/// (`<= VESPER_INPLACE_HOT_MB` in mode 1 / `<= 1 GiB` in mode 2); huge
+/// multi-GiB 64-bit pools stay lazy `SEC_RESERVE` and commit pages on map or
+/// write (`commit_shown` / `window`).
+fn make_sections(flags: u64, size: usize) -> Option<Vec<(HANDLE, usize, bool)>> {
+    let n = size / PAGE;
+    if section_commit_upfront(flags, size) {
+        let handle = make_section(n, true);
+        if !handle.is_null() {
+            return Some(vec![(handle, n, true)]);
+        }
+        if on_wine() {
+            return None;
+        }
+        // Lazy `SEC_RESERVE` if the system commit limit refused upfront commit.
+    }
+    let mut made: Vec<(HANDLE, usize, bool)> = Vec::new();
+    for pages in section_lengths(n, false, section_pages_most()) {
+        let handle = make_section(pages, false);
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            for (handle, ..) in made {
+                // SAFETY: made above, nothing else has it.
+                unsafe { CloseHandle(handle) };
+            }
+            // SAFETY: a plain call; closing may have changed the last error.
+            unsafe { windows_sys::Win32::Foundation::SetLastError(error.raw_os_error().unwrap_or(0) as u32) };
+            return None;
+        }
+        made.push((handle, pages, false));
+    }
+    Some(made)
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -823,65 +915,45 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes. Upfront `SEC_COMMIT` is used
-    // only under Wine, for 32-bit graphics heaps (`ADDRESS_32BIT`), or for
-    // sections small enough to be opened in place (`<= VESPER_INPLACE_HOT_MB`
-    // in mode 1 / `<= 1 GiB` in mode 2); huge multi-GiB 64-bit pools stay lazy
-    // `SEC_RESERVE` and commit pages on map/write (`commit_shown` / `window`).
-    let mut whole_committed = section_commit_upfront(flags, size);
-    // SAFETY: plain section creation.
-    let mut handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            PAGE_READWRITE | if whole_committed { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() && whole_committed && !on_wine() {
-        // Fall back to lazy `SEC_RESERVE` if the system commit limit refused upfront commit.
-        whole_committed = false;
-        // SAFETY: plain section creation fallback.
-        handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | SEC_RESERVE,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        };
-    }
-    if handle.is_null() {
+    let Some(sections) = make_sections(flags, size) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
+    };
+    if sections.len() > 1 {
+        tracing::info!(
+            mb = size / MIB,
+            sections = sections.len(),
+            "title pages in several sections, so that none has too many views (VESPER_SECTION_MB)"
+        );
     }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
-        whole_committed,
+        sections = sections.len(),
+        whole_committed = sections[0].2,
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap via `OpenExistingHeapFromFileMapping`.
-    vesper_gpu::title_memory_section(handle as usize, size as u64, whole_committed);
     let first = NEXT_PAGE.fetch_add(n * FRAMES, Ordering::Relaxed);
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        first_page: first,
-        whole_committed,
-        xmem_flags: flags as u32,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
-    pages_insert_section(first, n, &section);
+    let mut first_page = first;
+    for (handle, pages, whole_committed) in sections {
+        // For the GPU side's in-place census: only a committed section can be
+        // opened as a host heap via `OpenExistingHeapFromFileMapping`.
+        vesper_gpu::title_memory_section(handle as usize, (pages * PAGE) as u64, whole_committed);
+        let section = Arc::new(Section {
+            handle,
+            pages,
+            first_page,
+            whole_committed,
+            xmem_flags: flags as u32,
+            window: std::sync::OnceLock::new(),
+            committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        });
+        pages_insert_section(first_page, pages, &section);
+        first_page += pages * FRAMES;
+    }
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -3408,6 +3480,66 @@ mod tests {
         );
         assert_eq!(given, n);
         pages
+    }
+
+    #[test]
+    fn a_large_lazy_allocation_is_cut_into_sections_and_a_committed_one_is_not() {
+        assert_eq!(section_lengths(5, false, 2), vec![2, 2, 1]);
+        assert_eq!(section_lengths(4, false, 2), vec![2, 2]);
+        assert_eq!(section_lengths(2, false, 2), vec![2]);
+        assert_eq!(section_lengths(1, false, 2), vec![1]);
+        // Opened as one host heap, or asked to stay whole.
+        assert_eq!(section_lengths(5, true, 2), vec![5]);
+        assert_eq!(section_lengths(5, false, 0), vec![5]);
+    }
+
+    /// The host walks all views of a section under its lock, so no section of
+    /// a large pool may have them all. What the title sees stays the same.
+    #[test]
+    fn pages_of_a_large_pool_lie_in_many_sections_and_map_across_them() {
+        let most = section_pages_most();
+        // More than is committed upfront: lazy.
+        let n = hot_commit_limit_bytes().max(1 << 30) / PAGE + most + 3;
+        let pages = allocate(n);
+        assert!(pages.windows(2).all(|w| w[1] == w[0] + FRAMES), "numbers follow on as before");
+        let slices = pages_get(&pages);
+        let mut held: HashMap<usize, usize> = HashMap::new();
+        for (slice, &page) in slices.iter().zip(&pages) {
+            let slice = slice.as_ref().expect("known page");
+            assert_eq!(slice.section.first_page + slice.index * FRAMES, page);
+            assert!(slice.index < slice.section.pages);
+            *held.entry(Arc::as_ptr(&slice.section) as usize).or_default() += 1;
+        }
+        assert!(held.values().all(|&pages| pages <= most), "{:?}", held.values().max());
+        assert_eq!(held.values().sum::<usize>(), n);
+        drop(slices);
+
+        // Four pages, two on each side of a cut, at two places.
+        let across = &pages[most - 2..most + 2];
+        let reserve =
+            || XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 4, across.as_ptr()), a);
+        assert!(map_aliases(&[(b as u64, a as u64, 4 * PAGE as u64)]));
+        for (k, &page) in across.iter().enumerate() {
+            let value = 0x100 + k as u64;
+            // SAFETY: mapped read-write at both.
+            unsafe {
+                a.wrapping_byte_add(k * PAGE).cast::<u64>().write(value);
+                assert_eq!(b.wrapping_byte_add(k * PAGE).cast::<u64>().read(), value);
+            }
+            assert_eq!(page_bytes(page)[..8], value.to_le_bytes());
+        }
+        assert_eq!(
+            runs(across, 0, 4 * PAGE).map(|r| r.iter().map(|&(_, n)| n).collect::<Vec<_>>()),
+            Some(vec![2, 2])
+        );
+        for at in [a, b] {
+            assert_eq!(XMemMapPhysicalPages(at, 4, std::ptr::null()), at);
+        }
+        assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
+        assert!(page_get(pages[0]).is_none() && page_get(pages[n - 1]).is_none());
     }
 
     /// The bytes of one page, through a view of our own.
