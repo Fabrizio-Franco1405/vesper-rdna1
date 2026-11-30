@@ -174,6 +174,7 @@ impl Notes {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let shard = shard_of(page);
         self.max_epoch[shard].fetch_max(now, std::sync::atomic::Ordering::Release);
+        note_write_epoch_page(page, now);
         self.shard_mut(page).note(page, parts, now)
     }
 
@@ -308,6 +309,7 @@ impl Held<'_> {
         let shard = shard_of(page);
         let at = self.place(page);
         self.max_epoch[shard].fetch_max(now, std::sync::atomic::Ordering::Release);
+        note_write_epoch_page(page, now);
         self.write[at].note(page, parts, now)
     }
 
@@ -348,6 +350,99 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
 /// Numbers the askings; 0 is "never". Counted up with the journal held
 /// (shared will do: what notes an answer holds it alone).
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of 4 MiB epoch buckets (`1024 * 8 bytes = 8 KiB`, fits in L1 cache).
+/// Each bucket spans 64 blocks of 64 KiB (`1 << 22` bytes = 4 MiB).
+const EPOCH_BUCKETS: usize = 1024;
+const EPOCH_SHIFT: u32 = 22;
+const EPOCH_MASK: usize = EPOCH_BUCKETS - 1;
+
+/// Per-4 MiB-bucket guard epoch counter. Starts at `1` so `0` is reserved as
+/// "uncached/invalid". Bumped on every path that clears `PUBLISHED`, sets
+/// `BESIDE`, or notes a write to a guarded block (`unguard`, `open_given`,
+/// `put_beside`, `landed_beside`, `wrote`, `title_memory_*`, `look_at_holes`,
+/// `kernel_writing`, `publish` `BESIDE` race).
+static GUARD_EPOCH: [std::sync::atomic::AtomicU64; EPOCH_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; EPOCH_BUCKETS];
+
+/// Per-4 MiB-bucket maximum journal write epoch (`0`: never written).
+/// Updated in [`Notes::note`] and [`Held::note`] (`page` is in 64 KiB `PAGE`
+/// units, so `(page >> 6) & 1023 == ((page * PAGE) >> 22) & 1023`).
+static WRITE_EPOCH: [std::sync::atomic::AtomicU64; EPOCH_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; EPOCH_BUCKETS];
+
+#[inline]
+fn bump_guard_epoch_block(block: usize) {
+    GUARD_EPOCH[(block >> 6) & EPOCH_MASK].fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn bump_guard_epoch_blocks(first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let b0 = first >> 6;
+    let b1 = (last - 1) >> 6;
+    if b1 - b0 >= EPOCH_BUCKETS {
+        for slot in &GUARD_EPOCH {
+            slot.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    } else {
+        for b in b0..=b1 {
+            GUARD_EPOCH[b & EPOCH_MASK].fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+fn note_write_epoch_page(page: usize, now: u64) {
+    WRITE_EPOCH[(page >> 6) & EPOCH_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
+}
+
+/// Snapshot of the guard epoch(s) covering byte range `[from, to)`:
+/// - Fits in 1 bucket (<= 4 MiB aligned): `Some((e0, 0))`
+/// - Spans 2 adjacent buckets (<= 8 MiB): `Some((e0, e1))`
+/// - Empty or > 2 buckets: `None`
+///
+/// Every returned `e0` (and `e1` when 2 buckets) is `>= 1`.
+#[inline]
+pub(crate) fn guard_epoch_of(from: usize, to: usize) -> Option<(u64, u64)> {
+    if from >= to {
+        return None;
+    }
+    let p0 = from >> EPOCH_SHIFT;
+    let p1 = (to - 1) >> EPOCH_SHIFT;
+    let span = p1 - p0;
+    if span == 0 {
+        let e0 = GUARD_EPOCH[p0 & EPOCH_MASK].load(std::sync::atomic::Ordering::Acquire).max(1);
+        Some((e0, 0))
+    } else if span == 1 {
+        let e0 = GUARD_EPOCH[p0 & EPOCH_MASK].load(std::sync::atomic::Ordering::Acquire).max(1);
+        let e1 = GUARD_EPOCH[p1 & EPOCH_MASK].load(std::sync::atomic::Ordering::Acquire).max(1);
+        Some((e0, e1))
+    } else {
+        None
+    }
+}
+
+/// Maximum journal write epoch across the 4 MiB bucket(s) covering byte range
+/// `[from, to)`, when the range spans at most 4 buckets (`<= 16 MiB`).
+#[inline]
+pub(crate) fn max_write_epoch_in(from: usize, to: usize) -> Option<u64> {
+    if from >= to {
+        return Some(0);
+    }
+    let p0 = from >> EPOCH_SHIFT;
+    let p1 = (to - 1) >> EPOCH_SHIFT;
+    if p1 - p0 >= 4 {
+        return None;
+    }
+    let mut max = 0u64;
+    for p in p0..=p1 {
+        max = max.max(WRITE_EPOCH[p & EPOCH_MASK].load(std::sync::atomic::Ordering::Acquire));
+    }
+    Some(max)
+}
 
 fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
@@ -411,6 +506,102 @@ struct Ahead {
     most: Vec<usize>,
 }
 
+/// Lock-free seqlock mirror of [`Journal::ahead`] for O(1)/O(log N)
+/// `ahead_holds_fast` checks without locking [`JOURNAL`]. Only mutated while
+/// holding `JOURNAL` exclusively (`journal_mut()`).
+const AHEAD_FAST_MAX: usize = 64;
+
+struct AheadFast {
+    /// Even = stable, odd = writer updating under `journal_mut()`.
+    seq: std::sync::atomic::AtomicU64,
+    /// Number of entries in `ranges`/`most`; `usize::MAX` means overflow (> 64
+    /// ranges), so readers fall back to `journal().ahead.holds`.
+    len: std::sync::atomic::AtomicUsize,
+    ranges: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); AHEAD_FAST_MAX],
+    most: [std::sync::atomic::AtomicUsize; AHEAD_FAST_MAX],
+}
+
+static AHEAD_FAST: AheadFast = AheadFast {
+    seq: std::sync::atomic::AtomicU64::new(0),
+    len: std::sync::atomic::AtomicUsize::new(0),
+    ranges: [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; AHEAD_FAST_MAX],
+    most: [const { std::sync::atomic::AtomicUsize::new(0) }; AHEAD_FAST_MAX],
+};
+
+impl AheadFast {
+    fn publish(&self, ranges: &[(usize, usize)], most: &[usize]) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+        self.seq.fetch_add(1, AcqRel);
+        if ranges.len() <= AHEAD_FAST_MAX {
+            for (i, (&(a, b), &m)) in ranges.iter().zip(most.iter()).enumerate() {
+                self.ranges[i].0.store(a, Relaxed);
+                self.ranges[i].1.store(b, Relaxed);
+                self.most[i].store(m, Relaxed);
+            }
+            self.len.store(ranges.len(), Relaxed);
+        } else {
+            self.len.store(usize::MAX, Relaxed);
+        }
+        self.seq.fetch_add(1, Release);
+    }
+
+    fn clear(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+        self.seq.fetch_add(1, AcqRel);
+        self.len.store(0, Relaxed);
+        self.seq.fetch_add(1, Release);
+    }
+
+    /// Lock-free check of whether `Ahead` holds `[first, last)` pages.
+    /// Returns `None` if a writer is updating or the mirror overflowed (caller
+    /// falls back to `journal().ahead.holds`).
+    #[inline]
+    fn try_holds(&self, first: usize, last: usize) -> Option<bool> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let len = self.len.load(Relaxed);
+        if len > AHEAD_FAST_MAX {
+            return None;
+        }
+        let found = if len == 0 {
+            false
+        } else {
+            // Binary search for first index where `ranges[idx].0 > first`.
+            let (mut lo, mut hi) = (0usize, len);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.ranges[mid].0.load(Relaxed) <= first {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo > 0 && self.most[lo - 1].load(Relaxed) >= last
+        };
+        std::sync::atomic::fence(Acquire);
+        let s2 = self.seq.load(Relaxed);
+        (s1 == s2).then_some(found)
+    }
+}
+
+/// Lock-free check of whether the standing `ahead` asking covers byte range
+/// `[from, to)`, falling back to `journal().ahead.holds` only on concurrent
+/// mutation or > 64 ranges.
+#[inline]
+pub(crate) fn ahead_holds_fast(from: usize, to: usize) -> bool {
+    if from >= to {
+        return true;
+    }
+    let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+    if let Some(holds) = AHEAD_FAST.try_holds(first, last) {
+        return holds;
+    }
+    journal().ahead.holds(first, last)
+}
+
 impl Ahead {
     const fn new() -> Ahead {
         Ahead { ranges: Vec::new(), most: Vec::new() }
@@ -427,14 +618,29 @@ impl Ahead {
         self.ranges = ranges;
     }
 
+    fn set_published(&mut self, ranges: Vec<(usize, usize)>) {
+        self.set(ranges);
+        AHEAD_FAST.publish(&self.ranges, &self.most);
+    }
+
     fn clear(&mut self) {
         self.ranges.clear();
         self.most.clear();
     }
 
+    fn clear_published(&mut self) {
+        self.clear();
+        AHEAD_FAST.clear();
+    }
+
     fn take(&mut self) -> Vec<(usize, usize)> {
         self.most.clear();
         std::mem::take(&mut self.ranges)
+    }
+
+    fn take_published(&mut self) -> Vec<(usize, usize)> {
+        AHEAD_FAST.clear();
+        self.take()
     }
 
     /// Whether one of the ranges holds pages `[first, last)`.
@@ -1009,16 +1215,16 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.ahead.set(asked);
+        j.ahead.set_published(asked);
         return;
     }
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead.set(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
+    j.ahead.set_published(asked);
 }
 
 /// Renderer port #7: notes `written` (pages and their parts) as found by an
@@ -1203,7 +1409,7 @@ pub(crate) fn ask_ahead_done() {
     }
     let mut j = journal_mut();
     if !j.kept {
-        j.ahead.clear();
+        j.ahead.clear_published();
     }
 }
 
@@ -1235,9 +1441,22 @@ pub(crate) fn once() -> bool {
 /// without locking `JOURNAL` on every flush.
 static ASK_ONCE_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Monotonic generation bumped whenever `ask_once` completes a `GetWriteWatch`
+/// drain and publishes `j.ahead`.
+static ASK_ONCE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// True while an `ask_once` asking is active for the current submission.
 pub(crate) fn ask_once_active() -> bool {
     ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Current `ask_once` generation (`0` when `!ask_once_active()`).
+#[inline]
+pub(crate) fn ask_once_gen() -> u64 {
+    if !ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    ASK_ONCE_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
@@ -1265,7 +1484,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let mut ahead = {
         let mut j = journal_mut();
-        j.ahead.take()
+        j.ahead.take_published()
     };
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -1313,8 +1532,11 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
+        j.ahead.set_published(ahead);
+        if j.kept {
+            ASK_ONCE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         ASK_ONCE_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-        j.ahead.set(ahead);
         return;
     }
     let mut j = journal_mut();
@@ -1324,8 +1546,11 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         j.notes.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    j.ahead.set_published(ahead);
+    if j.kept {
+        ASK_ONCE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     ASK_ONCE_KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
-    j.ahead.set(ahead);
 }
 
 /// Diagnostics: the ranges a submission's asking asks about alone
@@ -1381,7 +1606,7 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         ASK_ONCE_KEPT.store(false, std::sync::atomic::Ordering::Release);
-        j.ahead.clear();
+        j.ahead.clear_published();
     }
 }
 
@@ -1389,27 +1614,48 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    // Renderer port #7: with no asking standing there is nothing to note,
-    // which is seen shared. (Standing, its number moves: alone, as before.)
-    if port_journal() && (len == 0 || !journal().kept) {
+    if len == 0 {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
+    let aliased = elsewhere(at, len);
+    // Renderer port #7: with no asking standing there is nothing to note in
+    // the journal, which is seen shared. Always bump `GUARD_EPOCH` so cached
+    // guarded shadows covering `[at, at + len)` or its aliases never skip.
+    if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
+        bump_guard_epoch_blocks(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        for (_, others) in &aliased {
+            for &other in others {
+                bump_guard_epoch_block(other / BLOCK);
+            }
+        }
         return;
     }
-    let mut j = journal_mut();
-    if !j.kept || len == 0 {
-        return;
+    {
+        let mut j = journal_mut();
+        if j.kept {
+            let now = next_asking();
+            // What is copied from now on counts as copied after these writes (fork
+            // PR 410): answers older than the writes in them made every refresh
+            // until the next asking copy the pages again.
+            j.ahead_asked = now;
+            for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+                j.notes.note(page, WHOLE, now);
+            }
+            for (_, others) in &aliased {
+                for &other in others {
+                    j.notes.note(other / PAGE, WHOLE, now);
+                }
+            }
+        }
     }
-    let now = next_asking();
-    // What is copied from now on counts as copied after these writes (fork
-    // PR 410): answers older than the writes in them made every refresh
-    // until the next asking copy the pages again.
-    j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.notes.note(page, WHOLE, now);
-    }
-    for (_, others) in elsewhere(at, len) {
-        for other in others {
-            j.notes.note(other / PAGE, WHOLE, now);
+    bump_guard_epoch_blocks(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    for (_, others) in &aliased {
+        for &other in others {
+            bump_guard_epoch_block(other / BLOCK);
         }
     }
 }
@@ -2092,6 +2338,28 @@ impl Bits {
         false
     }
 
+    /// Whether a bit of `[first, last)` is set (`Acquire` load; for Load-Load
+    /// readers such as [`published`] paired with `SeqCst` writers).
+    fn any_acquire(&self, first: usize, last: usize) -> bool {
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            match self.piece(word) {
+                Some(piece) => {
+                    if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire) & mask != 0 {
+                        return true;
+                    }
+                    block = until;
+                }
+                // None of the piece's.
+                None => block = (word / Bits::WORDS + 1) * Bits::WORDS * 64,
+            }
+        }
+        false
+    }
+
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     fn all(&self, first: usize, last: usize) -> bool {
         let mut block = first;
@@ -2202,6 +2470,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     }
     for view in shown.iter().filter(|&&view| view != 0) {
         PUBLISHED.clear(view / BLOCK);
+        bump_guard_epoch_block(view / BLOCK);
     }
     Beside::Done
 }
@@ -2287,6 +2556,7 @@ fn publish(pages: &[usize]) {
                 PUBLISHED.set(page);
                 if BESIDE.any(page, page + 1) {
                     PUBLISHED.clear(page);
+                    bump_guard_epoch_block(page);
                 }
             }
         }
@@ -2300,6 +2570,7 @@ fn publish(pages: &[usize]) {
             // set, or its own bit is found here.)
             if BESIDE.any(page, page + 1) {
                 PUBLISHED.clear(page);
+                bump_guard_epoch_block(page);
             }
         }
     }
@@ -2374,6 +2645,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
+        bump_guard_epoch_block(block);
     }
 }
 
@@ -2404,6 +2676,7 @@ pub(crate) fn look_at_holes() {
             let g = guards();
             if g.held.remove(block) {
                 PUBLISHED.clear(block);
+                bump_guard_epoch_block(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -2426,10 +2699,18 @@ pub(crate) fn guarded(start: usize, end: usize) -> bool {
 /// noted it in the journal ([`PUBLISHED`]).
 fn published(start: usize, end: usize) -> bool {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // (In this order: who puts something in beside a guard sets the one bit,
-    // then clears the other, which an asking that is publishing the block may
-    // just be setting.)
-    light() && PUBLISHED.all(first, last) && !BESIDE.any(first, last)
+    // (In this order: who puts something in beside a guard sets the one bit
+    // with SeqCst, then clears the other with SeqCst; Acquire loads suffice
+    // for this Load-Load check.)
+    light() && PUBLISHED.all(first, last) && !BESIDE.any_acquire(first, last)
+}
+
+/// Crate-visible wrapper around [`published`] for `Shadow::update_free` to
+/// confirm no block in `[start, end)` is resting or has pending `BESIDE` bytes
+/// before caching its guard epoch.
+#[inline]
+pub(crate) fn is_published(start: usize, end: usize) -> bool {
+    published(start, end)
 }
 
 /// Since the last frame line: what asking about title memory was. Kernel
@@ -2601,6 +2882,11 @@ fn rest() -> std::time::Duration {
 thread_local! {
     /// [`rest`], for what this thread asks.
     static REST_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_rest_for_test(d: std::time::Duration) -> std::time::Duration {
+    REST_IN_TEST.replace(d)
 }
 
 struct Guards {
@@ -2919,7 +3205,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             let mut held = j.notes.hold(shards_of_pages(blocks.iter().map(|b| b.0).chain(others())), true);
             let now = next_asking();
             noted = now;
-            for (block, parts) in blocks {
+            for &(block, parts) in &blocks {
                 before.push((block, held.note(block, parts, now)));
             }
             for other in others() {
@@ -2930,12 +3216,21 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             let mut j = journal_mut();
             let now = next_asking();
             noted = now;
-            for (block, parts) in blocks {
+            for &(block, parts) in &blocks {
                 before.push((block, j.notes.note(block, parts, now)));
             }
             for other in others() {
                 j.notes.note(other, WHOLE, now);
             }
+        }
+        // `landed_beside` leaves `PUBLISHED` set while updating the journal,
+        // so bump `GUARD_EPOCH` AFTER noting in the journal to invalidate any
+        // cached clean guarded shadows covering these blocks or their aliases.
+        for &(block, _) in &blocks {
+            bump_guard_epoch_block(block);
+        }
+        for other in others() {
+            bump_guard_epoch_block(other);
         }
     }
     for &(at, len) in spans {
@@ -3555,6 +3850,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                     // Before the first can be written.
                     g.clean.remove(other);
                     PUBLISHED.clear(other);
+                    bump_guard_epoch_block(other);
                     continue;
                 }
                 g.aliased.remove(other);
@@ -3576,11 +3872,13 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
-    // write of the others' bytes.
+    // write of the others' bytes. Bump `GUARD_EPOCH` BEFORE `VirtualProtect`
+    // so no concurrent reader can observe an old epoch on a writable page.
     for &block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        bump_guard_epoch_block(block);
     }
     for &block in blocks {
         let mut old = 0;
@@ -3645,6 +3943,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                 g.absent.remove(block);
                 if g.held.remove(block) {
                     PUBLISHED.clear(block);
+                    bump_guard_epoch_block(block);
                 }
             }
             g.kernel.push((first, last));
@@ -3759,6 +4058,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         }
     }
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    bump_guard_epoch_blocks(first, last);
     if PROTECTED.any(first, last) {
         let guarded = if port_guard() {
             let g = guards_shared();
@@ -3839,6 +4139,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     for &other in &others {
         g.clean.remove(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
+        bump_guard_epoch_block(other / BLOCK);
     }
     open(&g, at, at.saturating_add(len));
     for other in others {
@@ -4075,6 +4376,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    bump_guard_epoch_blocks(first, last);
     {
         let gs = guards_shared();
         // Check BUSY first (SeqCst) before reading gs.* / PROTECTED so any
@@ -4119,6 +4421,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.protected.remove(block);
         g.clean.remove(block);
         PUBLISHED.clear(block);
+        bump_guard_epoch_block(block);
         PROTECTED.clear(block);
     }
 }
@@ -4168,6 +4471,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         g.absent.remove(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
+            bump_guard_epoch_block(block);
         }
     }
     let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
@@ -4216,12 +4520,14 @@ fn clear_changed_blocks(g: &mut Guards, range: std::ops::Range<usize>) {
         g.absent.remove(block);
         if g.held.remove(block) {
             PUBLISHED.clear(block);
+            bump_guard_epoch_block(block);
         }
     }
     let held: Vec<usize> = g.held.range(range.clone()).collect();
     for block in held {
         if g.held.remove(block) {
             PUBLISHED.clear(block);
+            bump_guard_epoch_block(block);
         }
     }
     let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
@@ -6826,5 +7132,106 @@ mod reservation_tests {
             crate::inplace::title_memory_section_gone(section as usize);
             CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn guard_epoch_bumped_on_unguard_put_beside_landed_beside_and_wrote() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+        };
+
+        // 1) Range coverage checks for guard_epoch_of: 1 bucket, 2 buckets, >2 buckets, empty.
+        assert_eq!(guard_epoch_of(0x1000, 0x1000), None);
+        assert!(guard_epoch_of(0x4000_0000, 0x4001_0000).is_some_and(|(e0, e1)| e0 >= 1 && e1 == 0));
+        assert!(guard_epoch_of(0x403f_0000, 0x4041_0000).is_some_and(|(e0, e1)| e0 >= 1 && e1 >= 1));
+        assert_eq!(guard_epoch_of(0x4000_0000, 0x4081_0000), None);
+
+        // SAFETY: test-owned file mapping and view cleaned up before returning.
+        unsafe {
+            let section = CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                BLOCK as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            assert_ne!(at, 0);
+            crate::inplace::title_memory_section(section as usize, BLOCK as u64, true);
+            title_memory_remapped(at, BLOCK);
+            crate::inplace::title_memory_view(at, BLOCK, section as usize, 0);
+
+            // Guard and publish the block.
+            assert!(writes(at, at + BLOCK, true).is_some());
+            assert!(is_published(at, at + BLOCK));
+
+            // 2) `put_beside` bumps GUARD_EPOCH.
+            let e_before = guard_epoch_of(at, at + BLOCK).unwrap();
+            let res = put_beside(at / BLOCK, 1, |delta| {
+                let dst = at.wrapping_add(delta) as *mut u8;
+                dst.write_volatile(0x33);
+            });
+            assert_eq!(res, Beside::Done);
+            let e_after_beside = guard_epoch_of(at, at + BLOCK).unwrap();
+            assert!(e_after_beside.0 > e_before.0, "put_beside must bump GUARD_EPOCH");
+
+            // Re-publish so block is clean again.
+            assert!(writes(at, at + BLOCK, true).is_some());
+            assert!(is_published(at, at + BLOCK));
+
+            // 3) `landed_beside` leaves PUBLISHED set but MUST bump GUARD_EPOCH.
+            let e_before_land = guard_epoch_of(at, at + BLOCK).unwrap();
+            let _ = landed_beside(&[at / KERNEL_PAGE], &[(at, KERNEL_PAGE)]);
+            assert!(is_published(at, at + BLOCK));
+            let e_after_land = guard_epoch_of(at, at + BLOCK).unwrap();
+            assert!(e_after_land.0 > e_before_land.0, "landed_beside must bump GUARD_EPOCH");
+
+            // 4) `unguard` bumps GUARD_EPOCH before restoring write access.
+            let e_before_unguard = guard_epoch_of(at, at + BLOCK).unwrap();
+            {
+                let g = guards();
+                unguard(&g, &[at / BLOCK]);
+            }
+            let e_after_unguard = guard_epoch_of(at, at + BLOCK).unwrap();
+            assert!(e_after_unguard.0 > e_before_unguard.0, "unguard must bump GUARD_EPOCH");
+
+            // 5) `wrote` bumps GUARD_EPOCH.
+            let e_before_wrote = guard_epoch_of(at, at + BLOCK).unwrap();
+            wrote(at, 128);
+            let e_after_wrote = guard_epoch_of(at, at + BLOCK).unwrap();
+            assert!(e_after_wrote.0 > e_before_wrote.0, "wrote must bump GUARD_EPOCH");
+
+            title_memory_unmapping(at, BLOCK);
+            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ });
+            crate::inplace::title_memory_section_gone(section as usize);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn write_epoch_updated_on_notes_and_held_note() {
+        let mut notes = Notes::new();
+        // Use a high distinct synthetic address outside normal low test ranges.
+        let addr_a: usize = 0x7_4000_0000;
+        let addr_b: usize = addr_a + (1 << EPOCH_SHIFT); // next 4 MiB bucket
+        let page_a = addr_a / PAGE;
+        let page_b = addr_b / PAGE;
+
+        let base_a = max_write_epoch_in(addr_a, addr_a + PAGE).unwrap();
+        let epoch1 = base_a + 10;
+        notes.note(page_a, WHOLE, epoch1);
+        assert_eq!(max_write_epoch_in(addr_a, addr_a + PAGE), Some(epoch1));
+
+        let epoch2 = epoch1 + 15;
+        {
+            let mut held = notes.hold(shards_of_pages([page_b]), true);
+            held.note(page_b, WHOLE, epoch2);
+        }
+        assert!(max_write_epoch_in(addr_a, addr_b + PAGE).is_some_and(|m| m >= epoch2));
+        // > 4 buckets (> 16 MiB) returns None.
+        assert_eq!(max_write_epoch_in(addr_a, addr_a + (5 << EPOCH_SHIFT)), None);
     }
 }

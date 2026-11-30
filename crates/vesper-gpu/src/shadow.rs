@@ -19,7 +19,7 @@ pub(crate) mod gpu_only;
 pub(crate) mod plaincopy;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -273,6 +273,99 @@ pub(crate) fn is_coherent_gpu_pool(addr: u64) -> bool {
     xmem_attrs_at(addr).is_some_and(|(protect, _)| (protect & PAGE_GRAPHICS_COHERENT) != 0)
 }
 
+/// Lock-free seqlock cache of the last cleanly refreshed range on a [`Shadow`].
+///
+/// `seq` is even when stable and odd while a writer holds the CAS spin-lock.
+/// Readers take a lock-free snapshot with zero atomic RMWs.
+/// - `g0 != 0`: valid guarded-view clean entry (`[from, to)` was `PUBLISHED && !BESIDE`
+///   and `guard_epoch_of(from, to)` stayed equal to `(g0, g1)` across `copy_stale`).
+/// - `write_epoch != 0`: valid write-watched clean entry (`[from, to)` was copied
+///   up to journal epoch `write_epoch`).
+struct CleanCache {
+    seq: AtomicU64,
+    from: AtomicUsize,
+    to: AtomicUsize,
+    g0: AtomicU64,
+    g1: AtomicU64,
+    write_epoch: AtomicU64,
+}
+
+impl CleanCache {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            from: AtomicUsize::new(0),
+            to: AtomicUsize::new(0),
+            g0: AtomicU64::new(0),
+            g1: AtomicU64::new(0),
+            write_epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn write_lock(&self) -> u64 {
+        loop {
+            let s = self.seq.load(Ordering::Relaxed);
+            if s & 1 == 0
+                && self
+                    .seq
+                    .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return s + 1;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn set_guarded(&self, from: usize, to: usize, g0: u64, g1: u64) {
+        let locked = self.write_lock();
+        self.from.store(from, Ordering::Relaxed);
+        self.to.store(to, Ordering::Relaxed);
+        self.g0.store(g0, Ordering::Relaxed);
+        self.g1.store(g1, Ordering::Relaxed);
+        self.write_epoch.store(0, Ordering::Relaxed);
+        self.seq.store(locked + 1, Ordering::Release);
+    }
+
+    #[inline]
+    fn set_watched(&self, from: usize, to: usize, write_epoch: u64) {
+        let locked = self.write_lock();
+        self.from.store(from, Ordering::Relaxed);
+        self.to.store(to, Ordering::Relaxed);
+        self.g0.store(0, Ordering::Relaxed);
+        self.g1.store(0, Ordering::Relaxed);
+        self.write_epoch.store(write_epoch, Ordering::Relaxed);
+        self.seq.store(locked + 1, Ordering::Release);
+    }
+
+    #[inline]
+    fn invalidate(&self) {
+        let locked = self.write_lock();
+        self.g0.store(0, Ordering::Relaxed);
+        self.g1.store(0, Ordering::Relaxed);
+        self.write_epoch.store(0, Ordering::Relaxed);
+        self.seq.store(locked + 1, Ordering::Release);
+    }
+
+    #[inline]
+    fn read(&self) -> Option<(usize, usize, u64, u64, u64)> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let from = self.from.load(Ordering::Relaxed);
+        let to = self.to.load(Ordering::Relaxed);
+        let g0 = self.g0.load(Ordering::Relaxed);
+        let g1 = self.g1.load(Ordering::Relaxed);
+        let write_epoch = self.write_epoch.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Relaxed);
+        (s1 == s2).then_some((from, to, g0, g1, write_epoch))
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -375,6 +468,8 @@ pub(crate) struct Shadow {
     /// Cached `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` on `self.buffer`
     /// (`0` = unknown, `1` = false, `2` = true).
     uav_capable: AtomicU8,
+    /// Lock-free clean-range cache for guarded and write-watched fast paths.
+    clean: CleanCache,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1138,6 +1233,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
+            shadow.clean.invalidate();
             shadow.copy(a, b);
         }
     }
@@ -4009,8 +4105,42 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() {
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
+    }
+
+    /// Lock-free O(1) check: true iff `[address, address + len)` (clipped to
+    /// this copy) is either in-place (zero-copy) or a clean guarded view with
+    /// no pending GPU writes and unchanged guard epoch(s).
+    #[inline]
+    pub(crate) fn is_clean_guarded(&self, address: u64, len: u64) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let start = self.start as usize;
+        let end = (self.start + self.len) as usize;
+        let addr = address as usize;
+        let from = addr.max(start);
+        let to = addr.saturating_add(len as usize).min(end);
+        if from >= to {
+            return true;
+        }
+        if !crate::watch::light()
+            || self.watched.load(Ordering::Acquire) != GUARDED
+            || self.has_pending.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some((clean_from, clean_to, g0, g1, _)) = self.clean.read() else {
+            return false;
+        };
+        g0 != 0
+            && clean_from <= from
+            && to <= clean_to
+            && crate::watch::guard_epoch_of(clean_from, clean_to) == Some((g0, g1))
     }
 
     /// The bytes of the host buffer.
@@ -4091,6 +4221,7 @@ impl Shadow {
             xmem_gen: AtomicU64::new(0),
             xmem_pool: AtomicU8::new(0),
             uav_capable: AtomicU8::new(0),
+            clean: CleanCache::new(),
         }
     }
 
@@ -4232,6 +4363,7 @@ impl Shadow {
         // lists).
         if let Some(card) = &self.card {
             pending.push(range);
+            self.clean.invalidate();
             self.has_pending.store(true, Ordering::Release);
             drop(pending);
             if gpu_only::on()
@@ -4261,6 +4393,7 @@ impl Shadow {
         {
             let parts = snapshot_parts(self.inside(address, len), &pending, |(a, e)| self.inside(a, e - a));
             pending.push(range);
+            self.clean.invalidate();
             self.has_pending.store(true, Ordering::Release);
             let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
             BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
@@ -4361,6 +4494,7 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        self.clean.invalidate();
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
@@ -4463,6 +4597,7 @@ impl Shadow {
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
+        self.clean.invalidate();
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let Some(before) = snapshot.as_mut() else {
             return 0;
@@ -4578,6 +4713,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.clean.invalidate();
         self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
@@ -4721,6 +4857,7 @@ impl Shadow {
         if busy.is_empty() {
             return false;
         }
+        self.clean.invalidate();
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
             note_stale(0);
             return true;
@@ -4998,11 +5135,45 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        if self.is_clean_guarded(from as u64, (to - from) as u64) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
+        }
+        let watched = self.watched.load(Ordering::Acquire);
+        if !matches!(watched, 1 | GUARDED) {
             return false;
         }
+        let has_pending = self.has_pending.load(Ordering::Acquire);
+        // O(1) lock-free fast path for write-watched shadows when `ask_once` has
+        // drained `GetWriteWatch` for `[from, to)` and no 4 MiB bucket overlapping
+        // `[from, to)` has a write epoch newer than `clean_write_epoch`.
+        if watched == 1 && !has_pending {
+            let ask_gen = crate::watch::ask_once_gen();
+            if ask_gen != 0
+                && let Some((clean_from, clean_to, _, _, clean_write_epoch)) = self.clean.read()
+                && clean_write_epoch != 0
+                && clean_from <= from
+                && to <= clean_to
+                && crate::watch::max_write_epoch_in(from, to).is_some_and(|m| m <= clean_write_epoch)
+                && crate::watch::ahead_holds_fast(from, to)
+                && crate::watch::ask_once_gen() == ask_gen
+            {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return true;
+            }
+        }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.has_pending.load(Ordering::Acquire)
+        if has_pending
             && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
         {
             return false;
@@ -5029,11 +5200,32 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            // Snapshot guard epoch BEFORE `watch::writes` so any concurrent fault,
+            // `put_beside`, `landed_beside`, or remap during `writes` or `copy_stale`
+            // causes a mismatch and prevents caching stale state.
+            let g_before = crate::watch::guard_epoch_of(from, to);
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let mode = if guarded { GUARDED } else { 1 };
+                self.watched.store(mode, Ordering::Release);
                 let copied = self.copy_stale(from, to, now, &written);
+                if !self.has_pending.load(Ordering::Acquire) {
+                    if mode == GUARDED {
+                        if let Some((g0, g1)) = g_before
+                            && crate::watch::is_published(from, to)
+                            && crate::watch::guard_epoch_of(from, to) == Some((g0, g1))
+                        {
+                            self.clean.set_guarded(from, to, g0, g1);
+                        } else {
+                            self.clean.invalidate();
+                        }
+                    } else if mode == 1 {
+                        self.clean.set_watched(from, to, now);
+                    }
+                } else {
+                    self.clean.invalidate();
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5043,7 +5235,8 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.clean.invalidate();
+            self.watched.store(NOT_WATCHED, Ordering::Release);
             if self.gpu_only_skip.swap(false, Ordering::AcqRel) {
                 self.mark_card_before_stale();
                 self.gpu_only.lock().unwrap_or_else(|e| e.into_inner()).demote();
@@ -5462,6 +5655,7 @@ impl Shadow {
         if from >= to || self.place.is_some() {
             return;
         }
+        self.clean.invalidate();
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
@@ -5673,6 +5867,7 @@ impl Shadow {
         if self.card.is_none() || self.is_gpu_readonly() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        self.clean.invalidate();
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -5744,6 +5939,7 @@ impl Shadow {
         if self.is_gpu_readonly() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        self.clean.invalidate();
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -5887,6 +6083,9 @@ impl Shadow {
             }
             put += merged;
         }
+        if put > 0 {
+            self.clean.invalidate();
+        }
         put
     }
 
@@ -5898,6 +6097,7 @@ impl Shadow {
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
+        self.clean.invalidate();
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -8134,5 +8334,155 @@ mod track2_tests {
         // so clear explicitly to stay clean if drop were ever reached).
         let old = shadow.card.as_ref().unwrap().before.lock().unwrap().take();
         std::mem::forget(old);
+    }
+
+    #[test]
+    fn clean_guarded_cache_invalidates_on_fault_and_refuses_resting_blocks() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        // SAFETY: test-owned mapping and backing buffer cleaned up before returning.
+        unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let title = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE).Value as usize;
+            assert_ne!(title, 0);
+            crate::inplace::title_memory_section(section as usize, PAGE as u64, true);
+            crate::watch::title_memory_remapped(title, PAGE);
+            crate::inplace::title_memory_view(title, PAGE, section as usize, 0);
+
+            (title as *mut u8).write_volatile(0x11);
+            let mut host_buf = vec![0u8; PAGE];
+            let shadow = Shadow::unbacked(title as u64, host_buf.as_mut_ptr(), PAGE as u64, false);
+
+            // First update copies the initial byte, guards the view, and populates CleanCache.
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x11);
+            assert!(shadow.is_clean_guarded(title as u64, PAGE as u64));
+            assert!(shadow.nothing_new(title, PAGE));
+
+            // A CPU write faults the guarded page, bumps GUARD_EPOCH, and invalidates is_clean_guarded.
+            (title as *mut u8).write_volatile(0x22);
+            assert!(
+                !shadow.is_clean_guarded(title as u64, PAGE as u64),
+                "guard fault must immediately invalidate is_clean_guarded"
+            );
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x22);
+            assert!(shadow.is_clean_guarded(title as u64, PAGE as u64));
+
+            // With guard rest active, faulting leaves the block resting (published == false).
+            // update_free MUST NOT populate CleanCache while resting, so subsequent writes are never missed!
+            let prev_rest = crate::watch::set_rest_for_test(std::time::Duration::from_secs(60));
+            (title as *mut u8).write_volatile(0x33);
+            assert!(!shadow.is_clean_guarded(title as u64, PAGE as u64));
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x33);
+            assert!(
+                !crate::watch::is_published(title, title + PAGE),
+                "resting block must not be published"
+            );
+            assert!(
+                !shadow.is_clean_guarded(title as u64, PAGE as u64),
+                "resting block must NEVER be cached as clean guarded"
+            );
+            // Second write while still resting (no fault!): must still be copied on next update.
+            (title as *mut u8).write_volatile(0x44);
+            assert!(!shadow.is_clean_guarded(title as u64, PAGE as u64));
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x44);
+            crate::watch::set_rest_for_test(prev_rest);
+
+            crate::watch::title_memory_unmapping(title, PAGE);
+            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: title as *mut _ });
+            crate::inplace::title_memory_section_gone(section as usize);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn write_watched_nothing_new_fast_path_skips_lock_free_and_invalidates_on_write() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: test-owned write-watched allocation released before returning.
+        unsafe {
+            let title = VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(title, 0);
+            (title as *mut u8).write_volatile(0x55);
+            let mut host_buf = vec![0u8; PAGE];
+            let shadow = Shadow::unbacked(title as u64, host_buf.as_mut_ptr(), PAGE as u64, false);
+
+            // First submission: ask_once drains GetWriteWatch and update copies initial bytes.
+            crate::watch::ask_once(&[(title, title + PAGE)]);
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x55);
+            assert_eq!(shadow.watched.load(Ordering::Acquire), 1);
+
+            // Hold `shadow.copied` mutex to PROVE `nothing_new` takes the lock-free
+            // O(1) `WRITE_EPOCH` + `ahead_holds_fast` fast path without locking `copied`!
+            {
+                let _lock = shadow.copied.lock().unwrap();
+                assert!(shadow.nothing_new(title, PAGE));
+            }
+
+            // Now CPU writes a new byte and next submission runs `ask_once`.
+            (title as *mut u8).write_volatile(0x66);
+            crate::watch::ask_once(&[(title, title + PAGE)]);
+            assert!(
+                !shadow.nothing_new(title, PAGE),
+                "CPU write drained by ask_once must advance WRITE_EPOCH and invalidate nothing_new"
+            );
+            assert!(shadow.update(title, PAGE) > 0);
+            assert_eq!(host_buf[0], 0x66);
+            // Clean again after update.
+            {
+                let _lock = shadow.copied.lock().unwrap();
+                assert!(shadow.nothing_new(title, PAGE));
+            }
+
+            crate::watch::ask_once_end();
+            crate::watch::title_memory_freed(title, 0);
+            VirtualFree(title as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn in_place_shadow_is_always_clean_guarded_and_skips_nothing_new() {
+        let shadow = Shadow::unbacked(0x3431_0000, std::ptr::null_mut(), PAGE as u64, false);
+        assert!(!shadow.in_place());
+        // Simulate an in-place shadow via a dummy non-null pointer (never dropped because unbacked leaks its Arc).
+        let mut s2 = Shadow::new(
+            // SAFETY: unbacked test handle never dereferenced (Arc is leaked below).
+            unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) },
+            std::ptr::null_mut(),
+            0,
+            0x3431_0000,
+            PAGE as u64,
+        );
+        s2.place = Some((
+            // SAFETY: unbacked test handle never dereferenced (Arc is leaked below).
+            unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>(8) },
+            0,
+        ));
+        let s2 = Arc::new(s2);
+        std::mem::forget(s2.clone());
+        assert!(s2.in_place());
+        assert!(s2.is_clean_guarded(0x3431_0000, PAGE as u64));
+        assert!(s2.nothing_new(0x3431_0000, PAGE));
     }
 }

@@ -549,10 +549,87 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    holes: BTreeMap<usize, usize>,
 }
 
 impl Physical {
+    /// Whether a single tracked hole equals `[base, base + len)`.
+    fn hole_is_exact(&self, base: usize, len: usize) -> bool {
+        len > 0 && self.holes.get(&base).copied() == Some(len)
+    }
+
+    /// Removes all tracked holes intersecting `[base, base + len)`.
+    fn clear_holes_overlapping(&mut self, base: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        let prev = self
+            .holes
+            .range(..base)
+            .next_back()
+            .filter(|&(&at, &h_len)| at.saturating_add(h_len) > base)
+            .map(|(&at, _)| at);
+        let doomed: Vec<usize> = prev
+            .into_iter()
+            .chain(self.holes.range(base..end).map(|(&at, _)| at))
+            .collect();
+        for k in doomed {
+            self.holes.remove(&k);
+        }
+    }
+
+    /// Consumes `[base, base + len)` out of the hole(s) covering it, preserving
+    /// exact left/right placeholder remainders when `[base, base + len)` lies
+    /// strictly inside a single tracked multi-page placeholder hole.
+    fn consume_hole(&mut self, base: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        if let Some((&h_start, &h_len)) = self.holes.range(..=base).next_back() {
+            let h_end = h_start.saturating_add(h_len);
+            if h_start <= base && end <= h_end {
+                self.holes.remove(&h_start);
+                if h_start < base {
+                    self.holes.insert(h_start, base - h_start);
+                }
+                if end < h_end {
+                    self.holes.insert(end, h_end - end);
+                }
+                return;
+            }
+        }
+        self.clear_holes_overlapping(base, len);
+    }
+
+    /// Records a single unmapped placeholder hole `[base, base + len)` after
+    /// clearing any stale overlapping entries.
+    fn insert_hole(&mut self, base: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.clear_holes_overlapping(base, len);
+        self.holes.insert(base, len);
+    }
+
+    /// Whether tracked holes tile `[base, base + len)` across at least two adjacent holes.
+    fn holes_cover_multiple(&self, base: usize, len: usize) -> bool {
+        let end = base + len;
+        let mut cur = base;
+        let mut count = 0usize;
+        while cur < end {
+            let Some(&h) = self.holes.get(&cur) else {
+                return false;
+            };
+            if h == 0 || cur + h > end {
+                return false;
+            }
+            cur += h;
+            count += 1;
+        }
+        count >= 2
+    }
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -2327,7 +2404,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_forget(op.at, size, &slice);
                 }
                 vesper_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
+                physical.clear_holes_overlapping(op.at, PAGE);
                 (op.had, op.own) = (true, lean());
             }
             // Part of a larger view.
@@ -2339,13 +2416,16 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
-        if op.slice.is_some() && !op.own {
-            // Cut out of a larger placeholder here, not side by side: a
-            // thread that maps a piece while others cut the same one can
-            // fail.
-            split(op.at, PAGE);
-            op.own = true;
+        if op.slice.is_some() {
+            op.own = physical.hole_is_exact(op.at, PAGE) && lean();
+            physical.consume_hole(op.at, PAGE);
+            if !op.own {
+                // Cut out of a larger placeholder here, not side by side: a
+                // thread that maps a piece while others cut the same one can
+                // fail.
+                split(op.at, PAGE);
+                op.own = true;
+            }
         }
     }
     let done = pool::all(ops);
@@ -2363,7 +2443,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
+                physical.insert_hole(op.at, PAGE);
             }
             _ => ok &= done,
         }
@@ -2506,30 +2586,6 @@ fn note_mapped(physical: &mut Physical, base: usize, len: usize, slice: Slice) {
     physical.views.insert(base, (len, slice));
 }
 
-/// Whether `holes` tiles `[base, base + len)` across at least two adjacent holes.
-fn holes_cover_multiple(holes: &HashMap<usize, usize>, base: usize, len: usize) -> bool {
-    let end = base + len;
-    let mut cur = base;
-    let mut count = 0usize;
-    while cur < end {
-        let Some(&h) = holes.get(&cur) else {
-            return false;
-        };
-        if h == 0 || cur + h > end {
-            return false;
-        }
-        cur += h;
-        count += 1;
-    }
-    count >= 2
-}
-
-fn clear_holes(holes: &mut HashMap<usize, usize>, base: usize, len: usize) {
-    for k in (base..base + len).step_by(PAGE) {
-        holes.remove(&k);
-    }
-}
-
 /// Coalesces `[base, base + len)` into a single placeholder even if its edges
 /// still belong to larger surrounding placeholders.
 fn coalesce_placeholders(physical: &mut Physical, base: usize, len: usize) -> bool {
@@ -2540,7 +2596,7 @@ fn coalesce_placeholders(physical: &mut Physical, base: usize, len: usize) -> bo
         }) != 0
     };
     if try_coalesce() {
-        clear_holes(&mut physical.holes, base, len);
+        physical.clear_holes_overlapping(base, len);
         return true;
     }
     let query_mbi = |addr: usize| -> Option<MEMORY_BASIC_INFORMATION> {
@@ -2574,20 +2630,19 @@ fn coalesce_placeholders(physical: &mut Physical, base: usize, len: usize) -> bo
             split(rstart, base + len - rstart);
         }
     }
-    if try_coalesce() {
-        clear_holes(&mut physical.holes, base, len);
-        return true;
-    }
-    false
+    physical.clear_holes_overlapping(base, len);
+    try_coalesce()
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
+    let own = physical.hole_is_exact(base, len) && lean();
     if !show(base, len, &slice, own) {
+        physical.clear_holes_overlapping(base, len);
         return false;
     }
+    physical.consume_hole(base, len);
     note_mapped(physical, base, len, slice);
     true
 }
@@ -2598,23 +2653,25 @@ fn map_coalesced(physical: &mut Physical, base: usize, len: usize, slice: Slice)
     if len <= PAGE {
         return map(physical, base, len, slice);
     }
-    if holes_cover_multiple(&physical.holes, base, len)
+    if physical.holes_cover_multiple(base, len)
         && counted(Call::Split, || unsafe {
             VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)
         }) != 0
     {
-        clear_holes(&mut physical.holes, base, len);
+        physical.clear_holes_overlapping(base, len);
         if show_attempt(base, len, &slice, true, false) {
             note_mapped(physical, base, len, slice);
             return true;
         }
+        physical.insert_hole(base, len);
     }
-    let own = physical.holes.remove(&base) == Some(len) && lean();
+    let own = physical.hole_is_exact(base, len) && lean();
     if show_attempt(base, len, &slice, own, false) {
-        clear_holes(&mut physical.holes, base, len);
+        physical.consume_hole(base, len);
         note_mapped(physical, base, len, slice);
         return true;
     }
+    physical.clear_holes_overlapping(base, len);
     if coalesce_placeholders(physical, base, len) && show_attempt(base, len, &slice, true, false) {
         note_mapped(physical, base, len, slice);
         return true;
@@ -2793,7 +2850,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
-        let mut kept_ok = true;
+        let mut kept_ok = gone != 0;
+        if kept_ok {
+            physical.insert_hole(at, size);
+        }
         if at < base {
             kept_ok &= map(physical, at, base - at, slice.clone());
         }
@@ -2801,12 +2861,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             let index = slice.index + (end - at) / PAGE;
             kept_ok &= map(physical, end, at + size - end, Slice { index, ..slice });
         }
-        if gone != 0 && kept_ok {
-            let hole_start = at.max(base);
-            let hole_end = (at + size).min(end);
-            if hole_start < hole_end {
-                physical.holes.insert(hole_start, hole_end - hole_start);
-            }
+        if !kept_ok {
+            physical.clear_holes_overlapping(at, size);
         }
     }
 }
@@ -4035,5 +4091,50 @@ mod tests {
             assert_ne!(VirtualFree(src as *mut c_void, 0, MEM_RELEASE), 0);
         }
         assert_eq!(XMemFreePhysicalPages(COUNT, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn split_hole_remainders_skip_redundant_splits_on_subsequent_maps() {
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        let at = |k: usize| base + k * PAGE;
+
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 4, pages.as_ptr()), base as *mut c_void);
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 4, std::ptr::null()), base as *mut c_void);
+        assert_eq!(physical().holes.get(&base).copied(), Some(4 * PAGE));
+
+        assert_eq!(XMemMapPhysicalPages(at(0) as *mut c_void, 1, pages[..1].as_ptr()), at(0) as *mut c_void);
+        assert_eq!(physical().holes.get(&at(1)).copied(), Some(3 * PAGE));
+
+        assert_eq!(XMemMapPhysicalPages(at(2) as *mut c_void, 1, pages[2..3].as_ptr()), at(2) as *mut c_void);
+        {
+            let p = physical();
+            assert_eq!(p.holes.get(&at(1)).copied(), Some(PAGE));
+            assert_eq!(p.holes.get(&at(3)).copied(), Some(PAGE));
+            assert!(p.hole_is_exact(at(1), PAGE));
+            assert!(p.hole_is_exact(at(3), PAGE));
+        }
+
+        assert_eq!(XMemMapPhysicalPages(at(1) as *mut c_void, 1, pages[1..2].as_ptr()), at(1) as *mut c_void);
+        assert_eq!(XMemMapPhysicalPages(at(3) as *mut c_void, 1, pages[3..4].as_ptr()), at(3) as *mut c_void);
+        for k in 0..4 {
+            // SAFETY: mapped read-write.
+            unsafe {
+                (at(k) as *mut u64).write(0xD000 + k as u64);
+                assert_eq!((at(k) as *const u64).read(), 0xD000 + k as u64);
+            }
+        }
+
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 4, std::ptr::null()), base as *mut c_void);
+        // SAFETY: unmapped reservation owned by this test.
+        unsafe { assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0) };
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 }

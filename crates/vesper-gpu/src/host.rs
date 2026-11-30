@@ -7634,9 +7634,13 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        deferred
-            .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        deferred.copies.splice(
+            at..at,
+            found
+                .into_iter()
+                .filter(|(shadow, _, _)| !shadow.in_place())
+                .map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)),
+        );
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -9361,12 +9365,31 @@ struct ListFront {
 
 /// A list's steps as [`front_spans`] takes them, folded per copy
 /// ([`ListFront`]).
+#[inline]
+fn is_clean_guarded_counted(shadow: &crate::shadow::Shadow, from: usize, len: usize) -> bool {
+    if !shadow.is_clean_guarded(from as u64, len as u64) {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if !shadow.in_place() && len > 0 {
+        use crate::copystat::{C, add};
+        add(C::Checked, len as u64);
+        add(C::Unchanged, len as u64);
+        FLUSHES[1].fetch_add(1, Ordering::Relaxed);
+        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     let mut refreshed: ByCopy<()> = ByCopy::default();
     let touches = steps.iter().filter_map(|step| match step {
         Step::Refresh(shadow, from, len) => {
+            if is_clean_guarded_counted(shadow, *from, *len) {
+                return None;
+            }
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if refreshed.insert(key, ()).is_none() {
                 shadows.push((key, shadow.clone()));
@@ -9653,6 +9676,9 @@ fn wide_textures() -> bool {
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if is_clean_guarded_counted(shadow, address, len) {
+            return;
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
@@ -9811,6 +9837,9 @@ impl Batch {
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
+                        if is_clean_guarded_counted(shadow, *at, *len) {
+                            continue;
+                        }
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
                         if key != last {
                             copies.entry(key).or_insert_with(|| shadow.clone());
@@ -9846,6 +9875,9 @@ impl Batch {
     ) {
         planning.end();
         self.front = true;
+        if spans.is_empty() && due.is_empty() {
+            return;
+        }
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
@@ -9917,9 +9949,13 @@ impl Batch {
             for (i, step) in list.deferred().copies.iter().enumerate() {
                 touches.push(match step {
                     Step::Refresh(shadow, at, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        copies.entry(key).or_insert_with(|| shadow.clone());
-                        Touch::Refresh(key, *at, *at + *len)
+                        if shadow.is_clean_guarded(*at as u64, *len as u64) {
+                            Touch::Nothing
+                        } else {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            copies.entry(key).or_insert_with(|| shadow.clone());
+                            Touch::Refresh(key, *at, *at + *len)
+                        }
                     }
                     Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Copy(..) if taken(list, i) => Touch::Nothing,
