@@ -2463,6 +2463,9 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
+    for view in shown.iter().filter(|&&view| view != 0) {
+        bump_guard_epoch_block(view / BLOCK);
+    }
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
@@ -4011,36 +4014,6 @@ pub(crate) fn page_writes() -> u8 {
 /// plain addresses that finished.
 pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// Opens one guarded `block` (and its page's aliases, if any) while holding
-/// [`GUARDS`] shared by claiming `block` and its aliases in ascending order
-/// ([`Claims::wait_for`]), matching [`open_faulted`].
-fn open_block_shared(g: &Guards, block: usize) -> usize {
-    let mut views: Vec<usize> = vec![block];
-    loop {
-        let _claims = Claims::wait_for(&views);
-        if !g.protected.contains(block) {
-            return 0;
-        }
-        let given = if g.aliased.contains(block) {
-            let mut now: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
-                .into_iter()
-                .map(|p| p / BLOCK)
-                .collect();
-            now.push(block);
-            now.sort_unstable();
-            now.dedup();
-            if now.iter().any(|b| views.binary_search(b).is_err()) {
-                views = now;
-                continue;
-            }
-            Some(now)
-        } else {
-            None
-        };
-        return open_given(g, block * BLOCK, block * BLOCK + 1, given.as_deref());
-    }
-}
-
 /// The bytes of a write the guards do not see are there: title memory
 /// `[at, at + len)`. `pages`: DirectStorage wrote them into physical pages
 /// through a view of the runtime's own, and this is an address where the
@@ -4053,8 +4026,9 @@ fn open_block_shared(g: &Guards, block: usize) -> usize {
 /// the pages once more when dropped; page destinations are reported at
 /// each address showing them). Here it is counted always and acted on as
 /// [`page_writes`] says. Called without the runtime's page-table lock;
-/// takes the guards' lock (shared with per-block claims under [`port_guard`]),
-/// then, alone, the lock of the ranges kept for the texture pass.
+/// takes the guards' exclusive lock so concurrent `guard_shared()` calls
+/// cannot finish publishing a newly guarded block mid-write, then, alone,
+/// the lock of the ranges kept for the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if len == 0 {
@@ -4074,26 +4048,11 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         }
     }
     if PROTECTED.any(first, last) {
-        let guarded = if port_guard() {
-            let g = guards_shared();
-            if mode & 1 != 0 {
-                let blocks: Vec<usize> = g.protected.range(first..last).collect();
-                let mut opened = 0u64;
-                for block in blocks {
-                    opened += open_block_shared(&g, block) as u64;
-                }
-                opened
-            } else {
-                g.protected.range(first..last).count() as u64
-            }
-        } else {
-            let g = guards();
-            let guarded = g.protected.range(first..last).count() as u64;
-            if mode & 1 != 0 && guarded != 0 {
-                open(&g, at, end);
-            }
-            guarded
-        };
+        let g = guards();
+        let guarded = g.protected.range(first..last).count() as u64;
+        if mode & 1 != 0 && guarded != 0 {
+            open(&g, at, end);
+        }
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }

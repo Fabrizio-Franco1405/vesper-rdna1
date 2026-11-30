@@ -1719,15 +1719,15 @@ pub extern "system" fn XMemMapPhysicalPages(
         unmap(&mut physical, base, n * PAGE);
         return address;
     };
-    if port_on() {
-        arrange(base, &pages);
-    }
     let mut costed = Costed::begin(Some(n));
     let _called = vesper_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    if port_on() {
+        arrange(base, &pages);
     }
     let slices = pages_get(&pages);
     let mut skip = Vec::new();
@@ -1861,7 +1861,6 @@ fn scatter_serial(wanted: &[(usize, usize)]) -> bool {
         i += run;
     }
     let mut run_pages: Vec<usize> = Vec::new();
-    let mut batch_nonzero: Vec<usize> = Vec::new();
     let mut skip: Vec<bool> = Vec::new();
     let mut r = 0;
     while r < runs.len() {
@@ -1876,21 +1875,6 @@ fn scatter_serial(wanted: &[(usize, usize)]) -> bool {
             r += 1;
         }
         let batch = &runs[r_start..r];
-        if port_on() {
-            for &(start_idx, run_len, is_unmap) in batch {
-                if !is_unmap {
-                    run_pages.clear();
-                    run_pages.extend(wanted[start_idx..start_idx + run_len].iter().map(|&(_, p)| p));
-                    arrange(wanted[start_idx].0, &run_pages);
-                }
-            }
-        }
-        batch_nonzero.clear();
-        for &(start_idx, run_len, is_unmap) in batch {
-            if !is_unmap {
-                batch_nonzero.extend(wanted[start_idx..start_idx + run_len].iter().map(|&(_, p)| p));
-            }
-        }
         let mut costed = Costed::begin(Some(batch_pages));
         let _called = vesper_gpu::timeline::span("the title's XMemMapPhysicalPages");
         let _busy = Busy::begin();
@@ -1898,13 +1882,7 @@ fn scatter_serial(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
-        let all_slices = if batch_nonzero.is_empty() {
-            Vec::new()
-        } else {
-            pages_get(&batch_nonzero)
-        };
         let mut changing = None;
-        let mut slice_off = 0usize;
         for &(start_idx, run_len, is_unmap) in batch {
             let base = wanted[start_idx].0;
             if is_unmap {
@@ -1914,14 +1892,16 @@ fn scatter_serial(wanted: &[(usize, usize)]) -> bool {
                 changing.get_or_insert_with(vesper_gpu::title_memory_remapping);
                 unmap(&mut physical, base, run_len * PAGE);
             } else {
-                let slices = &all_slices[slice_off..slice_off + run_len];
-                slice_off += run_len;
                 run_pages.clear();
                 run_pages.extend(wanted[start_idx..start_idx + run_len].iter().map(|&(_, p)| p));
+                if port_on() {
+                    arrange(base, &run_pages);
+                }
+                let slices = pages_get(&run_pages);
                 if !map_coalesced_run(
                     &mut physical,
                     base,
-                    slices,
+                    &slices,
                     Some(&run_pages),
                     &mut skip,
                     &mut changing,
@@ -2956,19 +2936,23 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    let mut query_size = size;
+    if query_size == 0 && (kind & MEM_RELEASE) != 0 {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { windows_sys::Win32::System::Memory::VirtualQuery(address, &mut info, size_of_val(&info)) } != 0 {
+            query_size = info.RegionSize;
+        }
+    }
+    let clear_len = if size > 0 { size } else { query_size };
+    if clear_len > 0 {
+        physical().clear_holes_overlapping(address as usize, clear_len);
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         if kind & MEM_RELEASE != 0 {
             let at = address as usize;
             LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.0 != at);
             HIGH_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.0 != at);
-        }
-        let mut query_size = size;
-        if query_size == 0 && (kind & MEM_RELEASE) != 0 {
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            if unsafe { windows_sys::Win32::System::Memory::VirtualQuery(address, &mut info, size_of_val(&info)) } != 0 {
-                query_size = info.RegionSize;
-            }
         }
         if (kind & MEM_RELEASE) != 0 && query_size > 0 {
             vesper_gpu::resource::clear_xmem_range(address as u64, query_size as u64);
@@ -4136,5 +4120,92 @@ mod tests {
         // SAFETY: unmapped reservation owned by this test.
         unsafe { assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0) };
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn title_virtual_free_clears_overlapping_holes_on_release_and_coalesce() {
+        let pages = allocate(2);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+
+        // Map and unmap each page separately so two adjacent placeholders exist to coalesce.
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 1, pages[..1].as_ptr()), base as *mut c_void);
+        assert_eq!(
+            XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, pages[1..2].as_ptr()),
+            (base + PAGE) as *mut c_void
+        );
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 1, std::ptr::null()), base as *mut c_void);
+        assert_eq!(XMemMapPhysicalPages((base + PAGE) as *mut c_void, 1, std::ptr::null()), (base + PAGE) as *mut c_void);
+        assert_eq!(physical().holes.get(&base).copied(), Some(PAGE));
+        assert_eq!(physical().holes.get(&(base + PAGE)).copied(), Some(PAGE));
+
+        // Coalescing placeholders must clear overlapping hole tracking before calling VirtualFree.
+        assert_ne!(title_virtual_free(base as *mut c_void, 2 * PAGE, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS), 0);
+        assert!(physical().holes.range(base..base + 2 * PAGE).next().is_none());
+
+        // Re-populate a hole entry across `[base, base + 2 * PAGE)` and confirm MEM_RELEASE clears it too.
+        physical().insert_hole(base, 2 * PAGE);
+        assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
+        assert!(physical().holes.range(base..base + 2 * PAGE).next().is_none());
+
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn scatter_serial_fresh_runs_from_same_section_map_distinct_slices() {
+        // Allocate enough pages in one section and split out fresh non-consecutive pages
+        // across two runs so `arrange()` inside `scatter_serial` operates sequentially.
+        let pages = allocate(8);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(base, 0);
+        let at = |k: usize| base + k * PAGE;
+
+        // Run 1 (pages 0, 2, 4 at at(0)..at(2)) and Run 2 (pages 1, 3, 5 at at(4)..at(6)),
+        // separated by an unmapped slot so `scatter_serial` forms two distinct runs in one batch.
+        let wanted = [
+            (at(0), pages[0]),
+            (at(1), pages[2]),
+            (at(2), pages[4]),
+            (at(4), pages[1]),
+            (at(5), pages[3]),
+            (at(6), pages[5]),
+        ];
+        assert!(scatter_serial(&wanted));
+
+        let slices = pages_get(&[pages[0], pages[2], pages[4], pages[1], pages[3], pages[5]]);
+        let mut seen = std::collections::HashSet::new();
+        for slice in &slices {
+            let s = slice.as_ref().expect("mapped page slice must exist");
+            assert!(
+                seen.insert((Arc::as_ptr(&s.section) as usize, s.index)),
+                "fresh runs must not alias the same backing slice"
+            );
+        }
+
+        // Write distinct markers to every mapped virtual page and confirm no aliasing across runs.
+        for (k, slot) in [0usize, 1, 2, 4, 5, 6].into_iter().enumerate() {
+            // SAFETY: mapped read-write.
+            unsafe { (at(slot) as *mut u64).write(0xE000 + k as u64) };
+        }
+        for (k, slot) in [0usize, 1, 2, 4, 5, 6].into_iter().enumerate() {
+            // SAFETY: mapped read-write.
+            unsafe { assert_eq!((at(slot) as *const u64).read(), 0xE000 + k as u64) };
+        }
+
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 8, std::ptr::null()), base as *mut c_void);
+        assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
     }
 }
