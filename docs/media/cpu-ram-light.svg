@@ -1,112 +1,118 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 320" width="1100" height="320" role="img" aria-label="Vesper Stall Elimination and Current Main Snapshot">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-label="Stall Kills and Current Main Snapshot">
   <defs>
-    <linearGradient id="bgAnodized" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f6f7f9"/>
-      <stop offset="55%" stop-color="#f0f2f5"/>
-      <stop offset="100%" stop-color="#e9ecf1"/>
+    <linearGradient id="metal-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#eef1f5"/>
+      <stop offset="24%" stop-color="#fafbfd"/>
+      <stop offset="50%" stop-color="#dfe4ec"/>
+      <stop offset="78%" stop-color="#eceff4"/>
+      <stop offset="100%" stop-color="#d5dce6"/>
     </linearGradient>
-    <linearGradient id="panelBgLight" x1="0" y1="0" x2="0" y2="1">
+    <radialGradient id="studio-sheen" cx="20%" cy="14%" r="72%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#f2f4f8"/>
+      <stop offset="35%" stop-color="#9aa4b5"/>
+      <stop offset="70%" stop-color="#cbd2de"/>
+      <stop offset="100%" stop-color="#8a94a6"/>
     </linearGradient>
-    <linearGradient id="cardBgLight" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#f9fafb"/>
-      <stop offset="100%" stop-color="#eceff4"/>
-    </linearGradient>
-    <linearGradient id="barPhase0Light" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#b4becb"/>
-      <stop offset="100%" stop-color="#8c96a6"/>
-    </linearGradient>
-    <linearGradient id="barGunmetalLight" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#3a4250"/>
-      <stop offset="50%" stop-color="#0f1116"/>
-      <stop offset="100%" stop-color="#2a313d"/>
-    </linearGradient>
-    <linearGradient id="accentVerticalLight" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#0f1116"/>
-      <stop offset="55%" stop-color="#47505e"/>
-      <stop offset="100%" stop-color="#8c96a6"/>
-    </linearGradient>
-    <linearGradient id="topSpecularLight" x1="0" y1="0" x2="1" y2="0">
+    <linearGradient id="top-catch" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
-      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="18%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.62"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
+    <linearGradient id="bar-old" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#9aa3b2"/>
+      <stop offset="100%" stop-color="#7e8899"/>
+    </linearGradient>
+    <linearGradient id="bar-mid" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#677182"/>
+      <stop offset="100%" stop-color="#4c5464"/>
+    </linearGradient>
+    <linearGradient id="bar-hero" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#151820"/>
+      <stop offset="55%" stop-color="#495264"/>
+      <stop offset="100%" stop-color="#232833"/>
+    </linearGradient>
+    <filter id="card-shadow" x="-5%" y="-8%" width="110%" height="122%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#000000" flood-opacity="0.14"/>
+    </filter>
+    <filter id="brushed-grain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.008 0.78" numOctaves="3" seed="7" result="noise"/>
+      <feColorMatrix type="saturate" values="0" in="noise"/>
+    </filter>
+    <clipPath id="clip-s1"><rect x="10" y="12" width="422" height="366" rx="16"/></clipPath>
+    <clipPath id="clip-s2"><rect x="448" y="12" width="422" height="366" rx="16"/></clipPath>
   </defs>
-
-  <!-- Outer Frame -->
-  <rect x="0.75" y="0.75" width="1098.5" height="318.5" rx="16" fill="url(#bgAnodized)" stroke="#cbd2dc" stroke-width="1"/>
-  <line x1="28" y1="1.75" x2="1072" y2="1.75" stroke="url(#topSpecularLight)" stroke-width="1"/>
-
-  <!-- Left Panel: STALL & LOCK KILLS · PHASE 0 -> 1C -->
-  <g transform="translate(24, 20)">
-    <rect x="0" y="0" width="516" height="280" rx="12" fill="url(#panelBgLight)" stroke="#cbd2dc" stroke-width="0.85"/>
-    <text x="20" y="28" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.9" fill="#0f1116">STALL &amp; LOCK KILLS · PHASE 0 -&gt; 1C</text>
-    <text x="20" y="46" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11" font-weight="500" fill="#5c6676">Top bar: Phase 0 baseline · Bottom bar: Phase 1C residual</text>
-    <line x1="20" y1="58" x2="496" y2="58" stroke="#e1e5ec" stroke-width="0.75"/>
-
-    <g transform="translate(20, 72)" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11.5">
-      <!-- Row 1 -->
-      <text x="0" y="11" fill="#3c434f">Upload Slab Hitch (SEND_OWN)</text>
-      <text x="476" y="11" text-anchor="end" font-weight="700" fill="#0f1116">862.9 ms -&gt; 2.1 ms (-99.8%)</text>
-      <rect x="0" y="19" width="476" height="5" rx="2.5" fill="url(#barPhase0Light)"/>
-      <rect x="0" y="27" width="476" height="6" rx="3" fill="#e2e6ed"/>
-      <rect x="0" y="27" width="6" height="6" rx="3" fill="url(#barGunmetalLight)"/>
-
-      <!-- Row 2 -->
-      <text x="0" y="63" fill="#3c434f">Kernel Lock Contention (WrPushLock)</text>
-      <text x="476" y="63" text-anchor="end" font-weight="700" fill="#0f1116">35.9% -&gt; 4.1% (-88.6%)</text>
-      <rect x="0" y="71" width="476" height="5" rx="2.5" fill="url(#barPhase0Light)"/>
-      <rect x="0" y="79" width="476" height="6" rx="3" fill="#e2e6ed"/>
-      <rect x="0" y="79" width="54.4" height="6" rx="3" fill="url(#barGunmetalLight)"/>
-
-      <!-- Row 3 -->
-      <text x="0" y="115" fill="#3c434f">Submit Ask-Prep Stall</text>
-      <text x="476" y="115" text-anchor="end" font-weight="700" fill="#0f1116">44.1 ms -&gt; 1.3 ms (-97.1%)</text>
-      <rect x="0" y="123" width="476" height="5" rx="2.5" fill="url(#barPhase0Light)"/>
-      <rect x="0" y="131" width="476" height="6" rx="3" fill="#e2e6ed"/>
-      <rect x="0" y="131" width="14" height="6" rx="3" fill="url(#barGunmetalLight)"/>
-
-      <!-- Row 4 -->
-      <text x="0" y="167" fill="#3c434f">Driving &gt;=150 ms Collapse Windows</text>
-      <text x="476" y="167" text-anchor="end" font-weight="700" fill="#0f1116">25 -&gt; 0</text>
-      <rect x="0" y="175" width="476" height="5" rx="2.5" fill="url(#barPhase0Light)"/>
-      <rect x="0" y="183" width="476" height="6" rx="3" fill="#e2e6ed"/>
-      <line x1="1.5" y1="181" x2="1.5" y2="191" stroke="#0f1116" stroke-width="2" stroke-linecap="round"/>
-    </g>
+  <g filter="url(#card-shadow)">
+    <rect x="10" y="12" width="422" height="366" rx="16" fill="url(#metal-card)"/>
   </g>
-
-  <!-- Right Panel: CURRENT MAIN SNAPSHOT · 45635f9 -->
-  <g transform="translate(560, 20)">
-    <rect x="0" y="0" width="516" height="280" rx="12" fill="url(#panelBgLight)" stroke="#cbd2dc" stroke-width="0.85"/>
-    <text x="20" y="28" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.9" fill="#0f1116">CURRENT MAIN SNAPSHOT · 45635f9</text>
-    <text x="20" y="46" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11" font-weight="500" fill="#5c6676">Verified telemetry · Series X Native 1440p (HW RT)</text>
-    <line x1="20" y1="58" x2="496" y2="58" stroke="#e1e5ec" stroke-width="0.75"/>
-
-    <g transform="translate(20, 72)" font-family="Segoe UI, Inter, -apple-system, sans-serif">
-      <!-- Card 1 -->
-      <rect x="0" y="0" width="476" height="42" rx="8" fill="url(#cardBgLight)" stroke="#cbd2dc" stroke-width="0.85"/>
-      <rect x="8" y="9" width="3" height="24" rx="1.5" fill="url(#accentVerticalLight)"/>
-      <text x="22" y="25" font-size="12" font-weight="500" fill="#3c434f">Open-Road GPU Busy</text>
-      <text x="460" y="26" text-anchor="end" font-size="14" font-weight="700" fill="#0f1116">94%</text>
-
-      <!-- Card 2 -->
-      <rect x="0" y="50" width="476" height="42" rx="8" fill="url(#cardBgLight)" stroke="#cbd2dc" stroke-width="0.85"/>
-      <rect x="8" y="59" width="3" height="24" rx="1.5" fill="url(#accentVerticalLight)"/>
-      <text x="22" y="75" font-size="12" font-weight="500" fill="#3c434f">Longest &gt;100 ms Streak</text>
-      <text x="460" y="76" text-anchor="end" font-size="14" font-weight="700" fill="#0f1116">1.27 s (9 frames)</text>
-
-      <!-- Card 3 -->
-      <rect x="0" y="100" width="476" height="42" rx="8" fill="url(#cardBgLight)" stroke="#cbd2dc" stroke-width="0.85"/>
-      <rect x="8" y="109" width="3" height="24" rx="1.5" fill="url(#accentVerticalLight)"/>
-      <text x="22" y="125" font-size="12" font-weight="500" fill="#3c434f">Memory Anomalies (no_room / dropped)</text>
-      <text x="460" y="126" text-anchor="end" font-size="14" font-weight="700" fill="#0f1116">0 / 0</text>
-
-      <!-- Card 4 -->
-      <rect x="0" y="150" width="476" height="42" rx="8" fill="url(#cardBgLight)" stroke="#cbd2dc" stroke-width="0.85"/>
-      <rect x="8" y="159" width="3" height="24" rx="1.5" fill="url(#accentVerticalLight)"/>
-      <text x="22" y="175" font-size="12" font-weight="500" fill="#3c434f">Active Focus</text>
-      <text x="460" y="176" text-anchor="end" font-size="13.5" font-weight="700" fill="#0f1116">Native 1440p 30 FPS (33.3 ms)</text>
-    </g>
+  <g clip-path="url(#clip-s1)">
+    <rect x="10" y="12" width="422" height="366" fill="url(#studio-sheen)"/>
+    <rect x="10" y="12" width="422" height="366" filter="url(#brushed-grain)" opacity="0.032"/>
   </g>
+  <rect x="11" y="13" width="420" height="364" rx="15" fill="none" stroke="#ffffff" stroke-opacity="0.78" stroke-width="1"/>
+  <rect x="10" y="12" width="422" height="366" rx="16" fill="none" stroke="url(#rim-grad)" stroke-width="1.25"/>
+  <line x1="26" y1="12.8" x2="416" y2="12.8" stroke="url(#top-catch)" stroke-width="1"/>
+  <text x="34" y="46" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" letter-spacing="1.8" fill="#11141a">STALL &amp; LOCK KILLS</text>
+  <text x="408" y="46" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="600" letter-spacing="1.4" fill="#5b6474">PHASE 0 -&gt; 1C</text>
+  <text x="34" y="65" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="500" fill="#677182">Top track: Phase 0 baseline  ·  Bottom track: Phase 1C residual</text>
+  <line x1="34" y1="79" x2="408" y2="79" stroke="#c4ccd8" stroke-width="1"/>
+  <text x="34" y="110" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#434c5c">Upload Slab Hitch (SEND_OWN)</text>
+  <text x="408" y="110" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="700" fill="#11141a">862.9 -&gt; 2.1 ms (-99.8%)</text>
+  <rect x="34" y="120" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <rect x="34" y="120" width="359.0" height="6" rx="3" fill="url(#bar-old)"/>
+  <rect x="34" y="131" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <rect x="34" y="131" width="6.0" height="6" rx="3" fill="url(#bar-hero)"/>
+  <text x="34" y="176" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#434c5c">Kernel Lock (WrPushLock)</text>
+  <text x="408" y="176" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="700" fill="#11141a">35.9% -&gt; 4.1% (-88.6%)</text>
+  <rect x="34" y="186" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <rect x="34" y="186" width="344.1" height="6" rx="3" fill="url(#bar-old)"/>
+  <rect x="34" y="197" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <rect x="34" y="197" width="43.0" height="6" rx="3" fill="url(#bar-hero)"/>
+  <text x="34" y="242" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#434c5c">Submit Ask-Prep Stall</text>
+  <text x="408" y="242" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="700" fill="#11141a">44.1 -&gt; 1.3 ms (-97.1%)</text>
+  <rect x="34" y="252" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <rect x="34" y="252" width="329.1" height="6" rx="3" fill="url(#bar-old)"/>
+  <rect x="34" y="263" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <rect x="34" y="263" width="11.2" height="6" rx="3" fill="url(#bar-hero)"/>
+  <text x="34" y="308" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600" fill="#434c5c">Driving &gt;=150 ms Collapses</text>
+  <text x="408" y="308" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="700" fill="#11141a">25 -&gt; 0 windows</text>
+  <rect x="34" y="318" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <rect x="34" y="318" width="314.2" height="6" rx="3" fill="url(#bar-old)"/>
+  <rect x="34" y="329" width="374" height="6" rx="3" fill="#dde2ea" stroke="#c2cad6" stroke-width="0.6"/>
+  <g filter="url(#card-shadow)">
+    <rect x="448" y="12" width="422" height="366" rx="16" fill="url(#metal-card)"/>
+  </g>
+  <g clip-path="url(#clip-s2)">
+    <rect x="448" y="12" width="422" height="366" fill="url(#studio-sheen)"/>
+    <rect x="448" y="12" width="422" height="366" filter="url(#brushed-grain)" opacity="0.032"/>
+  </g>
+  <rect x="449" y="13" width="420" height="364" rx="15" fill="none" stroke="#ffffff" stroke-opacity="0.78" stroke-width="1"/>
+  <rect x="448" y="12" width="422" height="366" rx="16" fill="none" stroke="url(#rim-grad)" stroke-width="1.25"/>
+  <line x1="464" y1="12.8" x2="854" y2="12.8" stroke="url(#top-catch)" stroke-width="1"/>
+  <text x="472" y="46" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" letter-spacing="1.8" fill="#11141a">CURRENT MAIN SNAPSHOT</text>
+  <text x="846" y="46" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="600" letter-spacing="1.4" fill="#5b6474">45635F9</text>
+  <text x="472" y="65" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="500" fill="#677182">Verified Phase 1C · Native 2560x1440 HW RT</text>
+  <line x1="472" y1="79" x2="846" y2="79" stroke="#c4ccd8" stroke-width="1"/>
+  <rect x="472" y="96" width="181" height="114" rx="12" fill="#e1e6ee" stroke="#c4ccd8" stroke-width="1"/>
+  <text x="488" y="122" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" letter-spacing="1.4" fill="#5b6474">OPEN-ROAD GPU BUSY</text>
+  <text x="488" y="164" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#11141a">94%</text>
+  <text x="488" y="188" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" fill="#677182">smooth open-road pacing</text>
+  <rect x="665" y="96" width="181" height="114" rx="12" fill="#e1e6ee" stroke="#c4ccd8" stroke-width="1"/>
+  <text x="681" y="122" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" letter-spacing="1.4" fill="#5b6474">MAX &gt;100 MS STREAK</text>
+  <text x="681" y="164" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#11141a">1.27 s</text>
+  <text x="681" y="188" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" fill="#677182">9 frames · down from 12.26 s</text>
+  <rect x="472" y="222" width="181" height="114" rx="12" fill="#e1e6ee" stroke="#c4ccd8" stroke-width="1"/>
+  <text x="488" y="248" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" letter-spacing="1.4" fill="#5b6474">MEMORY ANOMALIES</text>
+  <text x="488" y="290" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#11141a">0 / 0</text>
+  <text x="488" y="314" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" fill="#677182">no_room / dropped frames</text>
+  <rect x="665" y="222" width="181" height="114" rx="12" fill="#e1e6ee" stroke="#c4ccd8" stroke-width="1"/>
+  <text x="681" y="248" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10" font-weight="700" letter-spacing="1.4" fill="#5b6474">ACTIVE NATIVE TARGET</text>
+  <text x="681" y="290" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.4" fill="#11141a">33.3 ms</text>
+  <text x="681" y="314" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" fill="#677182">30.0 FPS · zero upscaling</text>
+  <text x="659" y="356" text-anchor="middle" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="600" letter-spacing="1.8" fill="#5b6474">SERIES X 2560X1440 NATIVE  ·  ZERO UPSCALING</text>
 </svg>

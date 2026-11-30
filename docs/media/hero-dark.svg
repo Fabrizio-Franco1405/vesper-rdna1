@@ -1,112 +1,159 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 220" width="1100" height="220" role="img" aria-label="Vesper DirectX 12 Compatibility Runtime">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 260" width="880" height="260" role="img" aria-label="Vesper DirectX 12 Compatibility Runtime">
   <defs>
-    <linearGradient id="bgObsidian" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#08090c"/>
-      <stop offset="55%" stop-color="#0d0f14"/>
-      <stop offset="100%" stop-color="#111318"/>
+    <linearGradient id="metal-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14171c"/>
+      <stop offset="24%" stop-color="#1d2129"/>
+      <stop offset="48%" stop-color="#272d37"/>
+      <stop offset="76%" stop-color="#191d24"/>
+      <stop offset="100%" stop-color="#101216"/>
     </linearGradient>
-    <linearGradient id="borderChrome" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#646d7d" stop-opacity="0.7"/>
-      <stop offset="35%" stop-color="#2b303b"/>
-      <stop offset="70%" stop-color="#525a66" stop-opacity="0.65"/>
-      <stop offset="100%" stop-color="#22262f"/>
+    <radialGradient id="studio-sheen" cx="20%" cy="14%" r="72%">
+      <stop offset="0%" stop-color="#e8edf5" stop-opacity="0.10"/>
+      <stop offset="55%" stop-color="#e8edf5" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#e8edf5" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c8696"/>
+      <stop offset="18%" stop-color="#d8dee8"/>
+      <stop offset="52%" stop-color="#4c5360"/>
+      <stop offset="100%" stop-color="#232730"/>
     </linearGradient>
-    <linearGradient id="topSpecular" x1="0" y1="0" x2="1" y2="0">
+    <linearGradient id="top-catch" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
-      <stop offset="28%" stop-color="#c8ced8" stop-opacity="0.4"/>
-      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.65"/>
-      <stop offset="78%" stop-color="#7b8494" stop-opacity="0.25"/>
+      <stop offset="18%" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.27"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="mercuryRibbon" x1="0" y1="0.2" x2="1" y2="0.8">
-      <stop offset="0%" stop-color="#525a66" stop-opacity="0"/>
-      <stop offset="22%" stop-color="#e6eaf0" stop-opacity="0.32"/>
-      <stop offset="48%" stop-color="#ffffff" stop-opacity="0.45"/>
-      <stop offset="72%" stop-color="#7b8494" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#525a66" stop-opacity="0"/>
+    <linearGradient id="bar-old" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3a414d"/>
+      <stop offset="100%" stop-color="#515a6a"/>
     </linearGradient>
-    <linearGradient id="mercuryRibbonSub" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#7b8494" stop-opacity="0"/>
-      <stop offset="35%" stop-color="#c8ced8" stop-opacity="0.24"/>
-      <stop offset="65%" stop-color="#525a66" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#525a66" stop-opacity="0"/>
+    <linearGradient id="bar-mid" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#586273"/>
+      <stop offset="100%" stop-color="#778296"/>
     </linearGradient>
-    <linearGradient id="emblemWell" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#171a22"/>
-      <stop offset="50%" stop-color="#0d0f14"/>
-      <stop offset="100%" stop-color="#13161d"/>
+    <linearGradient id="bar-hero" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#929cae"/>
+      <stop offset="55%" stop-color="#eef2f7"/>
+      <stop offset="100%" stop-color="#b8c1cf"/>
     </linearGradient>
-    <linearGradient id="vFacetLeft" x1="0" y1="0" x2="0.8" y2="1">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="35%" stop-color="#e6eaf0"/>
-      <stop offset="75%" stop-color="#9aa3b2"/>
-      <stop offset="100%" stop-color="#525a66"/>
-    </linearGradient>
-    <linearGradient id="vFacetRight" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#c8ced8"/>
-      <stop offset="45%" stop-color="#7b8494"/>
-      <stop offset="100%" stop-color="#3c434f"/>
-    </linearGradient>
-    <linearGradient id="wordmarkChrome" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="48%" stop-color="#e6eaf0"/>
-      <stop offset="82%" stop-color="#b4bcc9"/>
-      <stop offset="100%" stop-color="#7b8494"/>
-    </linearGradient>
-    <linearGradient id="pillFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#1b1f28"/>
-      <stop offset="100%" stop-color="#101218"/>
-    </linearGradient>
+    <filter id="card-shadow" x="-5%" y="-8%" width="110%" height="122%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#000000" flood-opacity="0.52"/>
+    </filter>
+    <filter id="brushed-grain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.008 0.78" numOctaves="3" seed="7" result="noise"/>
+      <feColorMatrix type="saturate" values="0" in="noise"/>
+    </filter>
+    <clipPath id="clip-hero"><rect x="12" y="12" width="856" height="236" rx="20"/></clipPath>
   </defs>
 
-  <!-- Canvas -->
-  <rect x="0.75" y="0.75" width="1098.5" height="218.5" rx="16" fill="url(#bgObsidian)" stroke="url(#borderChrome)" stroke-width="1"/>
-  <line x1="28" y1="1.5" x2="1072" y2="1.5" stroke="url(#topSpecular)" stroke-width="1"/>
-
-  <!-- Architectural Hairlines -->
-  <g stroke="#2b303b" stroke-width="0.75" opacity="0.55">
-    <line x1="0" y1="176" x2="1100" y2="176"/>
-    <line x1="780" y1="1" x2="1040" y2="219"/>
-    <line x1="870" y1="1" x2="1100" y2="195"/>
+  <defs>
+    <linearGradient id="wm-face" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="35%" stop-color="#d2d8e3"/>
+      <stop offset="72%" stop-color="#8c95a6"/>
+      <stop offset="100%" stop-color="#c8cfd9"/>
+    </linearGradient>
+    <linearGradient id="v-left-face" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#d5dce6"/>
+      <stop offset="100%" stop-color="#8d96a6"/>
+    </linearGradient>
+    <linearGradient id="v-left-bevel" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="50%" stop-color="#eef2f8"/>
+      <stop offset="100%" stop-color="#9aa4b4"/>
+    </linearGradient>
+    <linearGradient id="v-inner-chamfer" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2c313b"/>
+      <stop offset="100%" stop-color="#161920"/>
+    </linearGradient>
+    <linearGradient id="v-right-face" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8a93a3"/>
+      <stop offset="52%" stop-color="#4c5463"/>
+      <stop offset="100%" stop-color="#2b303a"/>
+    </linearGradient>
+    <linearGradient id="v-right-bevel" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#c5cdd9"/>
+      <stop offset="100%" stop-color="#697282"/>
+    </linearGradient>
+    <filter id="emblem-shadow" x="-15%" y="-15%" width="140%" height="145%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#000000" flood-opacity="0.58"/>
+    </filter>
+    <filter id="wm-shadow-fx" x="-5%" y="-15%" width="110%" height="140%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="1.8" flood-color="#030406" flood-opacity="0.75"/>
+    </filter>
+  </defs>
+  <g filter="url(#card-shadow)">
+    <rect x="12" y="12" width="856" height="236" rx="20" fill="url(#metal-card)"/>
   </g>
-
-  <!-- Flowing Liquid-Mercury Specular Ribbons -->
-  <path d="M 18 148 C 180 62, 340 166, 560 96 C 760 34, 930 132, 1086 58"
-        fill="none" stroke="url(#mercuryRibbon)" stroke-width="2.2"/>
-  <path d="M 18 162 C 210 88, 370 184, 590 116 C 790 54, 945 144, 1086 78"
-        fill="none" stroke="url(#mercuryRibbonSub)" stroke-width="1"/>
-
-  <!-- Sculpted Liquid-Metal V Emblem -->
-  <g transform="translate(46, 48)">
-    <rect x="0" y="0" width="124" height="124" rx="24" fill="url(#emblemWell)" stroke="#383f4d" stroke-width="1"/>
-    <rect x="4" y="4" width="116" height="116" rx="20" fill="none" stroke="#646d7d" stroke-opacity="0.28" stroke-width="0.75"/>
-    <!-- Mercury halo arc inside emblem -->
-    <path d="M 14 84 C 36 44, 86 92, 110 38" fill="none" stroke="url(#mercuryRibbon)" stroke-width="2"/>
-    <!-- Left bright specular facet of V -->
-    <polygon points="28,30 47,30 62,80 62,98 53,98" fill="url(#vFacetLeft)"/>
-    <!-- Right brushed steel facet of V -->
-    <polygon points="96,30 77,30 62,80 62,98 71,98" fill="url(#vFacetRight)"/>
-    <!-- Crisp central ridge & outer bevel hairline -->
-    <line x1="62" y1="80" x2="62" y2="98" stroke="#ffffff" stroke-opacity="0.75" stroke-width="0.85"/>
-    <polygon points="28,30 47,30 62,80 77,30 96,30 71,98 53,98" fill="none" stroke="#e6eaf0" stroke-opacity="0.35" stroke-width="0.75"/>
+  <g clip-path="url(#clip-hero)">
+    <rect x="12" y="12" width="856" height="236" fill="url(#studio-sheen)"/>
+    <rect x="12" y="12" width="856" height="236" filter="url(#brushed-grain)" opacity="0.042"/>
   </g>
-
-  <!-- Wordmark & Subtitle -->
-  <text x="202" y="96" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="52" font-weight="800" letter-spacing="11" fill="url(#wordmarkChrome)">VESPER</text>
-  <text x="204" y="128" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="16" font-weight="500" letter-spacing="0.4" fill="#a8b1bf">DirectX 12 Compatibility Runtime · Windows x64</text>
-
-  <!-- Monochrome Metallic Spec Pills -->
-  <g transform="translate(204, 152)" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.2">
-    <rect x="0" y="0" width="266" height="28" rx="14" fill="url(#pillFill)" stroke="#4c5463" stroke-width="0.85"/>
-    <text x="133" y="18" text-anchor="middle" fill="#e6eaf0">Target: Native Series X 1440p · 30 FPS</text>
-
-    <rect x="276" y="0" width="264" height="28" rx="14" fill="url(#pillFill)" stroke="#414855" stroke-width="0.85"/>
-    <text x="408" y="18" text-anchor="middle" fill="#cfd6e0">No Upscaling / Frame Gen Until 30 FPS</text>
-
-    <rect x="550" y="0" width="224" height="28" rx="14" fill="url(#pillFill)" stroke="#414855" stroke-width="0.85"/>
-    <text x="662" y="18" text-anchor="middle" fill="#cfd6e0">Rust 2024 · DX12 Agility 1.614.1</text>
-
-    <rect x="784" y="0" width="76" height="28" rx="14" fill="url(#pillFill)" stroke="#414855" stroke-width="0.85"/>
-    <text x="822" y="18" text-anchor="middle" fill="#aeb7c6">GPL-3.0</text>
+  <rect x="13" y="13" width="854" height="234" rx="19" fill="none" stroke="#060709" stroke-opacity="0.65" stroke-width="1"/>
+  <rect x="12" y="12" width="856" height="236" rx="20" fill="none" stroke="url(#rim-grad)" stroke-width="1.25"/>
+  <line x1="32" y1="12.8" x2="848" y2="12.8" stroke="url(#top-catch)" stroke-width="1"/>
+  <g filter="url(#emblem-shadow)">
+    <!-- Outer left machined chamfer edge -->
+    <polygon points="52,58 58,58 106,156 100,156" fill="url(#v-left-bevel)"/>
+    <!-- Left primary brushed blade -->
+    <polygon points="58,58 80,58 106,118 106,156" fill="url(#v-left-face)"/>
+    <!-- Inner left-facing recessed bevel -->
+    <polygon points="80,58 86,63 106,110 106,118" fill="url(#v-inner-chamfer)"/>
+    <!-- Right satin titanium blade -->
+    <polygon points="154,58 132,58 106,118 106,156" fill="url(#v-right-face)"/>
+    <!-- Inner right-facing highlight chamfer -->
+    <polygon points="132,58 126,63 106,110 106,118" fill="url(#v-right-bevel)" opacity="0.55"/>
+    <!-- Outer right chamfer edge -->
+    <polygon points="160,58 154,58 106,156 112,156" fill="url(#v-right-bevel)" opacity="0.82"/>
+    <!-- Crisp CNC specular edges & top cut highlights -->
+    <line x1="52" y1="58" x2="80" y2="58" stroke="#ffffff" stroke-opacity="0.75" stroke-width="1.2"/>
+    <line x1="132" y1="58" x2="160" y2="58" stroke="#ffffff" stroke-opacity="0.75" stroke-width="1.0"/>
+    <line x1="52" y1="58" x2="100" y2="156" stroke="#b4becd" stroke-width="0.8"/>
+    <line x1="160" y1="58" x2="112" y2="156" stroke="#b4becd" stroke-opacity="0.65" stroke-width="0.8"/>
+    <line x1="106" y1="110" x2="106" y2="156" stroke="#f5f7fa" stroke-opacity="0.85" stroke-width="1.0"/>
   </g>
+  <g transform="translate(196, 68) scale(1.26)">
+    <g filter="url(#wm-shadow-fx)">
+      <!-- Bottom-right dark bevel -->
+      <path d="M 271.48 8.35 L 271.48 22.50 L 279.14 22.50 C 282.04 22.50 284.20 21.88 285.63 20.62 C 287.06 19.36 287.78 17.63 287.78 15.43 C 287.78 13.19 287.06 11.45 285.63 10.21 C 284.20 8.97 282.04 8.35 279.14 8.35 L 271.48 8.35 Z
+M 169.21 8.35 L 169.21 22.45 L 176.87 22.45 C 179.77 22.45 181.93 21.83 183.36 20.59 C 184.79 19.35 185.51 17.63 185.51 15.43 C 185.51 13.19 184.79 11.45 183.36 10.21 C 181.93 8.97 179.77 8.35 176.87 8.35 L 169.21 8.35 Z
+M 262.08 0.70 L 279.43 0.70 C 285.07 0.70 289.46 2.00 292.59 4.61 C 295.72 7.22 297.29 10.83 297.29 15.43 C 297.29 18.44 296.57 21.04 295.14 23.23 C 293.71 25.41 291.68 27.09 289.05 28.25 L 288.97 28.27 L 298.04 41.30 L 287.89 41.30 L 280.08 29.95 L 279.66 29.99 L 271.48 29.99 L 271.48 41.30 L 262.08 41.30 L 262.08 0.70 Z
+M 212.83 0.70 L 243.40 0.70 L 243.52 8.24 L 222.06 8.24 L 222.10 17.05 L 241.02 17.11 L 241.02 24.36 L 222.13 24.30 L 222.17 33.76 L 244.21 33.76 L 244.27 41.30 L 212.89 41.30 L 212.83 0.70 Z
+M 159.81 0.70 L 177.39 0.70 C 181.02 0.70 184.15 1.29 186.78 2.47 C 189.41 3.64 191.44 5.34 192.87 7.54 C 194.30 9.74 195.02 12.37 195.02 15.43 C 195.02 18.44 194.30 21.05 192.87 23.26 C 191.44 25.46 189.41 27.15 186.78 28.33 C 184.15 29.51 181.02 30.10 177.39 30.10 L 169.21 30.10 L 169.21 41.30 L 159.81 41.30 L 159.81 0.70 Z
+M 62.18 0.70 L 92.75 0.70 L 92.87 8.24 L 71.41 8.24 L 71.45 17.05 L 90.37 17.11 L 90.37 24.36 L 71.48 24.30 L 71.52 33.76 L 93.56 33.76 L 93.62 41.30 L 62.24 41.30 L 62.18 0.70 Z
+M 0.00 0.70 L 10.15 0.70 L 22.50 29.69 L 35.03 0.70 L 44.37 0.70 L 26.80 41.30 L 17.52 41.30 L 0.00 0.70 Z
+M 126.17 0.00 C 128.72 0.00 131.23 0.30 133.71 0.90 C 136.18 1.50 138.37 2.40 140.26 3.60 L 137.36 10.73 C 135.47 9.65 133.57 8.85 131.68 8.32 C 129.78 7.80 127.93 7.54 126.11 7.54 C 124.29 7.54 122.80 7.75 121.64 8.18 C 120.48 8.60 119.65 9.15 119.15 9.83 C 118.65 10.51 118.39 11.29 118.39 12.18 C 118.39 13.22 118.82 14.06 119.67 14.70 C 120.52 15.34 121.64 15.85 123.03 16.24 C 124.43 16.63 125.96 17.01 127.65 17.40 C 129.33 17.79 131.01 18.23 132.69 18.73 C 134.37 19.24 135.91 19.91 137.30 20.76 C 138.69 21.61 139.83 22.74 140.70 24.13 C 141.56 25.52 142.00 27.28 142.00 29.41 C 142.00 31.69 141.36 33.78 140.09 35.67 C 138.81 37.56 136.91 39.09 134.37 40.25 C 131.84 41.41 128.64 41.99 124.77 41.99 C 121.53 41.99 118.41 41.56 115.44 40.69 C 112.46 39.82 110.06 38.69 108.24 37.29 L 111.43 30.22 C 113.17 31.46 115.23 32.47 117.61 33.26 C 119.99 34.06 122.40 34.45 124.83 34.45 C 126.69 34.45 128.19 34.27 129.33 33.90 C 130.47 33.53 131.31 33.02 131.85 32.36 C 132.39 31.71 132.66 30.95 132.66 30.10 C 132.66 29.02 132.24 28.16 131.39 27.52 C 130.54 26.88 129.41 26.36 128.02 25.95 C 126.63 25.55 125.09 25.16 123.41 24.79 C 121.73 24.43 120.05 23.97 118.37 23.43 C 116.68 22.89 115.15 22.19 113.75 21.34 C 112.36 20.49 111.23 19.37 110.36 17.98 C 109.49 16.59 109.06 14.81 109.06 12.64 C 109.06 10.32 109.68 8.21 110.94 6.29 C 112.20 4.38 114.09 2.85 116.62 1.71 C 119.16 0.57 122.34 0.00 126.17 0.00 Z" transform="translate(0.75, 0.9)" fill="#090b0e" fill-opacity="0.85" fill-rule="evenodd"/>
+      <!-- Top-left bright specular bevel -->
+      <path d="M 271.48 8.35 L 271.48 22.50 L 279.14 22.50 C 282.04 22.50 284.20 21.88 285.63 20.62 C 287.06 19.36 287.78 17.63 287.78 15.43 C 287.78 13.19 287.06 11.45 285.63 10.21 C 284.20 8.97 282.04 8.35 279.14 8.35 L 271.48 8.35 Z
+M 169.21 8.35 L 169.21 22.45 L 176.87 22.45 C 179.77 22.45 181.93 21.83 183.36 20.59 C 184.79 19.35 185.51 17.63 185.51 15.43 C 185.51 13.19 184.79 11.45 183.36 10.21 C 181.93 8.97 179.77 8.35 176.87 8.35 L 169.21 8.35 Z
+M 262.08 0.70 L 279.43 0.70 C 285.07 0.70 289.46 2.00 292.59 4.61 C 295.72 7.22 297.29 10.83 297.29 15.43 C 297.29 18.44 296.57 21.04 295.14 23.23 C 293.71 25.41 291.68 27.09 289.05 28.25 L 288.97 28.27 L 298.04 41.30 L 287.89 41.30 L 280.08 29.95 L 279.66 29.99 L 271.48 29.99 L 271.48 41.30 L 262.08 41.30 L 262.08 0.70 Z
+M 212.83 0.70 L 243.40 0.70 L 243.52 8.24 L 222.06 8.24 L 222.10 17.05 L 241.02 17.11 L 241.02 24.36 L 222.13 24.30 L 222.17 33.76 L 244.21 33.76 L 244.27 41.30 L 212.89 41.30 L 212.83 0.70 Z
+M 159.81 0.70 L 177.39 0.70 C 181.02 0.70 184.15 1.29 186.78 2.47 C 189.41 3.64 191.44 5.34 192.87 7.54 C 194.30 9.74 195.02 12.37 195.02 15.43 C 195.02 18.44 194.30 21.05 192.87 23.26 C 191.44 25.46 189.41 27.15 186.78 28.33 C 184.15 29.51 181.02 30.10 177.39 30.10 L 169.21 30.10 L 169.21 41.30 L 159.81 41.30 L 159.81 0.70 Z
+M 62.18 0.70 L 92.75 0.70 L 92.87 8.24 L 71.41 8.24 L 71.45 17.05 L 90.37 17.11 L 90.37 24.36 L 71.48 24.30 L 71.52 33.76 L 93.56 33.76 L 93.62 41.30 L 62.24 41.30 L 62.18 0.70 Z
+M 0.00 0.70 L 10.15 0.70 L 22.50 29.69 L 35.03 0.70 L 44.37 0.70 L 26.80 41.30 L 17.52 41.30 L 0.00 0.70 Z
+M 126.17 0.00 C 128.72 0.00 131.23 0.30 133.71 0.90 C 136.18 1.50 138.37 2.40 140.26 3.60 L 137.36 10.73 C 135.47 9.65 133.57 8.85 131.68 8.32 C 129.78 7.80 127.93 7.54 126.11 7.54 C 124.29 7.54 122.80 7.75 121.64 8.18 C 120.48 8.60 119.65 9.15 119.15 9.83 C 118.65 10.51 118.39 11.29 118.39 12.18 C 118.39 13.22 118.82 14.06 119.67 14.70 C 120.52 15.34 121.64 15.85 123.03 16.24 C 124.43 16.63 125.96 17.01 127.65 17.40 C 129.33 17.79 131.01 18.23 132.69 18.73 C 134.37 19.24 135.91 19.91 137.30 20.76 C 138.69 21.61 139.83 22.74 140.70 24.13 C 141.56 25.52 142.00 27.28 142.00 29.41 C 142.00 31.69 141.36 33.78 140.09 35.67 C 138.81 37.56 136.91 39.09 134.37 40.25 C 131.84 41.41 128.64 41.99 124.77 41.99 C 121.53 41.99 118.41 41.56 115.44 40.69 C 112.46 39.82 110.06 38.69 108.24 37.29 L 111.43 30.22 C 113.17 31.46 115.23 32.47 117.61 33.26 C 119.99 34.06 122.40 34.45 124.83 34.45 C 126.69 34.45 128.19 34.27 129.33 33.90 C 130.47 33.53 131.31 33.02 131.85 32.36 C 132.39 31.71 132.66 30.95 132.66 30.10 C 132.66 29.02 132.24 28.16 131.39 27.52 C 130.54 26.88 129.41 26.36 128.02 25.95 C 126.63 25.55 125.09 25.16 123.41 24.79 C 121.73 24.43 120.05 23.97 118.37 23.43 C 116.68 22.89 115.15 22.19 113.75 21.34 C 112.36 20.49 111.23 19.37 110.36 17.98 C 109.49 16.59 109.06 14.81 109.06 12.64 C 109.06 10.32 109.68 8.21 110.94 6.29 C 112.20 4.38 114.09 2.85 116.62 1.71 C 119.16 0.57 122.34 0.00 126.17 0.00 Z" transform="translate(-0.7, -0.8)" fill="#ffffff" fill-opacity="0.78" fill-rule="evenodd"/>
+      <!-- Main brushed metallic face + crisp rim stroke -->
+      <path d="M 271.48 8.35 L 271.48 22.50 L 279.14 22.50 C 282.04 22.50 284.20 21.88 285.63 20.62 C 287.06 19.36 287.78 17.63 287.78 15.43 C 287.78 13.19 287.06 11.45 285.63 10.21 C 284.20 8.97 282.04 8.35 279.14 8.35 L 271.48 8.35 Z
+M 169.21 8.35 L 169.21 22.45 L 176.87 22.45 C 179.77 22.45 181.93 21.83 183.36 20.59 C 184.79 19.35 185.51 17.63 185.51 15.43 C 185.51 13.19 184.79 11.45 183.36 10.21 C 181.93 8.97 179.77 8.35 176.87 8.35 L 169.21 8.35 Z
+M 262.08 0.70 L 279.43 0.70 C 285.07 0.70 289.46 2.00 292.59 4.61 C 295.72 7.22 297.29 10.83 297.29 15.43 C 297.29 18.44 296.57 21.04 295.14 23.23 C 293.71 25.41 291.68 27.09 289.05 28.25 L 288.97 28.27 L 298.04 41.30 L 287.89 41.30 L 280.08 29.95 L 279.66 29.99 L 271.48 29.99 L 271.48 41.30 L 262.08 41.30 L 262.08 0.70 Z
+M 212.83 0.70 L 243.40 0.70 L 243.52 8.24 L 222.06 8.24 L 222.10 17.05 L 241.02 17.11 L 241.02 24.36 L 222.13 24.30 L 222.17 33.76 L 244.21 33.76 L 244.27 41.30 L 212.89 41.30 L 212.83 0.70 Z
+M 159.81 0.70 L 177.39 0.70 C 181.02 0.70 184.15 1.29 186.78 2.47 C 189.41 3.64 191.44 5.34 192.87 7.54 C 194.30 9.74 195.02 12.37 195.02 15.43 C 195.02 18.44 194.30 21.05 192.87 23.26 C 191.44 25.46 189.41 27.15 186.78 28.33 C 184.15 29.51 181.02 30.10 177.39 30.10 L 169.21 30.10 L 169.21 41.30 L 159.81 41.30 L 159.81 0.70 Z
+M 62.18 0.70 L 92.75 0.70 L 92.87 8.24 L 71.41 8.24 L 71.45 17.05 L 90.37 17.11 L 90.37 24.36 L 71.48 24.30 L 71.52 33.76 L 93.56 33.76 L 93.62 41.30 L 62.24 41.30 L 62.18 0.70 Z
+M 0.00 0.70 L 10.15 0.70 L 22.50 29.69 L 35.03 0.70 L 44.37 0.70 L 26.80 41.30 L 17.52 41.30 L 0.00 0.70 Z
+M 126.17 0.00 C 128.72 0.00 131.23 0.30 133.71 0.90 C 136.18 1.50 138.37 2.40 140.26 3.60 L 137.36 10.73 C 135.47 9.65 133.57 8.85 131.68 8.32 C 129.78 7.80 127.93 7.54 126.11 7.54 C 124.29 7.54 122.80 7.75 121.64 8.18 C 120.48 8.60 119.65 9.15 119.15 9.83 C 118.65 10.51 118.39 11.29 118.39 12.18 C 118.39 13.22 118.82 14.06 119.67 14.70 C 120.52 15.34 121.64 15.85 123.03 16.24 C 124.43 16.63 125.96 17.01 127.65 17.40 C 129.33 17.79 131.01 18.23 132.69 18.73 C 134.37 19.24 135.91 19.91 137.30 20.76 C 138.69 21.61 139.83 22.74 140.70 24.13 C 141.56 25.52 142.00 27.28 142.00 29.41 C 142.00 31.69 141.36 33.78 140.09 35.67 C 138.81 37.56 136.91 39.09 134.37 40.25 C 131.84 41.41 128.64 41.99 124.77 41.99 C 121.53 41.99 118.41 41.56 115.44 40.69 C 112.46 39.82 110.06 38.69 108.24 37.29 L 111.43 30.22 C 113.17 31.46 115.23 32.47 117.61 33.26 C 119.99 34.06 122.40 34.45 124.83 34.45 C 126.69 34.45 128.19 34.27 129.33 33.90 C 130.47 33.53 131.31 33.02 131.85 32.36 C 132.39 31.71 132.66 30.95 132.66 30.10 C 132.66 29.02 132.24 28.16 131.39 27.52 C 130.54 26.88 129.41 26.36 128.02 25.95 C 126.63 25.55 125.09 25.16 123.41 24.79 C 121.73 24.43 120.05 23.97 118.37 23.43 C 116.68 22.89 115.15 22.19 113.75 21.34 C 112.36 20.49 111.23 19.37 110.36 17.98 C 109.49 16.59 109.06 14.81 109.06 12.64 C 109.06 10.32 109.68 8.21 110.94 6.29 C 112.20 4.38 114.09 2.85 116.62 1.71 C 119.16 0.57 122.34 0.00 126.17 0.00 Z" fill="url(#wm-face)" stroke="#9da6b5" stroke-width="0.55" stroke-linejoin="round" fill-rule="evenodd"/>
+    </g>
+  </g>
+  <text x="828" y="46" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="600" letter-spacing="2.6" fill="#7e8899">SERIES X · NATIVE 1440P</text>
+  <text x="198" y="148" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="500" letter-spacing="2.3" fill="#a6b0bf">DIRECTX 12 COMPATIBILITY RUNTIME  ·  WINDOWS X64</text>
+
+  <line x1="48" y1="188" x2="832" y2="188" stroke="#2c323e" stroke-width="1"/>
+  <text x="48" y="218" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="600" letter-spacing="1.2" fill="#f1f4f8">TARGET: NATIVE 1440P · 30 FPS</text>
+  <text x="275" y="218" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" fill="#6e7787">|</text>
+  <text x="291" y="218" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" letter-spacing="1.0" fill="#a6b0bf">NO UPSCALING / FRAME GEN UNTIL 30 FPS</text>
+  <text x="615" y="218" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" fill="#6e7787">|</text>
+  <text x="631" y="218" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" letter-spacing="1.1" fill="#a6b0bf">AGILITY 1.614.1</text>
+  <text x="752" y="218" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="500" fill="#6e7787">|</text>
+  <text x="832" y="218" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11" font-weight="600" letter-spacing="1.2" fill="#7e8899">GPL-3.0</text>
 </svg>
