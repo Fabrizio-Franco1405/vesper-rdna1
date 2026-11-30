@@ -1,7 +1,7 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg">
-  <img src="docs/media/hero-dark.svg" alt="Vesper: DirectX 12 Compatibility & Renderer-Porting Runtime for Windows x64">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.svg?v=2">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.svg?v=2">
+  <img src="docs/media/hero-dark.svg?v=2" alt="Vesper: DirectX 12 Compatibility & Renderer-Porting Runtime for Windows x64">
 </picture>
 
 # Vesper
@@ -42,15 +42,15 @@ Real driving telemetry across diverse CPUs, GPUs, drivers, and RAM sizes is the 
 All runs below were captured during active open-world driving on **Windows 11**, **AMD Ryzen 7 5800X3D** (8C/16T), **32 GB DDR4**, and **AMD Radeon RX 9070 XT (16 GB VRAM, SAM/ReBAR ON)** using **DirectX 12 Agility SDK `1.614.1`** at **Series X `2560x1440` Native (`VESPER_RENDER_SCALE=1.0`, HW RT)**.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/perf-progression-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/perf-progression-light.svg">
-  <img src="docs/media/perf-progression-dark.svg" alt="Vesper Performance Progression Chart (Phase 0 to Phase 1C)">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/perf-progression-dark.svg?v=2">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/perf-progression-light.svg?v=2">
+  <img src="docs/media/perf-progression-dark.svg?v=2" alt="Vesper Performance Progression Chart (Phase 0 to Phase 1C)">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/cpu-ram-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/media/cpu-ram-light.svg">
-  <img src="docs/media/cpu-ram-dark.svg" alt="Vesper Tail Latency, Collapse Windows, and Kernel Overhead Reduction">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/cpu-ram-dark.svg?v=2">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/cpu-ram-light.svg?v=2">
+  <img src="docs/media/cpu-ram-dark.svg?v=2" alt="Vesper Tail Latency, Collapse Windows, and Kernel Overhead Reduction">
 </picture>
 
 | Milestone (`commit`) | p50 FPS (ms) | p95 ms | p99 ms (1% Low) | Frames >100 ms | Max >100 ms Streak | GPU Busy (Fast / Slow) | Driving `>=150 ms` Windows / Notes |

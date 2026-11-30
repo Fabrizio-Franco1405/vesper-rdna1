@@ -1,186 +1,147 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 564" width="880" height="564" role="img" aria-label="Verified Driving Telemetry Progression">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 494" width="1100" height="494" role="img" aria-label="Vesper Verified Driving Telemetry Progression">
   <defs>
-    <linearGradient id="metal-card" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#14171c"/>
-      <stop offset="24%" stop-color="#1d2129"/>
-      <stop offset="48%" stop-color="#272d37"/>
-      <stop offset="76%" stop-color="#191d24"/>
-      <stop offset="100%" stop-color="#101216"/>
+    <linearGradient id="bgObsidian" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#08090c"/>
+      <stop offset="55%" stop-color="#0d0f14"/>
+      <stop offset="100%" stop-color="#111318"/>
     </linearGradient>
-    <radialGradient id="studio-sheen" cx="20%" cy="14%" r="72%">
-      <stop offset="0%" stop-color="#e8edf5" stop-opacity="0.10"/>
-      <stop offset="55%" stop-color="#e8edf5" stop-opacity="0.02"/>
-      <stop offset="100%" stop-color="#e8edf5" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#7c8696"/>
-      <stop offset="18%" stop-color="#d8dee8"/>
-      <stop offset="52%" stop-color="#4c5360"/>
-      <stop offset="100%" stop-color="#232730"/>
+    <linearGradient id="panelBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#141821"/>
+      <stop offset="100%" stop-color="#0d0f15"/>
     </linearGradient>
-    <linearGradient id="top-catch" x1="0%" y1="0%" x2="100%" y2="0%">
+    <linearGradient id="chromeTrack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151a24"/>
+      <stop offset="100%" stop-color="#1c212d"/>
+    </linearGradient>
+    <linearGradient id="barP0" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38404d"/>
+      <stop offset="100%" stop-color="#545d6b"/>
+    </linearGradient>
+    <linearGradient id="barP1A" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#505868"/>
+      <stop offset="100%" stop-color="#737d8f"/>
+    </linearGradient>
+    <linearGradient id="barP1B" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#697384"/>
+      <stop offset="100%" stop-color="#9aa4b4"/>
+    </linearGradient>
+    <linearGradient id="barChrome" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8791a2"/>
+      <stop offset="35%" stop-color="#e8ecf2"/>
+      <stop offset="68%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cbd2dc"/>
+    </linearGradient>
+    <linearGradient id="topSpecular" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
-      <stop offset="18%" stop-color="#ffffff" stop-opacity="0.42"/>
-      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.27"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.55"/>
       <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="bar-old" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#3a414d"/>
-      <stop offset="100%" stop-color="#515a6a"/>
-    </linearGradient>
-    <linearGradient id="bar-mid" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#586273"/>
-      <stop offset="100%" stop-color="#778296"/>
-    </linearGradient>
-    <linearGradient id="bar-hero" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#929cae"/>
-      <stop offset="55%" stop-color="#eef2f7"/>
-      <stop offset="100%" stop-color="#b8c1cf"/>
-    </linearGradient>
-    <filter id="card-shadow" x="-5%" y="-8%" width="110%" height="122%">
-      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#000000" flood-opacity="0.52"/>
-    </filter>
-    <filter id="brushed-grain" x="0%" y="0%" width="100%" height="100%">
-      <feTurbulence type="fractalNoise" baseFrequency="0.008 0.78" numOctaves="3" seed="7" result="noise"/>
-      <feColorMatrix type="saturate" values="0" in="noise"/>
-    </filter>
-    <clipPath id="clip-c1"><rect x="10" y="68" width="422" height="234" rx="16"/></clipPath>
-    <clipPath id="clip-c2"><rect x="448" y="68" width="422" height="234" rx="16"/></clipPath>
-    <clipPath id="clip-c3"><rect x="10" y="316" width="422" height="234" rx="16"/></clipPath>
-    <clipPath id="clip-c4"><rect x="448" y="316" width="422" height="234" rx="16"/></clipPath>
   </defs>
-  <text x="12" y="28" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="14" font-weight="700" letter-spacing="2.0" fill="#f1f4f8">VERIFIED DRIVING TELEMETRY  ·  SERIES X NATIVE 1440P (HW RT)</text>
-  <text x="12" y="49" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">RX 9070 XT 16 GB  ·  Ryzen 7 5800X3D  ·  32 GB DDR4  ·  Same Open-World Route</text>
-  <g filter="url(#card-shadow)">
-    <rect x="10" y="68" width="422" height="234" rx="16" fill="url(#metal-card)"/>
+
+  <!-- Outer Frame -->
+  <rect x="0.75" y="0.75" width="1098.5" height="492.5" rx="16" fill="url(#bgObsidian)" stroke="#2d333f" stroke-width="1"/>
+  <line x1="28" y1="1.6" x2="1072" y2="1.6" stroke="url(#topSpecular)" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="36" font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="16" font-weight="700" letter-spacing="1.2" fill="#f4f6f9">VERIFIED DRIVING TELEMETRY · SERIES X NATIVE 1440P (HW RT)</text>
+  <text x="28" y="57" font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5" font-weight="500" fill="#9ca5b5">RX 9070 XT 16 GB · Ryzen 7 5800X3D · 32 GB DDR4 · Same Open-World Route</text>
+  <line x1="28" y1="71" x2="1072" y2="71" stroke="#242934" stroke-width="0.8"/>
+
+  <g transform="translate(28, 84)">
+    <rect x="0" y="0" width="514" height="190" rx="12" fill="url(#panelBg)" stroke="#2b313e" stroke-width="0.9"/>
+    <text x="18" y="25" font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.8" fill="#e1e6ef">p95 FRAME TIME (MS, LOWER IS BETTER)</text>
+    <line x1="18" y1="36" x2="496" y2="36" stroke="#232833" stroke-width="0.8"/>
+    <g font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5">
+      <text x="18" y="56" font-weight="500" fill="#a4adbc">Phase 0 [8daed29]</text>
+      <text x="496" y="56" text-anchor="end" font-weight="500" fill="#a4adbc">216.4 ms</text>
+      <rect x="18" y="62" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="62" width="431.0" height="8" rx="4" fill="url(#barP0)"/>
+      <text x="18" y="89" font-weight="500" fill="#b8c1cf">Phase 1A [04e1a70]</text>
+      <text x="496" y="89" text-anchor="end" font-weight="500" fill="#b8c1cf">176.4 ms</text>
+      <rect x="18" y="95" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="95" width="351.3" height="8" rx="4" fill="url(#barP1A)"/>
+      <text x="18" y="122" font-weight="500" fill="#d4dae4">Phase 1B [52bda3b]</text>
+      <text x="496" y="122" text-anchor="end" font-weight="500" fill="#d4dae4">154.2 ms</text>
+      <rect x="18" y="128" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="128" width="307.1" height="8" rx="4" fill="url(#barP1B)"/>
+      <text x="18" y="155" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="155" text-anchor="end" font-weight="700" fill="#ffffff">131.3 ms (-39.3%)</text>
+      <rect x="18" y="161" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="161" width="261.5" height="8" rx="4" fill="url(#barChrome)"/>
+    </g>
   </g>
-  <g clip-path="url(#clip-c1)">
-    <rect x="10" y="68" width="422" height="234" fill="url(#studio-sheen)"/>
-    <rect x="10" y="68" width="422" height="234" filter="url(#brushed-grain)" opacity="0.042"/>
+  <g transform="translate(558, 84)">
+    <rect x="0" y="0" width="514" height="190" rx="12" fill="url(#panelBg)" stroke="#2b313e" stroke-width="0.9"/>
+    <text x="18" y="25" font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.8" fill="#e1e6ef">p99 FRAME TIME / 1% LOW</text>
+    <line x1="18" y1="36" x2="496" y2="36" stroke="#232833" stroke-width="0.8"/>
+    <g font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5">
+      <text x="18" y="56" font-weight="500" fill="#a4adbc">Phase 0 [8daed29]</text>
+      <text x="496" y="56" text-anchor="end" font-weight="500" fill="#a4adbc">436.1 ms (2.29 FPS)</text>
+      <rect x="18" y="62" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="62" width="434.3" height="8" rx="4" fill="url(#barP0)"/>
+      <text x="18" y="89" font-weight="500" fill="#b8c1cf">Phase 1A [04e1a70]</text>
+      <text x="496" y="89" text-anchor="end" font-weight="500" fill="#b8c1cf">313.6 ms (3.19 FPS)</text>
+      <rect x="18" y="95" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="95" width="312.3" height="8" rx="4" fill="url(#barP1A)"/>
+      <text x="18" y="122" font-weight="500" fill="#d4dae4">Phase 1B [52bda3b]</text>
+      <text x="496" y="122" text-anchor="end" font-weight="500" fill="#d4dae4">233.9 ms (4.28 FPS)</text>
+      <rect x="18" y="128" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="128" width="232.9" height="8" rx="4" fill="url(#barP1B)"/>
+      <text x="18" y="155" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="155" text-anchor="end" font-weight="700" fill="#ffffff">221.4 ms (4.52 FPS · +97.4%)</text>
+      <rect x="18" y="161" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="161" width="220.5" height="8" rx="4" fill="url(#barChrome)"/>
+    </g>
   </g>
-  <rect x="11" y="69" width="420" height="232" rx="15" fill="none" stroke="#060709" stroke-opacity="0.65" stroke-width="1"/>
-  <rect x="10" y="68" width="422" height="234" rx="16" fill="none" stroke="url(#rim-grad)" stroke-width="1.25"/>
-  <line x1="26" y1="68.8" x2="416" y2="68.8" stroke="url(#top-catch)" stroke-width="1"/>
-  <text x="32" y="98" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.8" fill="#7e8899">p95 FRAME TIME</text>
-  <rect x="314" y="82" width="96" height="22" rx="11" fill="#151920" stroke="#4b5362" stroke-width="1"/>
-  <text x="362.0" y="97" text-anchor="middle" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#e2e7f0">-39.3%</text>
-  <text x="32" y="136" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.3" fill="#f1f4f8">131.3 ms</text>
-  <text x="32" y="155" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="500" fill="#6e7787">down from 216.4 ms baseline (lower is better)</text>
-  <line x1="32" y1="167" x2="410" y2="167" stroke="#2c323e" stroke-width="1"/>
-  <text x="32" y="184" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 0 (8daed29)</text>
-  <text x="410" y="184" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">216.4 ms</text>
-  <rect x="32" y="190" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="190" width="355.6" height="6" rx="3" fill="url(#bar-old)"/>
-  <text x="32" y="212" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1A (04e1a70)</text>
-  <text x="410" y="212" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">176.4 ms</text>
-  <rect x="32" y="218" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="218" width="289.9" height="6" rx="3" fill="url(#bar-mid)"/>
-  <text x="32" y="240" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1B (52bda3b)</text>
-  <text x="410" y="240" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">154.2 ms</text>
-  <rect x="32" y="246" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="246" width="253.4" height="6" rx="3" fill="url(#bar-mid)"/>
-  <text x="32" y="268" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">Phase 1C · Current main</text>
-  <text x="410" y="268" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">131.3 ms</text>
-  <rect x="32" y="274" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="274" width="215.8" height="6" rx="3" fill="url(#bar-hero)"/>
-  <g filter="url(#card-shadow)">
-    <rect x="448" y="68" width="422" height="234" rx="16" fill="url(#metal-card)"/>
+  <g transform="translate(28, 288)">
+    <rect x="0" y="0" width="514" height="190" rx="12" fill="url(#panelBg)" stroke="#2b313e" stroke-width="0.9"/>
+    <text x="18" y="25" font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.8" fill="#e1e6ef">FRAMES &gt; 100 MS &amp; LONGEST FREEZE</text>
+    <line x1="18" y1="36" x2="496" y2="36" stroke="#232833" stroke-width="0.8"/>
+    <g font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5">
+      <text x="18" y="56" font-weight="500" fill="#a4adbc">Phase 0 [8daed29]</text>
+      <text x="496" y="56" text-anchor="end" font-weight="500" fill="#a4adbc">23.52% (12.26 s)</text>
+      <rect x="18" y="62" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="62" width="432.4" height="8" rx="4" fill="url(#barP0)"/>
+      <text x="18" y="89" font-weight="500" fill="#b8c1cf">Phase 1A [04e1a70]</text>
+      <text x="496" y="89" text-anchor="end" font-weight="500" fill="#b8c1cf">20.94% (6.73 s)</text>
+      <rect x="18" y="95" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="95" width="385.0" height="8" rx="4" fill="url(#barP1A)"/>
+      <text x="18" y="122" font-weight="500" fill="#d4dae4">Phase 1B [52bda3b]</text>
+      <text x="496" y="122" text-anchor="end" font-weight="500" fill="#d4dae4">20.17% (3.12 s)</text>
+      <rect x="18" y="128" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="128" width="370.8" height="8" rx="4" fill="url(#barP1B)"/>
+      <text x="18" y="155" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="155" text-anchor="end" font-weight="700" fill="#ffffff">11.29% (1.27 s · -89.7%)</text>
+      <rect x="18" y="161" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="161" width="207.6" height="8" rx="4" fill="url(#barChrome)"/>
+    </g>
   </g>
-  <g clip-path="url(#clip-c2)">
-    <rect x="448" y="68" width="422" height="234" fill="url(#studio-sheen)"/>
-    <rect x="448" y="68" width="422" height="234" filter="url(#brushed-grain)" opacity="0.042"/>
+  <g transform="translate(558, 288)">
+    <rect x="0" y="0" width="514" height="190" rx="12" fill="url(#panelBg)" stroke="#2b313e" stroke-width="0.9"/>
+    <text x="18" y="25" font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.8" fill="#e1e6ef">MEDIAN FPS (p50)</text>
+    <text x="496" y="25" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4" fill="#8b95a5">SCALE: 0 – 30.0 FPS TARGET</text>
+    <line x1="18" y1="36" x2="496" y2="36" stroke="#232833" stroke-width="0.8"/>
+    <g font-family="'Montserrat', 'Segoe UI', -apple-system, sans-serif" font-size="12.5">
+      <text x="18" y="56" font-weight="500" fill="#a4adbc">Phase 0 [8daed29]</text>
+      <text x="496" y="56" text-anchor="end" font-weight="500" fill="#a4adbc">18.27 FPS</text>
+      <rect x="18" y="62" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="62" width="291.1" height="8" rx="4" fill="url(#barP0)"/>
+      <line x1="496" y1="60.5" x2="496" y2="71.5" stroke="#8c96a6" stroke-width="1.5"/>
+      <text x="18" y="89" font-weight="500" fill="#b8c1cf">Phase 1A [04e1a70]</text>
+      <text x="496" y="89" text-anchor="end" font-weight="500" fill="#b8c1cf">18.26 FPS</text>
+      <rect x="18" y="95" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="95" width="290.9" height="8" rx="4" fill="url(#barP1A)"/>
+      <line x1="496" y1="93.5" x2="496" y2="104.5" stroke="#8c96a6" stroke-width="1.5"/>
+      <text x="18" y="122" font-weight="500" fill="#d4dae4">Phase 1B [52bda3b]</text>
+      <text x="496" y="122" text-anchor="end" font-weight="500" fill="#d4dae4">16.71 FPS</text>
+      <rect x="18" y="128" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="128" width="266.2" height="8" rx="4" fill="url(#barP1B)"/>
+      <line x1="496" y1="126.5" x2="496" y2="137.5" stroke="#8c96a6" stroke-width="1.5"/>
+      <text x="18" y="155" font-weight="700" fill="#ffffff">Phase 1C [45635f9 · Current main]</text>
+      <text x="496" y="155" text-anchor="end" font-weight="700" fill="#ffffff">20.69 FPS (48.3 ms · Target 30.0 FPS)</text>
+      <rect x="18" y="161" width="478" height="8" rx="4" fill="url(#chromeTrack)"/>
+      <rect x="18" y="161" width="329.7" height="8" rx="4" fill="url(#barChrome)"/>
+      <line x1="496" y1="159.5" x2="496" y2="170.5" stroke="#8c96a6" stroke-width="1.5"/>
+    </g>
   </g>
-  <rect x="449" y="69" width="420" height="232" rx="15" fill="none" stroke="#060709" stroke-opacity="0.65" stroke-width="1"/>
-  <rect x="448" y="68" width="422" height="234" rx="16" fill="none" stroke="url(#rim-grad)" stroke-width="1.25"/>
-  <line x1="464" y1="68.8" x2="854" y2="68.8" stroke="url(#top-catch)" stroke-width="1"/>
-  <text x="470" y="98" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.8" fill="#7e8899">p99 TAIL &amp; 1% LOW</text>
-  <rect x="710" y="82" width="138" height="22" rx="11" fill="#151920" stroke="#4b5362" stroke-width="1"/>
-  <text x="779.1" y="97" text-anchor="middle" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#e2e7f0">+97.4% 1% LOW</text>
-  <text x="470" y="136" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.3" fill="#f1f4f8">4.52 FPS</text>
-  <text x="470" y="155" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="500" fill="#6e7787">221.4 ms p99 · up from 2.29 FPS (436.1 ms)</text>
-  <line x1="470" y1="167" x2="848" y2="167" stroke="#2c323e" stroke-width="1"/>
-  <text x="470" y="184" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 0 (8daed29)</text>
-  <text x="848" y="184" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">436.1 ms · 2.29 FPS</text>
-  <rect x="470" y="190" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="190" width="358.4" height="6" rx="3" fill="url(#bar-old)"/>
-  <text x="470" y="212" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1A (04e1a70)</text>
-  <text x="848" y="212" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">313.6 ms · 3.19 FPS</text>
-  <rect x="470" y="218" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="218" width="257.7" height="6" rx="3" fill="url(#bar-mid)"/>
-  <text x="470" y="240" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1B (52bda3b)</text>
-  <text x="848" y="240" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">233.9 ms · 4.28 FPS</text>
-  <rect x="470" y="246" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="246" width="192.2" height="6" rx="3" fill="url(#bar-mid)"/>
-  <text x="470" y="268" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">Phase 1C · Current main</text>
-  <text x="848" y="268" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">221.4 ms · 4.52 FPS</text>
-  <rect x="470" y="274" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="274" width="181.9" height="6" rx="3" fill="url(#bar-hero)"/>
-  <g filter="url(#card-shadow)">
-    <rect x="10" y="316" width="422" height="234" rx="16" fill="url(#metal-card)"/>
-  </g>
-  <g clip-path="url(#clip-c3)">
-    <rect x="10" y="316" width="422" height="234" fill="url(#studio-sheen)"/>
-    <rect x="10" y="316" width="422" height="234" filter="url(#brushed-grain)" opacity="0.042"/>
-  </g>
-  <rect x="11" y="317" width="420" height="232" rx="15" fill="none" stroke="#060709" stroke-opacity="0.65" stroke-width="1"/>
-  <rect x="10" y="316" width="422" height="234" rx="16" fill="none" stroke="url(#rim-grad)" stroke-width="1.25"/>
-  <line x1="26" y1="316.8" x2="416" y2="316.8" stroke="url(#top-catch)" stroke-width="1"/>
-  <text x="32" y="346" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.8" fill="#7e8899">STUTTER &gt; 100 MS</text>
-  <rect x="272" y="330" width="138" height="22" rx="11" fill="#151920" stroke="#4b5362" stroke-width="1"/>
-  <text x="341.1" y="345" text-anchor="middle" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#e2e7f0">-89.7% STREAK</text>
-  <text x="32" y="384" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.3" fill="#f1f4f8">11.29%</text>
-  <text x="32" y="403" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="500" fill="#6e7787">1.27 s longest freeze · down from 12.26 s</text>
-  <line x1="32" y1="415" x2="410" y2="415" stroke="#2c323e" stroke-width="1"/>
-  <text x="32" y="432" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 0 (8daed29)</text>
-  <text x="410" y="432" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">23.52% · 12.26 s</text>
-  <rect x="32" y="438" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="438" width="341.9" height="6" rx="3" fill="url(#bar-old)"/>
-  <text x="32" y="460" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1A (04e1a70)</text>
-  <text x="410" y="460" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">20.94% · 6.73 s</text>
-  <rect x="32" y="466" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="466" width="304.4" height="6" rx="3" fill="url(#bar-mid)"/>
-  <text x="32" y="488" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1B (52bda3b)</text>
-  <text x="410" y="488" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">20.17% · 3.12 s</text>
-  <rect x="32" y="494" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="494" width="293.2" height="6" rx="3" fill="url(#bar-mid)"/>
-  <text x="32" y="516" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">Phase 1C · Current main</text>
-  <text x="410" y="516" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">11.29% · 1.27 s</text>
-  <rect x="32" y="522" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="32" y="522" width="164.1" height="6" rx="3" fill="url(#bar-hero)"/>
-  <g filter="url(#card-shadow)">
-    <rect x="448" y="316" width="422" height="234" rx="16" fill="url(#metal-card)"/>
-  </g>
-  <g clip-path="url(#clip-c4)">
-    <rect x="448" y="316" width="422" height="234" fill="url(#studio-sheen)"/>
-    <rect x="448" y="316" width="422" height="234" filter="url(#brushed-grain)" opacity="0.042"/>
-  </g>
-  <rect x="449" y="317" width="420" height="232" rx="15" fill="none" stroke="#060709" stroke-opacity="0.65" stroke-width="1"/>
-  <rect x="448" y="316" width="422" height="234" rx="16" fill="none" stroke="url(#rim-grad)" stroke-width="1.25"/>
-  <line x1="464" y1="316.8" x2="854" y2="316.8" stroke="url(#top-catch)" stroke-width="1"/>
-  <text x="470" y="346" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.8" fill="#7e8899">MEDIAN FPS (p50)</text>
-  <rect x="710" y="330" width="138" height="22" rx="11" fill="#151920" stroke="#4b5362" stroke-width="1"/>
-  <text x="779.1" y="345" text-anchor="middle" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.8" fill="#e2e7f0">TARGET 30 FPS</text>
-  <text x="470" y="384" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.3" fill="#f1f4f8">20.69 FPS</text>
-  <text x="470" y="403" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5" font-weight="500" fill="#6e7787">48.3 ms median · 33.3 ms native target</text>
-  <line x1="470" y1="415" x2="848" y2="415" stroke="#2c323e" stroke-width="1"/>
-  <text x="470" y="432" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 0 (8daed29)</text>
-  <text x="848" y="432" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">18.27 FPS</text>
-  <rect x="470" y="438" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="438" width="230.2" height="6" rx="3" fill="url(#bar-old)"/>
-  <line x1="848.0" y1="436.5" x2="848.0" y2="445.5" stroke="#98a3b5" stroke-width="1.4" opacity="0.85"/>
-  <text x="470" y="460" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1A (04e1a70)</text>
-  <text x="848" y="460" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">18.26 FPS</text>
-  <rect x="470" y="466" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="466" width="230.1" height="6" rx="3" fill="url(#bar-mid)"/>
-  <line x1="848.0" y1="464.5" x2="848.0" y2="473.5" stroke="#98a3b5" stroke-width="1.4" opacity="0.85"/>
-  <text x="470" y="488" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">Phase 1B (52bda3b)</text>
-  <text x="848" y="488" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="500" fill="#a6b0bf">16.71 FPS</text>
-  <rect x="470" y="494" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="494" width="210.5" height="6" rx="3" fill="url(#bar-mid)"/>
-  <line x1="848.0" y1="492.5" x2="848.0" y2="501.5" stroke="#98a3b5" stroke-width="1.4" opacity="0.85"/>
-  <text x="470" y="516" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">Phase 1C · Current main</text>
-  <text x="848" y="516" text-anchor="end" font-family="'Montserrat', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="700" fill="#f1f4f8">20.69 FPS</text>
-  <rect x="470" y="522" width="378" height="6" rx="3" fill="#0c0e12" stroke="#262b35" stroke-width="0.6"/>
-  <rect x="470" y="522" width="260.7" height="6" rx="3" fill="url(#bar-hero)"/>
-  <line x1="848.0" y1="520.5" x2="848.0" y2="529.5" stroke="#98a3b5" stroke-width="1.4" opacity="0.85"/>
 </svg>
