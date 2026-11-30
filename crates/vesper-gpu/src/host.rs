@@ -2968,12 +2968,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// In-place shadows (`Shadow::in_place`) kept alive until the list is reset
-    /// (holds `buffer`, `ID3D12Heap`, and `place_backing`) without emitting
-    /// `Step::Refresh` work.
-    kept_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    /// Raw COM / `Arc<Shadow>` pointers already inserted during this recording
-    /// so repeat `keep` / `keep_shadow` calls skip extra ref-count traffic.
+    /// Raw COM pointers already inserted into `kept` during this recording so
+    /// repeat [`HostList::keep`] calls on the same object skip AddRef/Release.
     kept_seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -3041,14 +3037,8 @@ impl Deferred {
         self.filled.clear();
     }
 
-    fn keep_shadow(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        if self.kept_seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
-            self.kept_shadows.push(shadow.clone());
-        }
-    }
-
     /// Resets deferred state in place, retaining allocated heap capacities for
-    /// `copies`, `kept`, `kept_shadows`, `kept_seen`, `bound`, `textures`, and scratch sets.
+    /// `copies`, `kept`, `kept_seen`, `bound`, `textures`, and scratch sets.
     fn clear(&mut self) {
         ALIVE[6].fetch_sub((self.uploads.len() + self.pooled_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -3058,7 +3048,6 @@ impl Deferred {
         self.upload_bytes = 0;
         self.between.clear();
         self.kept.clear();
-        self.kept_shadows.clear();
         self.kept_seen.clear();
         self.bound.clear();
         self.refreshed.clear();
@@ -7645,15 +7634,9 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        let mut steps = Vec::new();
-        for (shadow, from, to) in found {
-            if shadow.in_place() {
-                deferred.keep_shadow(&shadow);
-            } else {
-                steps.push(Step::Refresh(shadow, from as usize, (to - from) as usize));
-            }
-        }
-        deferred.copies.splice(at..at, steps);
+        deferred
+            .copies
+            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
     /// Only after the list's last submission finished (every one is waited
@@ -8832,12 +8815,6 @@ impl HostList {
         };
         deferred.kept_seen.insert(raw);
         deferred.kept.push(unknown);
-    }
-
-    /// Keeps an in-place [`Shadow`] (and its heap/backing view) alive until the
-    /// list is reset, deduplicating repeat calls within the same recording.
-    pub(crate) fn keep_shadow(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        self.deferred().keep_shadow(shadow);
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -13000,16 +12977,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let mut d = super::Deferred::default();
         d.copies.reserve(32);
         let cap = d.copies.capacity();
-        let shadow = crate::shadow::Shadow::unbacked(0x3431_0000, std::ptr::null_mut(), crate::watch::PAGE as u64, false);
-        d.keep_shadow(&shadow);
-        d.keep_shadow(&shadow);
-        assert_eq!(d.kept_shadows.len(), 1);
         d.kept_seen.insert(0x1234);
         d.budget_zeroed = true;
         d.indirect_readable = 0x5678;
         d.clear();
         assert!(d.copies.capacity() >= cap);
-        assert!(d.kept_shadows.is_empty());
         assert!(d.kept_seen.is_empty());
         assert!(!d.budget_zeroed);
         assert_eq!(d.indirect_readable, 0);

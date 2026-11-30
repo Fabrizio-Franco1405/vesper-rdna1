@@ -2939,9 +2939,9 @@ struct Opened {
 }
 
 /// How long a block the title writes again soon after each time it is taken
-/// rests at most (`VESPER_GUARD_HOT=<ms>`, default `500`; `0`: off, [`rest`]
-/// for all). A block opened by a fault within its rest and 150 ms more after it
-/// last was backs off exponentially (`3 ms -> 48 ms -> 192 ms -> 384 ms -> 500 ms`, up to
+/// rests at most (`VESPER_GUARD_HOT=<ms>`, default `200`; `0`: off, [`rest`]
+/// for all). A block opened by a fault within its rest and 50 ms more after it
+/// last was backs off exponentially (`3 ms -> 48 ms -> 192 ms -> 200 ms`, up to
 /// this ceiling) so moving/streaming view blocks stop triggering thousands of
 /// `VirtualProtect` TLB shootdowns per frame; one that stayed clean longer
 /// rests [`rest`] again. Such a block is told as written at every asking while
@@ -2957,7 +2957,7 @@ fn hot_rest() -> std::time::Duration {
     }
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let ms = *MS.get_or_init(|| {
-        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500).min(1000)
+        std::env::var("VESPER_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200).min(1000)
     });
     if ms == 0 {
         return std::time::Duration::ZERO;
@@ -3007,7 +3007,7 @@ impl Guards {
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
         const MANY: usize = 1 << 13;
-        const HOT_MARGIN: std::time::Duration = std::time::Duration::from_millis(150);
+        const HOT_MARGIN: std::time::Duration = std::time::Duration::from_millis(50);
         let rest = rest();
         let hot_cap = hot_rest();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
@@ -4391,22 +4391,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     bump_guard_epoch_blocks(first, last);
-    {
-        let gs = guards_shared();
-        // Check BUSY first (SeqCst) before reading gs.* / PROTECTED so any
-        // concurrent guard_shared() holding a block claim that releases BUSY
-        // after inserting into protected/absent/held is guaranteed observed.
-        let any = BUSY.any(first, last)
-            || PROTECTED.any(first, last)
-            || gs.protected.range(first..last).next().is_some()
-            || gs.absent.range(first..last).next().is_some()
-            || gs.held.range(first..last).next().is_some()
-            || gs.foreign.range(first..last).next().is_some()
-            || gs.aliased.range(first..last).next().is_some();
-        if !any {
-            return;
-        }
-    }
+    // Serialize exclusively against `guard_shared()` readers (which claim BUSY in
+    // 16-block chunks under a shared lock) so freshly mapped pages past chunk 0
+    // can never be flipped PAGE_READONLY after `title_memory_remapped` returns.
     let mut g = guards();
     clear_changed_blocks(&mut g, first..last);
     open(&g, at, at.saturating_add(len));
@@ -4460,13 +4447,6 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if len != 0 {
         let range_end = at.saturating_add(len).div_ceil(BLOCK);
         bump_guard_epoch_blocks(first, range_end);
-        let gs = guards_shared();
-        let any_noted = gs.protected.range(first..range_end).next().is_some()
-            || gs.absent.range(first..range_end).next().is_some()
-            || gs.foreign.range(first..range_end).next().is_some();
-        if !any_noted {
-            return;
-        }
     } else {
         let alloc_end = allocation_end(at, at);
         if alloc_end > at {
@@ -4475,6 +4455,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
             bump_guard_epoch_block(first);
         }
     }
+    // Acquire the exclusive write lock so no concurrent `guard_shared()` is mid-flight
+    // between `VirtualQuery` and inserting into `protected`/`absent`/`held`.
     let mut g = guards();
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
@@ -6898,14 +6880,14 @@ mod reservation_tests {
         let block = 0x1000_0000usize;
         let base = std::time::Duration::from_millis(3);
         let prev_rest = REST_IN_TEST.replace(base);
-        HOT_IN_TEST.set(500);
+        HOT_IN_TEST.set(200);
 
         {
             let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
             opened.insert(
                 block,
                 Opened {
-                    at: std::time::Instant::now() - std::time::Duration::from_millis(65),
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(35),
                     hot: 0,
                 },
             );
@@ -6920,23 +6902,23 @@ mod reservation_tests {
             opened.insert(
                 block,
                 Opened {
-                    at: std::time::Instant::now() - std::time::Duration::from_millis(300),
-                    hot: 2,
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(80),
+                    hot: 1,
                 },
             );
         }
         g.opened(block);
         let entry2 = *g.opened.lock().unwrap_or_else(|e| e.into_inner()).get(&block).unwrap();
-        assert_eq!(entry2.hot, 3);
-        assert_eq!(entry2.rest(base), std::time::Duration::from_millis(384));
+        assert_eq!(entry2.hot, 2);
+        assert_eq!(entry2.rest(base), std::time::Duration::from_millis(192));
 
         {
             let mut opened = g.opened.lock().unwrap_or_else(|e| e.into_inner());
             opened.insert(
                 block,
                 Opened {
-                    at: std::time::Instant::now() - std::time::Duration::from_millis(700),
-                    hot: 4,
+                    at: std::time::Instant::now() - std::time::Duration::from_millis(450),
+                    hot: 3,
                 },
             );
         }
@@ -6950,7 +6932,7 @@ mod reservation_tests {
     }
 
     #[test]
-    fn title_memory_remapped_clears_noted_and_skips_write_lock_for_unnoted() {
+    fn title_memory_remapped_clears_noted_and_serializes_with_shared_readers() {
         // SAFETY: test-owned VirtualAlloc block released before returning.
         let at = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(at, 0);
@@ -6983,17 +6965,31 @@ mod reservation_tests {
         }
         assert!(!PUBLISHED.any(block, block + 1));
 
+        // Prove `title_memory_remapped` serializes with an active `guards_shared()` reader
+        // (such as an in-flight multi-chunk `guard_shared()`).
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_remap = finished.clone();
         let reader = std::thread::spawn(move || {
             let _shared = guards_shared();
             ready_tx.send(()).unwrap();
             done_rx.recv().unwrap();
         });
         ready_rx.recv().unwrap();
-        title_memory_remapped(at, BLOCK);
+        let remapper = std::thread::spawn(move || {
+            title_memory_remapped(at, BLOCK);
+            finished_remap.store(true, std::sync::atomic::Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::Acquire),
+            "title_memory_remapped must wait for concurrent guards_shared() reader"
+        );
         done_tx.send(()).unwrap();
         reader.join().unwrap();
+        remapper.join().unwrap();
+        assert!(finished.load(std::sync::atomic::Ordering::Acquire));
 
         // SAFETY: test-owned VirtualAlloc block released before returning.
         unsafe {
