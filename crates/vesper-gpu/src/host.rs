@@ -1360,6 +1360,19 @@ fn create() -> windows::core::Result<Host> {
             if !has_mesh {
                 tracing::info!("RDNA 1 / GFX10 fallback: software mesh-shader emulation enabled");
             }
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let has_bary = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS3,
+                    (&raw mut o3).cast(),
+                    size_of_val(&o3) as u32,
+                )
+                .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            vesper_shader::emit::set_host_barycentrics(has_bary);
+            if !has_bary {
+                tracing::info!("RDNA 1 / GFX10 fallback: SV_Barycentrics disabled");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

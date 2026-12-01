@@ -142,8 +142,9 @@ pub use bitcode::census;
 pub use lower::intersect::{bvh_va_cache_on, fast_bvh_on, rt_miss};
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_hw_bvh_active, host_hw_bvh_opcode, host_mesh_emulate, host_native16, host_settings,
-    hw_bvh_switch, lds_init_hoist_on, set_host_hw_bvh, set_host_max_wave, set_host_mesh_emulate,
+    host_barycentrics, host_hw_bvh_active, host_hw_bvh_opcode, host_mesh_emulate, host_native16,
+    host_settings, hw_bvh_switch, lds_init_hoist_on, set_host_barycentrics, set_host_hw_bvh,
+    set_host_max_wave, set_host_mesh_emulate,
     set_host_native16, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;

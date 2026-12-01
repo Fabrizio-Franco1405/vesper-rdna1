@@ -1403,6 +1403,17 @@ pub fn set_host_native16(on: bool) {
     HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_host_barycentrics(on: bool) {
+    HOST_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_barycentrics() -> bool {
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static HOST_MESH_EMULATE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -3333,6 +3344,10 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if !host_barycentrics() {
+            // RDNA 1 / GFX10 fallback: return constant 1/3 weight without declaring SV_Barycentrics.
+            return Val::I32(self.s.m.i32(0.33333334f32.to_bits()));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -11798,6 +11813,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if !host_barycentrics() {
+            return false;
+        }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
@@ -11865,22 +11883,39 @@ impl<'a> Lower<'a> {
         } else {
             (self.s.t.f32, ".f32")
         };
-        self.s.flags |= flags::BARYCENTRICS;
         let entry = self.s.entry;
-        let args = [
-            self.s.m.i32(id as u32),
-            self.s.m.i32(0),
-            self.s.m.i8(col),
-            self.s.m.i8(k),
-        ];
-        let v = self.s.op(
-            entry,
-            &format!("attributeAtVertex{suffix}"),
-            Attr::ReadNone,
-            ty,
-            137,
-            &args,
-        );
+        let v = if host_barycentrics() {
+            self.s.flags |= flags::BARYCENTRICS;
+            let args = [
+                self.s.m.i32(id as u32),
+                self.s.m.i32(0),
+                self.s.m.i8(col),
+                self.s.m.i8(k),
+            ];
+            self.s.op(
+                entry,
+                &format!("attributeAtVertex{suffix}"),
+                Attr::ReadNone,
+                ty,
+                137,
+                &args,
+            )
+        } else {
+            let args = [
+                self.s.m.i32(id as u32),
+                self.s.m.i32(0),
+                self.s.m.i8(col),
+                self.s.m.undef(self.s.t.i32),
+            ];
+            self.s.op(
+                entry,
+                &format!("loadInput{suffix}"),
+                Attr::ReadNone,
+                ty,
+                4,
+                &args,
+            )
+        };
         if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
