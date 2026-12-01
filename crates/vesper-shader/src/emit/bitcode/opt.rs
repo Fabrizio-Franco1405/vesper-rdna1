@@ -4904,7 +4904,7 @@ mod tests {
         assert_eq!(k.m.page_base(or4, 8), x);
         assert_eq!(k.m.page_base(or_hi, 8), or_hi, "Or >= 0x10000 changes page");
 
-        // 64-bit `zext -> shl i64 -> trunc i32 -> add` pattern from GTA 6 RT shaders.
+        // 64-bit `zext -> shl i64 -> trunc i32 -> add` pattern from translated RT shaders.
         let i32t = k.m.int(32);
         let i64t = k.m.int(64);
         let y = k.m.call(k.b, k.reads, vec![k4]);

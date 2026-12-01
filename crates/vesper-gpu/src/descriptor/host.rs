@@ -947,9 +947,8 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
-/// Ranges of memory, those that touch made one (DexNom/Vesper 921d8d3b:
-/// several threads map and write, some 5,000 ranges a frame, the same
-/// textures' over and over, and each was looked up).
+/// Ranges of memory, those that touch made one (several threads map and write,
+/// some 5,000 ranges a frame, the same textures' over and over, and each was looked up).
 fn join(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, last| {

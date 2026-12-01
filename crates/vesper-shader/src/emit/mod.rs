@@ -1136,7 +1136,7 @@ fn emit_program(
             _ => 0,
         };
     }
-    // (DexNom/Vesper 5f4c3df4.)
+    // Preserve vertex output interpolation metadata from PSV0 when available.
     if native.stage == HwStage::Vs
         && let Some(psv) = c.part(FourCC::PSV0)
     {

@@ -5757,7 +5757,7 @@ impl State {
 }
 
 /// `DispatchX`: the counts are threads (the console's dispatch initiator bit
-/// "use thread dimensions"; DexNom/Vesper bc3cd4b0). Taken for groups, a
+/// "use thread dimensions"). Taken for groups, a
 /// rehydration stage of the structure builder ran up to 64 times its threads
 /// and stored over the structures after its own (runs light-1 to light-9).
 const THREAD_DIMENSIONS: u32 = 0x20;

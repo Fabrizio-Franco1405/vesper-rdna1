@@ -189,7 +189,7 @@ Pick the right template so bugs and telemetry reach the right place immediately:
 ### Docs & Architecture
 - [docs/architecture.md](docs/architecture.md) — Crate map, memory architecture, and renderer-porting pipeline
 - [docs/brand/BRAND.md](docs/brand/BRAND.md) — Canonical Vesper design tokens, emblem SVGs, and typography
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) — Hardware BVH4 ray-tracing architecture
+- [docs/ray-tracing.md](docs/ray-tracing.md) — Hardware BVH4 ray-tracing architecture
 - [docs/replay.md](docs/replay.md) — Single-frame GPU capture & replay debugging
 - [docs/asset-policy.md](docs/asset-policy.md) — Strict clean-room repository rules
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [ROADMAP.md](ROADMAP.md) · [LICENSE](LICENSE) (GPL-3.0)

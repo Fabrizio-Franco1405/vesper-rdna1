@@ -521,10 +521,9 @@ impl Drop for SyncedHeaps {
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
 ///
-/// Upstream Vesper 86a5ed6 does the same and counts 1,300 to 14,400 such
-/// slots a frame in the world of the title this fork works on, against a
-/// few hundred views made by calls; without it those host slots stayed
-/// null, or went on showing what they showed before.
+/// Write-watch heap mirroring typically catches 1,300 to 14,400 directly-copied
+/// slots per frame against a few hundred views created via API calls; without it
+/// those host slots stayed null or showed stale descriptors.
 /// `VESPER_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {

@@ -11,10 +11,18 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".vesper-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
+/// The source tree this binary was compiled from (debug/test builds only;
+/// release binaries rely on the `.vesper-root` ancestor check so no local
+/// build directory path is embedded in distributed executables).
+#[cfg(debug_assertions)]
+fn compiled_workspace_root() -> Option<PathBuf> {
     // crates/vesper-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
+}
+
+#[cfg(not(debug_assertions))]
+fn compiled_workspace_root() -> Option<PathBuf> {
+    None
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,7 +49,8 @@ pub enum PolicyError {
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
+    if let Some(ws_root) = compiled_workspace_root()
+        && let Ok(root) = std::fs::canonicalize(ws_root)
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
     {
@@ -129,7 +138,10 @@ mod tests {
 
     #[test]
     fn rejects_paths_inside_this_repo() {
-        let inside = compiled_workspace_root().join("cache").join("textures");
+        let inside = compiled_workspace_root()
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
+            .join("cache")
+            .join("textures");
         assert!(matches!(
             ensure_outside_repo(&inside),
             Err(PolicyError::InsideRepo { .. })
@@ -140,7 +152,8 @@ mod tests {
 
     #[test]
     fn rejects_dotdot_escapes_back_into_repo() {
-        let root = compiled_workspace_root();
+        let root = compiled_workspace_root()
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."));
         let path = root
             .join("crates")
             .join("..")
