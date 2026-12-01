@@ -4480,6 +4480,135 @@ impl State {
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
+    fn dispatch_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::MeshEmu,
+        x: u32,
+    ) {
+        if x == 0 {
+            return;
+        }
+        let count = x.min(65_535);
+        let verts_bytes = u64::from(count)
+            * u64::from(emu.max_vertices.max(1))
+            * u64::from(emu.vertex_stride_bytes.max(16));
+        let indices_bytes = u64::from(count) * u64::from(emu.max_primitives.max(1)) * 12;
+        let prims_bytes = u64::from(count) * u64::from(emu.max_primitives.max(1)) * 16;
+        let Some(alloc) = crate::mesh_emu::alloc(verts_bytes, indices_bytes, prims_bytes) else {
+            once!("emulated mesh dispatch dropped: ring buffer full or allocation too large");
+            return;
+        };
+
+        // 1. Run the emulated mesh shader as a compute dispatch.
+        let l = list.list.raw_state();
+        // SAFETY: open command list; compute root signature and PSO are valid.
+        unsafe {
+            l.SetComputeRootSignature(&emu.compute_root);
+            l.SetPipelineState(&emu.compute_pso);
+        }
+        self.host_roots[1] = emu.compute_root.as_raw() as usize;
+        self.host_pipeline = emu.compute_pso.as_raw() as usize;
+        self.host_root_params.clear(true);
+
+        if let Some(t) = emu.compute_stage.shader.translated() {
+            if let Some((param, dwords)) = emu.compute_stage.user_data {
+                let mut room = [0u32; 64];
+                let mut more = Vec::new();
+                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                    Some(v) => v,
+                    None => {
+                        more.resize(dwords as usize, 0);
+                        &mut more
+                    }
+                };
+                for u in &t.host.user_data {
+                    if let RootType::Other(kind) = u.root {
+                        values[u.index as usize] =
+                            self.host_word(false, kind, u.slot, u.dword, None);
+                    } else {
+                        values[u.index as usize] =
+                            self.user_value(false, u.slot, u.root, u.dword);
+                    }
+                }
+                self.set_root_constants(list, true, param, values, 0);
+            }
+            for &(slot, param) in &emu.compute_stage.root_cbvs {
+                if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
+                    && let Some(gpu) = root_view(list, address, false)
+                {
+                    self.set_root_cbv(list, true, param, gpu);
+                }
+            }
+            for &(slot, param) in &emu.compute_stage.root_srvs {
+                if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
+                    && let Some(gpu) = root_view(list, address, true)
+                {
+                    self.set_root_srv(list, true, param, gpu);
+                }
+            }
+            for &(slot, param) in &emu.compute_stage.root_uavs {
+                if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
+                    && let Some(gpu) = root_view(list, address, true)
+                {
+                    self.set_root_uav(list, true, param, gpu);
+                }
+            }
+        }
+        if let Some(param) = emu.uav_verts_param {
+            self.set_root_uav(list, true, param, alloc.verts_va);
+        }
+        if let Some(param) = emu.uav_indices_param {
+            self.set_root_uav(list, true, param, alloc.indices_va);
+        }
+        if let Some(param) = emu.uav_prims_param {
+            self.set_root_uav(list, true, param, alloc.prims_va);
+        }
+
+        // SAFETY: open command list with compute PSO and root parameters bound.
+        unsafe { list.list.Dispatch(count, 1, 1) };
+
+        // 2. UAV barrier so the passthrough VS and IA read the freshly written buffers.
+        let barrier = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
+            Type: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    },
+                ),
+            },
+        };
+        // SAFETY: open command list; global UAV barrier is always valid.
+        unsafe { l.ResourceBarrier(&[barrier]) };
+
+        // 3. Rasterize with passthrough VS + original PS.
+        if !self.prepare_with_pso(list, p, false, true, &p.pso) {
+            return;
+        }
+        self.set_root_srv(list, false, emu.vs_srv_param, alloc.verts_va);
+        self.mesh_scissor(list, true);
+        let ibv = windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: alloc.indices_va,
+            SizeInBytes: indices_bytes as u32,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        };
+        let index_count = count.saturating_mul(emu.max_primitives).saturating_mul(3);
+        // SAFETY: open command list with graphics PSO, IB, and topology set.
+        unsafe {
+            l.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            l.IASetIndexBuffer(Some(&ibv));
+            l.DrawIndexedInstanced(index_count, 1, 0, 0, 0);
+        }
+        self.drew(list, Some(p));
+        self.mesh_scissor(list, false);
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
@@ -4487,6 +4616,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let p = crate::pipeline::host_pipeline(self.pipeline as This);
+        if let Some(p) = p
+            && let Some(emu) = p.mesh_emu.as_ref()
+        {
+            if mesh_test() != 1 && mesh_kept(self.pipeline) {
+                self.dispatch_mesh_emulated(list, p, emu, x);
+            }
+            return;
+        }
         let launch = p.and_then(|p| p.launch.as_ref());
         // CPU-known mesh dispatches bypass the `[1,1,1]` Amplification Shader
         // stage by binding `launch.plain()` (same root signature, no AS stage,

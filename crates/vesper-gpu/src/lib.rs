@@ -48,6 +48,8 @@ mod book;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub(crate) mod mesh_emu;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
