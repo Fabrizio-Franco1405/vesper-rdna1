@@ -400,6 +400,22 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
     /// A mesh pipeline with the amplification stage of `crate::indirect::launch`.
     pub(crate) launch: Option<Launch>,
+    /// Software mesh-shader emulation state (compute PSO + passthrough graphics PSO)
+    /// for hosts without hardware mesh-shader support (RDNA 1 / GFX10).
+    pub(crate) mesh_emu: Option<MeshEmu>,
+}
+
+pub(crate) struct MeshEmu {
+    pub(crate) compute_pso: ID3D12PipelineState,
+    pub(crate) compute_root: ID3D12RootSignature,
+    pub(crate) compute_stage: Stage,
+    pub(crate) vs_srv_param: u32,
+    pub(crate) uav_verts_param: Option<u32>,
+    pub(crate) uav_indices_param: Option<u32>,
+    pub(crate) uav_prims_param: Option<u32>,
+    pub(crate) max_vertices: u32,
+    pub(crate) max_primitives: u32,
+    pub(crate) vertex_stride_bytes: u32,
 }
 
 /// What a mesh pipeline with the amplification stage of `crate::indirect::launch`
@@ -571,8 +587,10 @@ impl HostPipeline {
             }
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        if let Some(ms) = mesh
+            && (!host()?.mesh_shaders() || vesper_shader::emit::host_mesh_emulate())
+        {
+            return make_emulated_mesh_pipeline(ms, find("pixel"), g, shaders);
         }
         {
             let _shaders = crate::timeline::span("pipeline: get translated shaders");
@@ -813,6 +831,7 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 launch: None,
+                mesh_emu: None,
             });
         }
         let Some(g) = g else {
@@ -963,6 +982,7 @@ impl HostPipeline {
                 rects: false,
                 state: String::new(),
                 launch,
+                mesh_emu: None,
             });
         }
 
@@ -1079,6 +1099,7 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             launch: None,
+            mesh_emu: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1213,6 +1234,295 @@ fn graphics_depth_bounds_pipeline(
 /// none (the stream has the subobject either way, so that a pipeline loads
 /// from the library with the stream it was stored from).
 #[allow(clippy::too_many_arguments)]
+fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32)> {
+    let c = vesper_shader::Container::parse(container).ok()?;
+    let dxil = c
+        .part(vesper_shader::FourCC::DXIL)
+        .or(c.part(vesper_shader::FourCC::ACCC))?;
+    let prog = vesper_shader::native_programs(dxil.data)
+        .ok()?
+        .into_iter()
+        .find(|p| p.stage == vesper_shader::HwStage::Ms)?;
+    let (max_v, max_p) = match prog.io {
+        vesper_shader::native::StageIo::Ms(ms) => (ms.max_vertices, ms.max_primitives),
+        _ => return None,
+    };
+    let osg1 = c.part(vesper_shader::FourCC::OSG1)?;
+    let count = u32::from_le_bytes(osg1.data.get(0..4)?.try_into().ok()?) as usize;
+    let base = u32::from_le_bytes(osg1.data.get(4..8)?.try_into().ok()?) as usize;
+    let mut rows = 1u32;
+    for i in 0..count {
+        let at = base + 32 * i;
+        let reg = u32::from_le_bytes(osg1.data.get(at + 20..at + 24)?.try_into().ok()?);
+        if reg != u32::MAX {
+            rows = rows.max(reg + 1);
+        }
+    }
+    Some((max_v, max_p, rows * 16))
+}
+
+fn make_emulated_mesh_pipeline(
+    ms: &Arc<Shader>,
+    ps: Option<&Arc<Shader>>,
+    g: Option<&GraphicsState>,
+    shaders: &[Arc<Shader>],
+) -> Option<HostPipeline> {
+    let host = host()?;
+    let g = g?;
+    let ms_tr = &ms.translated()?.host;
+    let vs_host = vesper_shader::emit::mesh_passthrough_vs(&ms.container).ok()?;
+    let (max_vertices, max_primitives, vertex_stride_bytes) = mesh_emu_meta(&ms.container)?;
+
+    // 1. Compute root signature & PSO for the emulated mesh shader (cs_6_6)
+    let mut c_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut c_samplers = Vec::new();
+    let mut c_stage = Stage {
+        shader: ms.clone(),
+        user_data: None,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+    };
+    let ud = ms_tr.user_data_dwords();
+    if ud > 0 {
+        c_stage.user_data = Some((c_params.len() as u32, ud));
+        c_params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: USER_DATA_SPACE,
+                    Num32BitValues: ud,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    let mut uav_verts_param = None;
+    let mut uav_indices_param = None;
+    let mut uav_prims_param = None;
+    for (slots, kind, is_uav, out) in [
+        (&ms_tr.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, false, &mut c_stage.root_cbvs),
+        (&ms_tr.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, false, &mut c_stage.root_srvs),
+        (&ms_tr.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, true, &mut c_stage.root_uavs),
+    ] {
+        for &slot in slots {
+            let param_idx = c_params.len() as u32;
+            let (register, space) = if is_uav {
+                match slot {
+                    vesper_shader::emit::SLOT_AMD_EXT => (0, vesper_shader::emit::AMD_EXT_SPACE),
+                    vesper_shader::emit::SLOT_MESH_VERTS => {
+                        uav_verts_param = Some(param_idx);
+                        (0, vesper_shader::emit::MESH_EMU_SPACE)
+                    }
+                    vesper_shader::emit::SLOT_MESH_INDICES => {
+                        uav_indices_param = Some(param_idx);
+                        (1, vesper_shader::emit::MESH_EMU_SPACE)
+                    }
+                    vesper_shader::emit::SLOT_MESH_PRIMS => {
+                        uav_prims_param = Some(param_idx);
+                        (2, vesper_shader::emit::MESH_EMU_SPACE)
+                    }
+                    _ => (u32::from(slot), ROOT_CBV_SPACE),
+                }
+            } else {
+                (u32::from(slot), ROOT_CBV_SPACE)
+            };
+            if !is_uav
+                || !matches!(
+                    slot,
+                    vesper_shader::emit::SLOT_MESH_VERTS
+                        | vesper_shader::emit::SLOT_MESH_INDICES
+                        | vesper_shader::emit::SLOT_MESH_PRIMS
+                )
+            {
+                out.push((slot, param_idx));
+            }
+            c_params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: register,
+                        RegisterSpace: space,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            });
+        }
+    }
+    for (n, s) in ms_tr.static_samplers.iter().enumerate() {
+        c_samplers.push(D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(s.filter as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+            MipLODBias: s.mip_lod_bias,
+            MaxAnisotropy: s.max_anisotropy,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+            MinLOD: s.min_lod,
+            MaxLOD: s.max_lod,
+            ShaderRegister: n as u32,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        });
+    }
+    let (compute_root, _) = root_signature(&host.device, &c_params, &c_samplers, true).ok()?;
+    let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(compute_root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ms_tr.dxil.as_ptr().cast(),
+            BytecodeLength: ms_tr.dxil.len(),
+        },
+        ..Default::default()
+    };
+    // SAFETY: `compute_root` and `ms_tr.dxil` remain valid for the duration of the call.
+    let compute_pso: ID3D12PipelineState =
+        unsafe { host.device.CreateComputePipelineState(&cs_desc) }.ok()?;
+
+    // 2. Graphics root signature & PSO (passthrough VS + original PS)
+    let mut g_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut g_samplers = Vec::new();
+    let vs_srv_param = 0u32;
+    g_params.push(D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: 0,
+                RegisterSpace: vesper_shader::emit::MESH_EMU_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+    });
+    let mut g_stages = Vec::new();
+    let mut ps_code = D3D12_SHADER_BYTECODE::default();
+    if let Some(ps_s) = ps {
+        let ps_tr = &ps_s.translated()?.host;
+        ps_code = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: ps_tr.dxil.as_ptr().cast(),
+            BytecodeLength: ps_tr.dxil.len(),
+        };
+        let mut p_stage = Stage {
+            shader: ps_s.clone(),
+            user_data: None,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+        };
+        let pud = ps_tr.user_data_dwords();
+        if pud > 0 {
+            p_stage.user_data = Some((g_params.len() as u32, pud));
+            g_params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: pud,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            });
+        }
+        for (slots, kind, out) in [
+            (&ps_tr.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut p_stage.root_cbvs),
+            (&ps_tr.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut p_stage.root_srvs),
+            (&ps_tr.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut p_stage.root_uavs),
+        ] {
+            for &slot in slots {
+                out.push((slot, g_params.len() as u32));
+                g_params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: u32::from(slot),
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                });
+            }
+        }
+        for (n, s) in ps_tr.static_samplers.iter().enumerate() {
+            g_samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.filter as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: s.mip_lod_bias,
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: s.min_lod,
+                MaxLOD: s.max_lod,
+                ShaderRegister: n as u32,
+                RegisterSpace: SAMPLER_SPACE,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            });
+        }
+        g_stages.push(p_stage);
+    }
+    let (graphics_root, _) = root_signature(&host.device, &g_params, &g_samplers, false).ok()?;
+    let ms_state = MeshState::of(g);
+    let mut rtv_formats = [DXGI_FORMAT::default(); 8];
+    let n_rt = (ms_state.targets.NumRenderTargets as usize).min(8);
+    rtv_formats[..n_rt].copy_from_slice(&ms_state.targets.RTFormats[..n_rt]);
+    let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(graphics_root.clone())),
+        VS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: vs_host.dxil.as_ptr().cast(),
+            BytecodeLength: vs_host.dxil.len(),
+        },
+        PS: ps_code,
+        BlendState: ms_state.blend,
+        SampleMask: ms_state.sample_mask,
+        RasterizerState: ms_state.rasterizer,
+        DepthStencilState: ms_state.depth,
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: ms_state.targets.NumRenderTargets,
+        RTVFormats: rtv_formats,
+        DSVFormat: ms_state.depth_format,
+        SampleDesc: ms_state.samples,
+        ..Default::default()
+    };
+    // SAFETY: `graphics_root`, `vs_host.dxil`, and `ps_code` remain valid for the duration of the call.
+    let graphics_pso: ID3D12PipelineState =
+        unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) }.ok()?;
+    let name = shaders
+        .iter()
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect::<Vec<_>>()
+        .join(" + ");
+    Some(HostPipeline {
+        compute: false,
+        mesh: true,
+        pso: graphics_pso,
+        root: graphics_root,
+        stages: g_stages,
+        slots: 0,
+        inputs: Vec::new(),
+        rects: false,
+        name: format!("{name} [mesh-emu]"),
+        state: g.describe(),
+        launch: None,
+        mesh_emu: Some(MeshEmu {
+            compute_pso,
+            compute_root,
+            compute_stage: c_stage,
+            vs_srv_param,
+            uav_verts_param,
+            uav_indices_param,
+            uav_prims_param,
+            max_vertices,
+            max_primitives,
+            vertex_stride_bytes,
+        }),
+    })
+}
+
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,

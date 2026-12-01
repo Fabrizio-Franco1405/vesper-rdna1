@@ -1346,6 +1346,21 @@ fn create() -> windows::core::Result<Host> {
             && vesper_shader::emit::host::Host { device: device.clone() }.native16();
         tracing::info!(native16, "host native 16-bit float operations");
         vesper_shader::emit::set_host_native16(native16);
+        {
+            let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            // SAFETY: the feature query writes the structure of the given size.
+            let has_mesh = device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut o7).cast(),
+                size_of_val(&o7) as u32,
+            )
+            .is_ok()
+                && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            vesper_shader::emit::set_host_mesh_emulate(!has_mesh);
+            if !has_mesh {
+                tracing::info!("RDNA 1 / GFX10 fallback: software mesh-shader emulation enabled");
+            }
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
