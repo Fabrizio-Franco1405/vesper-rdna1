@@ -6,6 +6,8 @@
 
 <div align="center">
 
+**[Join the Vesper community on Fluxer](https://fluxer.gg/vn3HEm5r)** for project news, setup help, and benchmark results.
+
 [![Release: v0.9.0](https://img.shields.io/badge/Release-v0.9.0-DC3E42?style=flat-square&labelColor=101216)](https://github.com/monte-alt/vesper/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-2EC27E?style=flat-square&labelColor=101216)](LICENSE)
 [![Target: Native 1440p 30 FPS](https://img.shields.io/badge/Target-Native%201440p%2030%20FPS-16191F?style=flat-square&labelColor=101216)](#performance--benchmark-results)
