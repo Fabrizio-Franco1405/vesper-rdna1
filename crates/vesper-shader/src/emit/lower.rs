@@ -1403,6 +1403,39 @@ pub fn set_host_native16(on: bool) {
     HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_MESH_EMULATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables software mesh-shader emulation (`HwStage::Ms` -> `cs_6_6` + passthrough VS)
+/// for hosts without hardware mesh-shader support (e.g. RDNA 1 / GFX10).
+pub fn set_host_mesh_emulate(on: bool) {
+    HOST_MESH_EMULATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_MESH_EMULATE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether mesh shaders are lowered to compute shaders (`VESPER_MESH_EMULATE=1`
+/// or [`set_host_mesh_emulate`]).
+pub fn host_mesh_emulate() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_EMULATE.get() {
+        return on;
+    }
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    if let Some(on) = *ENV.get_or_init(|| match std::env::var("VESPER_MESH_EMULATE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }) {
+        return on;
+    }
+    HOST_MESH_EMULATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_native16`], for its thread only.
@@ -3000,7 +3033,14 @@ impl<'a> Lower<'a> {
             udiv_emitted: self.s.m.count_bin(Bin::UDiv),
             #[cfg(test)]
             has_bvh_va_cache: self.s.has_bvh_va_cache(),
-            dxil: self.s.finish(),
+            dxil: {
+                if host_mesh_emulate() && self.s.mesh.is_some() {
+                    self.s.mesh = None;
+                    self.s.outputs.clear();
+                    self.s.prims.clear();
+                }
+                self.s.finish()
+            },
             user_data,
             samplers: self.samplers,
         })
@@ -5632,6 +5672,39 @@ impl<'a> Lower<'a> {
             self.s.mesh = Some(mesh);
         }
         let _ = threads;
+        if host_mesh_emulate() {
+            let flat = self.mesh_thread();
+            let e = self.s.entry;
+            let p_lim = self.s.m.i32(mesh.max_primitives);
+            let in_bounds = self.s.m.cmp(e, pred::IULT, flat, p_lim);
+            self.cur = e;
+            let at = self.begin_guarded(Some(in_bounds));
+            let c = self.cur;
+            let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
+                unreachable!()
+            };
+            let stride = self.s.m.i32(mesh.max_primitives);
+            let base = self.s.m.bin(c, Bin::Mul, gid, stride);
+            let pid = self.s.m.bin(c, Bin::Add, base, flat);
+            let k12 = self.s.m.i32(12);
+            let byte = self.s.m.bin(c, Bin::Mul, pid, k12);
+            let h = self.s.mesh_emu_uav_handle(super::shader::SLOT_MESH_INDICES);
+            let z = self.s.m.i32(0);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(0b111);
+            let align = self.s.m.i32(4);
+            let void = self.s.t.void;
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[h, byte, iu, z, z, z, iu, mask, align],
+            );
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         if super::mesh_alloc_counts_on()
             && let Some(plan) = self.find_mesh_alloc_plan()
         {
@@ -13516,6 +13589,60 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            if mesh && host_mesh_emulate() {
+                let m = self.s.mesh.unwrap();
+                let c = self.cur;
+                let flat = self.mesh_thread();
+                let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
+                    unreachable!()
+                };
+                let (slot, per_group, rows) = if primitive {
+                    let r = self
+                        .s
+                        .prims
+                        .iter()
+                        .filter_map(|e| e.row)
+                        .map(|r| r + 1)
+                        .max()
+                        .unwrap_or(1);
+                    (super::shader::SLOT_MESH_PRIMS, m.max_primitives, r)
+                } else {
+                    let r = self
+                        .s
+                        .outputs
+                        .iter()
+                        .filter_map(|e| e.row)
+                        .map(|r| r + 1)
+                        .max()
+                        .unwrap_or(1);
+                    (super::shader::SLOT_MESH_VERTS, m.max_vertices, r)
+                };
+                let el_ref = &elements(self, primitive)[id];
+                let row = el_ref.row.unwrap_or(0);
+                let ch = u32::from(el_ref.col + col);
+                let k_pg = self.s.m.i32(per_group);
+                let g_base = self.s.m.bin(c, Bin::Mul, gid, k_pg);
+                let idx = self.s.m.bin(c, Bin::Add, g_base, flat);
+                let stride_bytes = self.s.m.i32(rows * 16);
+                let item_off = self.s.m.bin(c, Bin::Mul, idx, stride_bytes);
+                let attr_off = self.s.m.i32(row * 16 + ch * 4);
+                let byte = self.s.m.bin(c, Bin::Add, item_off, attr_off);
+                let val_i32 = if suffix == ".f32" { self.as_int(x) } else { x };
+                let h = self.s.mesh_emu_uav_handle(slot);
+                let iu = self.s.m.undef(self.s.t.i32);
+                let mask = self.s.m.i8(1);
+                let align = self.s.m.i32(4);
+                let void = self.s.t.void;
+                self.s.op(
+                    c,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[h, byte, iu, val_i32, iu, iu, iu, mask, align],
+                );
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -13586,13 +13713,45 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
+        if host_mesh_emulate() {
+            let m = self.s.mesh.unwrap();
+            let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
+                unreachable!()
+            };
+            let k_v = self.s.m.i32(m.max_vertices);
+            let v_base = self.s.m.bin(c, Bin::Mul, gid, k_v);
+            let mut out_idx = [z; 3];
+            for (k, i) in indices.into_iter().enumerate() {
+                let global_i = self.s.m.bin(c, Bin::Add, v_base, i);
+                out_idx[k] = self.s.m.select(c, culled, z, global_i);
+            }
+            let k_p = self.s.m.i32(m.max_primitives);
+            let p_base = self.s.m.bin(c, Bin::Mul, gid, k_p);
+            let pid = self.s.m.bin(c, Bin::Add, p_base, flat);
+            let k12 = self.s.m.i32(12);
+            let byte = self.s.m.bin(c, Bin::Mul, pid, k12);
+            let h = self.s.mesh_emu_uav_handle(super::shader::SLOT_MESH_INDICES);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(0b111);
+            let align = self.s.m.i32(4);
+            let void = self.s.t.void;
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[h, byte, iu, out_idx[0], out_idx[1], out_idx[2], iu, mask, align],
+            );
+        } else {
+            let mut args = vec![flat];
+            for i in indices {
+                args.push(self.s.m.select(c, culled, z, i));
+            }
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
     }

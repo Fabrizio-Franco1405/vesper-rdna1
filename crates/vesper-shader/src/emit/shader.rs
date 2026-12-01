@@ -109,6 +109,15 @@ pub const SLOT_AMD_EXT: u8 = 252;
 /// Register space of AMD's D3D12 shader-intrinsics magic UAV (`u0`), used to
 /// invoke `AmdExtD3DShaderIntrinsics_IntersectBvhNode`.
 pub const AMD_EXT_SPACE: u32 = 2_147_420_894;
+/// Register space for software-emulated mesh shaders (`VESPER_MESH_EMULATE=1`
+/// or hosts without hardware mesh-shader support).
+pub const MESH_EMU_SPACE: u32 = 10;
+/// Root UAV/SRV `u0`/`t0` in [`MESH_EMU_SPACE`]: per-vertex output attributes.
+pub const SLOT_MESH_VERTS: u8 = 250;
+/// Root UAV `u1` in [`MESH_EMU_SPACE`]: triangle index buffer (`u32[3]` per primitive).
+pub const SLOT_MESH_INDICES: u8 = 251;
+/// Root UAV `u2` in [`MESH_EMU_SPACE`]: per-primitive output attributes (`PSG1`).
+pub const SLOT_MESH_PRIMS: u8 = 249;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -567,6 +576,60 @@ impl Shader {
         h
     }
 
+    /// Root UAV handle in [`MESH_EMU_SPACE`] (`u0` verts, `u1` indices, `u2` prims).
+    pub fn mesh_emu_uav_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let reg = match slot {
+            SLOT_MESH_VERTS => 0u32,
+            SLOT_MESH_INDICES => 1u32,
+            SLOT_MESH_PRIMS => 2u32,
+            _ => unreachable!("unknown mesh emu UAV slot {slot}"),
+        };
+        let r = self.m.i32(reg);
+        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// Root SRV handle `t0` in [`MESH_EMU_SPACE`] for the passthrough vertex shader.
+    pub fn mesh_emu_srv_handle(&mut self) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == SLOT_MESH_VERTS) {
+            return h;
+        }
+        let r = self.m.i32(0);
+        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.root_srvs.push((SLOT_MESH_VERTS, h));
+        h
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
@@ -800,12 +863,13 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    let (space, reg) = if slot == SLOT_MESH_VERTS { (MESH_EMU_SPACE, 0) } else { (ROOT_CBV_SPACE, u32::from(slot)) };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, reg)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(i32c(&mut self, 0)),
@@ -814,8 +878,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space: space,
+                        register: reg,
                         dxil_kind: 11,
                     });
                 }
@@ -832,10 +896,12 @@ impl Shader {
                 let no = self.m.md_value(no);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
-                    let (space, reg) = if slot == SLOT_AMD_EXT {
-                        (AMD_EXT_SPACE, 0)
-                    } else {
-                        (ROOT_CBV_SPACE, u32::from(slot))
+                    let (space, reg) = match slot {
+                        SLOT_AMD_EXT => (AMD_EXT_SPACE, 0),
+                        SLOT_MESH_VERTS => (MESH_EMU_SPACE, 0),
+                        SLOT_MESH_INDICES => (MESH_EMU_SPACE, 1),
+                        SLOT_MESH_PRIMS => (MESH_EMU_SPACE, 2),
+                        _ => (ROOT_CBV_SPACE, u32::from(slot)),
                     };
                     // Id, variable, name, space, lower bound, range size,
                     // shape (11: raw buffer), globally coherent, counter,

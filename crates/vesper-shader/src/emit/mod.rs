@@ -142,13 +142,14 @@ pub use bitcode::census;
 pub use lower::intersect::{bvh_va_cache_on, fast_bvh_on, rt_miss};
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_hw_bvh_active, host_hw_bvh_opcode, host_native16, host_settings, hw_bvh_switch,
-    lds_init_hoist_on, set_host_hw_bvh, set_host_max_wave, set_host_native16, set_host_rdna,
-    set_thread_max_wave,
+    host_hw_bvh_active, host_hw_bvh_opcode, host_mesh_emulate, host_native16, host_settings,
+    hw_bvh_switch, lds_init_hoist_on, set_host_hw_bvh, set_host_max_wave, set_host_mesh_emulate,
+    set_host_native16, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    AMD_EXT_SPACE, LAUNCH_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE,
+    AMD_EXT_SPACE, LAUNCH_SPACE, MESH_EMU_SPACE, SLOT_MESH_INDICES, SLOT_MESH_PRIMS,
+    SLOT_MESH_VERTS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE,
     SAMPLER_SPACE, SLOT_AMD_EXT, SLOT_FAULTS, SLOT_MEMORY, SLOT_MEMORY_VAS, SLOT_STRIDES,
     SLOT_STRIDES_ALL_BYTES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
     USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
@@ -466,6 +467,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
     if lower::host_native16() {
         out.extend_from_slice(b"native16");
     }
+    if lower::host_mesh_emulate() {
+        out.extend_from_slice(b"mesh_emu");
+    }
     let hw_bvh = lower::host_hw_bvh_opcode();
     if hw_bvh != 0 {
         out.extend_from_slice(b"VESPER_HW_BVH=1");
@@ -662,6 +666,105 @@ pub struct UserData {
     pub root: RootType,
     /// Dword within the parameter.
     pub dword: u32,
+}
+
+/// Builds a passthrough vertex shader (`vs_6_6`) that reads the vertex outputs
+/// written by an emulated mesh compute shader (`t0`, [`MESH_EMU_SPACE`]) using
+/// `SV_VertexID` and exports the exact `OSG1` signature expected by the title's
+/// pixel shader.
+pub fn mesh_passthrough_vs(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let mut outputs = match c.part(FourCC::OSG1) {
+        Some(part) => signature(part.data)?,
+        None => Vec::new(),
+    };
+    for e in &mut outputs {
+        e.interp = match (e.kind, e.comp) {
+            (3, _) => 4,
+            (13, _) => 1,
+            (28, _) => 2,
+            (0 | 6 | 7, 9) => 2,
+            (0, _) => 1,
+            _ => 0,
+        };
+        e.usage = ((1u16 << e.cols) - 1) as u8;
+    }
+    let mut s = shader::Shader::new(false);
+    s.inputs.push(container::SigElement {
+        name: "SV_VertexID".into(),
+        index: 0,
+        kind: 1,
+        comp: 5,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 1,
+        usage: 1,
+        half: false,
+    });
+    s.outputs = outputs.clone();
+    let b = s.entry;
+    let i32_t = s.t.i32;
+    let vid_args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), s.m.undef(i32_t)];
+    let vid = s.op(
+        b,
+        "loadInput.i32",
+        bitcode::Attr::ReadNone,
+        i32_t,
+        4,
+        &vid_args,
+    );
+    let srv = s.mesh_emu_srv_handle();
+    let vertex_rows = outputs
+        .iter()
+        .filter_map(|e| e.row)
+        .map(|r| r + 1)
+        .max()
+        .unwrap_or(1);
+    let stride = s.m.i32(vertex_rows * 16);
+    let base = s.m.bin(b, bitcode::Bin::Mul, vid, stride);
+    let iu = s.m.undef(i32_t);
+    let align = s.m.i32(4);
+    let void = s.t.void;
+    let res_ret = s.t.res_ret;
+    for (id, el) in outputs.iter().enumerate() {
+        let row = el.row.unwrap_or(0);
+        let off = s.m.i32(row * 16 + u32::from(el.col) * 4);
+        let addr = s.m.bin(b, bitcode::Bin::Add, base, off);
+        let mask = s.m.i8(((1u16 << el.cols) - 1) as u8);
+        let loaded = s.op(
+            b,
+            "rawBufferLoad.f32",
+            bitcode::Attr::ReadOnly,
+            res_ret,
+            139,
+            &[srv, addr, iu, mask, align],
+        );
+        for col in 0..el.cols {
+            let f = s.m.extract(b, loaded, u32::from(col));
+            if el.comp == 9 {
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), f];
+                s.op(b, "storeOutput.f32", bitcode::Attr::NoUnwind, void, 5, &args);
+            } else {
+                let iv = s.m.cast(b, bitcode::Cast::Bitcast, f, i32_t);
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), iv];
+                s.op(b, "storeOutput.i32", bitcode::Attr::NoUnwind, void, 5, &args);
+            }
+        }
+    }
+    s.m.terminate(b, bitcode::Term::Ret);
+    Ok(HostShader {
+        stage: HwStage::Vs,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![SLOT_MESH_VERTS],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+    })
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -2464,6 +2567,39 @@ mod tests {
     /// (the draw test below shows the triangle). Flagged, unflagged and
     /// culled exports translate, and dxil.dll, where there is one, takes
     /// each module.
+    #[test]
+    fn emulated_mesh_validates_as_compute_and_passthrough_vs() {
+        super::lower::TEST_MESH_EMULATE.set(Some(true));
+        let cs = triangle_mesh(TRIANGLE);
+        super::lower::TEST_MESH_EMULATE.set(None);
+        let cs = cs.expect("emulated mesh compute shader");
+        assert!(cs.root_uavs.contains(&SLOT_MESH_VERTS));
+        assert!(cs.root_uavs.contains(&SLOT_MESH_INDICES));
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let osg1 = container::signature(&[position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let vs = super::mesh_passthrough_vs(&bytes).expect("passthrough VS");
+        assert_eq!(vs.root_srvs, vec![SLOT_MESH_VERTS]);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut cs.dxil.clone()).expect("emulated CS validates");
+            v.validate(&mut vs.dxil.clone()).expect("passthrough VS validates");
+        }
+    }
+
     #[test]
     fn primitive_export_indices_drop_the_edge_flags() {
         #[cfg(windows)]
