@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 340" width="1100" height="340" role="img" aria-label="Vesper Stall Elimination and v0.9.0 Snapshot">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 340" width="1100" height="340" role="img" aria-label="Vesper Stall Elimination and AMD RX 9070 XT Native Snapshot">
   <rect x="0.75" y="0.75" width="1098.5" height="338.5" rx="16" fill="#08090B" stroke="#222630" stroke-width="1.5"/>
 
   <!-- Left Panel: Stall & Lock Kills -->
   <g transform="translate(24, 20)">
     <rect x="0" y="0" width="516" height="300" rx="12" fill="#101216" stroke="#222630" stroke-width="1"/>
     <text x="20" y="30" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700" fill="#F2F3F5">Stall &amp; Startup Bottlenecks Eliminated</text>
-    <text x="20" y="49" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="500" fill="#9CA1AC">Top bar: Before · Bottom bar: v0.9.0 residual</text>
+    <text x="20" y="49" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="500" fill="#9CA1AC">Top bar: Before · Bottom bar: Current residual</text>
     <line x1="20" y1="63" x2="496" y2="63" stroke="#1D2129" stroke-width="1"/>
 
     <g transform="translate(20, 78)" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12">
@@ -35,18 +35,18 @@
     </g>
   </g>
 
-  <!-- Right Panel: v0.9.0 Snapshot -->
+  <!-- Right Panel: Native Snapshot -->
   <g transform="translate(560, 20)">
     <rect x="0" y="0" width="516" height="300" rx="12" fill="#101216" stroke="#222630" stroke-width="1"/>
-    <text x="20" y="30" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700" fill="#F2F3F5">v0.9.0 Release Snapshot · RX 9070 XT</text>
-    <text x="20" y="49" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="500" fill="#9CA1AC">Series X Native 1440p HW RT · ReBAR ON · Agility SDK 1.614.1</text>
+    <text x="20" y="30" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700" fill="#F2F3F5">Native Snapshot · AMD RX 9070 XT</text>
+    <text x="20" y="49" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="500" fill="#9CA1AC">Series X Native 1440p HW RT · Zero Upscaling · ReBAR ON</text>
     <line x1="20" y1="63" x2="496" y2="63" stroke="#1D2129" stroke-width="1"/>
 
     <g transform="translate(20, 78)" font-family="Inter, Segoe UI, system-ui, sans-serif">
       <rect x="0" y="0" width="476" height="45" rx="9" fill="#16191F" stroke="#262B36" stroke-width="1"/>
       <circle cx="16" cy="22.5" r="3.5" fill="#2EC27E"/>
       <text x="28" y="26.5" font-size="12.5" font-weight="500" fill="#D4D8E0">Open-Road GPU Utilization</text>
-      <text x="460" y="27.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="700" fill="#2EC27E">92% – 94%</text>
+      <text x="460" y="27.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="700" fill="#2EC27E">92% - 94%</text>
 
       <rect x="0" y="53" width="476" height="45" rx="9" fill="#16191F" stroke="#262B36" stroke-width="1"/>
       <circle cx="16" cy="75.5" r="3.5" fill="#2EC27E"/>
@@ -55,8 +55,8 @@
 
       <rect x="0" y="106" width="476" height="45" rx="9" fill="#16191F" stroke="#262B36" stroke-width="1"/>
       <circle cx="16" cy="128.5" r="3.5" fill="#E5A50A"/>
-      <text x="28" y="132.5" font-size="12.5" font-weight="500" fill="#D4D8E0">Benchmark Suite Coverage</text>
-      <text x="460" y="133.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="700" fill="#F2F3F5">7 Deterministic Scenes</text>
+      <text x="28" y="132.5" font-size="12.5" font-weight="500" fill="#D4D8E0">7-Scene Native 1440p Suite</text>
+      <text x="460" y="133.5" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="14" font-weight="700" fill="#F2F3F5">19.03 FPS · 6.57 1%</text>
 
       <rect x="0" y="159" width="476" height="45" rx="9" fill="#241216" stroke="#6C262A" stroke-width="1"/>
       <circle cx="16" cy="181.5" r="3.5" fill="#DC3E42"/>

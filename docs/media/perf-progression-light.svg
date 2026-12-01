@@ -3,7 +3,7 @@
 
   <!-- Header -->
   <text x="28" y="36" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="16" font-weight="700" letter-spacing="0.4" fill="#0F172A">Verified Driving Telemetry · Series X Native 1440p (HW RT)</text>
-  <text x="28" y="57" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="500" fill="#475569">RX 9070 XT 16 GB · Ryzen 7 5800X3D · 32 GB DDR4 · Phase 0 -&gt; v0.9.0 Verified Driving Runs</text>
+  <text x="28" y="57" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="500" fill="#475569">AMD RX 9070 XT 16 GB · Ryzen 7 5800X3D · 32 GB DDR4 · Native 1440p HW RT (Zero Upscaling)</text>
   <line x1="28" y1="72" x2="1072" y2="72" stroke="#E2E8F0" stroke-width="1"/>
 
   <!-- Card 1: p95 Frame Time -->
@@ -90,10 +90,10 @@
     </g>
   </g>
 
-  <!-- Card 4: Verified FPS Highlights -->
+  <!-- Card 4: Native 1440p HW RT FPS -->
   <g transform="translate(558, 288)">
     <rect x="0" y="0" width="514" height="190" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="18" y="26" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Verified FPS Highlights (0 – 30.0 FPS Target)</text>
+    <text x="18" y="26" font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">Native 1440p HW RT FPS (0 - 30.0 FPS Target)</text>
     <text x="496" y="26" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-size="10.5" font-weight="600" fill="#059669">30.0 FPS Cap</text>
     <line x1="18" y1="38" x2="496" y2="38" stroke="#F1F5F9" stroke-width="1"/>
     <g font-family="Inter, Segoe UI, system-ui, sans-serif" font-size="12">
@@ -102,20 +102,20 @@
       <rect x="18" y="64" width="478" height="7" rx="3.5" fill="#F1F5F9"/>
       <rect x="18" y="64" width="291.1" height="7" rx="3.5" fill="#CBD5E1"/>
 
-      <text x="18" y="90" font-weight="500" fill="#334155">v0.9.0 Open-World p50 (1440p HW RT)</text>
-      <text x="496" y="90" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="600" fill="#0F172A">20.08 – 20.69 FPS</text>
+      <text x="18" y="90" font-weight="500" fill="#334155">7-Scene Native Avg (1440p HW RT)</text>
+      <text x="496" y="90" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="600" fill="#0F172A">19.03 FPS</text>
       <rect x="18" y="97" width="478" height="7" rx="3.5" fill="#F1F5F9"/>
-      <rect x="18" y="97" width="329.7" height="7" rx="3.5" fill="#DC3E42"/>
+      <rect x="18" y="97" width="303.2" height="7" rx="3.5" fill="#64748B"/>
 
-      <text x="18" y="123" font-weight="500" fill="#334155">Bench S7 Open Water (1440p HW RT)</text>
-      <text x="496" y="123" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="600" fill="#059669">26.28 FPS avg</text>
+      <text x="18" y="123" font-weight="500" fill="#334155">Open-World Driving p50 (1440p HW RT)</text>
+      <text x="496" y="123" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="600" fill="#0F172A">20.08 FPS</text>
       <rect x="18" y="130" width="478" height="7" rx="3.5" fill="#F1F5F9"/>
-      <rect x="18" y="130" width="418.7" height="7" rx="3.5" fill="#059669"/>
+      <rect x="18" y="130" width="319.9" height="7" rx="3.5" fill="#DC3E42"/>
 
-      <text x="18" y="156" font-weight="700" fill="#0F172A">Bench S7 Open Water (Series S Low RAM)</text>
-      <text x="496" y="156" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="700" fill="#059669">29.24 FPS avg</text>
+      <text x="18" y="156" font-weight="700" fill="#0F172A">Bench S7 Open Water (1440p HW RT)</text>
+      <text x="496" y="156" text-anchor="end" font-family="JetBrains Mono, Consolas, monospace" font-weight="700" fill="#059669">29.85 FPS avg</text>
       <rect x="18" y="163" width="478" height="7" rx="3.5" fill="#F1F5F9"/>
-      <rect x="18" y="163" width="465.9" height="7" rx="3.5" fill="#059669"/>
+      <rect x="18" y="163" width="475.6" height="7" rx="3.5" fill="#059669"/>
     </g>
   </g>
 </svg>

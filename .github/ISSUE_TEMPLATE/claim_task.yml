@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check `ROADMAP.md` first to confirm the task is **Open** and does **not** touch the **Maintainer Active Queue** (`shadow.rs`, `host.rs`, `watch.rs`, `list/thin.rs`). Upscaling/frame-gen PRs are not accepted until native 1440p 30 FPS is reached. One active claim per contributor; claims release after 72h without progress.
+        Check `ROADMAP.md` first to confirm the task is **Open** and does not touch the **Maintainer Active Queue** (`shadow.rs`, `host.rs`, `watch.rs`, `list/thin.rs`). Focus is native 1440p 30 FPS on AMD Radeon (RDNA 2+); upscaling, frame-gen, and low-end/Series S PRs are out of scope right now. One active claim per contributor; claims release after 72h without progress.
   - type: input
     id: task_id
     attributes:
