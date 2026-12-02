@@ -4619,7 +4619,10 @@ impl State {
         if let Some(p) = p
             && let Some(emu) = p.mesh_emu.as_ref()
         {
-            if mesh_test() != 1 && mesh_kept(self.pipeline) {
+            if std::env::var_os("VESPER_MESH_EMU_DRAW").is_some()
+                && mesh_test() != 1
+                && mesh_kept(self.pipeline)
+            {
                 self.dispatch_mesh_emulated(list, p, emu, x);
             }
             return;
@@ -5524,6 +5527,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == MESH && p.mesh_emu.is_some() {
+            // RDNA 1 / GFX10: never pass an emulated VS PSO to a DispatchMesh ExecuteIndirect.
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
