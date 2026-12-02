@@ -193,8 +193,8 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    // `VESPER_TEXTURE_KEEP_PERCENT=<p>` (40 to 85; unset: `VRAM_EVICT_SOFT_PCT`)
-    // moves the hysteresis band down together to save commit headroom on 32 GB PCs.
+    // `VESPER_TEXTURE_KEEP_PERCENT=<p>` (40 to 92; unset: `VRAM_EVICT_SOFT_PCT`)
+    // moves the hysteresis band to tune VRAM vs. commit headroom.
     let k = keep_percent();
     if used < share(k) {
         (KEPT_MS, u64::MAX)
@@ -214,7 +214,7 @@ fn keep_percent() -> u64 {
 fn keep_line(setting: Option<&str>) -> u64 {
     setting
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or_else(|| config::current().vram_keep_percent, |p| p.clamp(40, 85))
+        .map_or_else(|| config::current().vram_keep_percent, |p| p.clamp(40, 92))
 }
 
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
@@ -13360,7 +13360,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::keep_line(None), default_pct);
         assert_eq!(super::keep_line(Some("75")), 75);
         assert_eq!(super::keep_line(Some(" 60 ")), 60);
-        assert_eq!(super::keep_line(Some("95")), 85);
+        assert_eq!(super::keep_line(Some("95")), 92);
         assert_eq!(super::keep_line(Some("10")), 40);
         assert_eq!(super::keep_line(Some("most")), default_pct);
     }

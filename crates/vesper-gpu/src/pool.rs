@@ -60,13 +60,12 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     let residency = crate::residency::on();
     let critical = residency && crate::residency::critical_commit();
-    let low_phys = residency && crate::residency::low_physical();
     let keep_textures = crate::host::keep_freed() && !(residency && host_pressure);
     let mut limit = spares(memory, keep_textures);
     if critical {
         limit = 0;
     } else if residency && host_pressure {
-        // Keep 1 empty 16 MiB ripe spare so `Ripe` never forces unripe cuts.
+        // Keep 1 empty ripe spare per tier so `Ripe` never forces unripe cuts.
         limit = limit.min(1);
     }
     SPARES.store(limit, Ordering::Relaxed);
@@ -78,10 +77,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
+        // Keep at least 1 × 16 MiB staging spare unless commit is critical so
+        // `prelude` never stalls >1s on kernel `CreateCommittedResource` during
+        // scene transitions when free physical RAM dips below 768 MiB.
         let staging_limit = staging_spares(
             limit,
             host_pressure,
-            critical || low_phys,
+            critical,
             crate::residency::limited_host_ram(),
         );
         pool.reclaim(tick, staging_limit, true);

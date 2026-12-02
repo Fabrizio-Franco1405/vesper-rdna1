@@ -5688,14 +5688,14 @@ impl Shadow {
             return self.copy(from, to);
         };
         let start = self.start as usize;
-        let (_plain_pin, had_uncommitted) = self.pin_plain_committed_check(from - start, to - from);
+        let _plain_pin = self.pin_plain_committed(from - start, to - from);
         if card.plain.is_some() {
             let now = crate::host::moment();
             if self.used.load(Ordering::Relaxed) != now {
                 self.used.store(now, Ordering::Relaxed);
             }
         }
-        let whole = (!known || had_uncommitted)
+        let whole = !known
             && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -5711,7 +5711,11 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
+                let page_unseeded = card
+                    .plain
+                    .as_ref()
+                    .is_some_and(|p| p.take_unseeded_os_page(at - start, n));
+                let runs = if whole || page_unseeded { vec![(0, n)] } else { word_runs(at, title, held) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -5737,11 +5741,12 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         let _plain_pin = self.pin_plain_committed(from - start, to - from);
-        if self.card.as_ref().is_some_and(|c| c.plain.is_some()) {
+        if let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref()) {
             let now = crate::host::moment();
             if self.used.load(Ordering::Relaxed) != now {
                 self.used.store(now, Ordering::Relaxed);
             }
+            plain.clear_unseeded_range(from - start, to - from);
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
@@ -5862,6 +5867,13 @@ impl Shadow {
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
             let _plain_pin = self.pin_plain_committed(from, bytes.len());
+            if let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref()) {
+                let now = crate::host::moment();
+                if self.used.load(Ordering::Relaxed) != now {
+                    self.used.store(now, Ordering::Relaxed);
+                }
+                plain.clear_unseeded_range(from, bytes.len());
+            }
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -5982,6 +5994,7 @@ impl Shadow {
                 let len = self.len as usize;
                 if plain.ensure_committed(0, len) {
                     crate::host::copy_mapped(self.data, self.start as *const u8, len, false);
+                    plain.clear_all_unseeded();
                 }
             }
         }
@@ -8318,6 +8331,12 @@ struct Plain {
     len: usize,
     pages: usize,
     committed: Box<[AtomicU64]>,
+    /// Per-4-KiB OS page bitmap of decommitted pages whose `Plain` mirror has
+    /// not yet been re-seeded from title memory. Prevents a 64 KiB `PLAIN_PAGE`
+    /// re-commit on one 4 KiB page from leaving sibling 4 KiB pages zero-filled
+    /// and causing `word_runs` to skip zero overwrites.
+    os_pages: usize,
+    unseeded: Box<[AtomicU64]>,
     /// Shared readers pin `ptr` while reading/writing `Shadow::data`; exclusive
     /// non-blocking `try_write()` is acquired by `decommit_idle_plain` so
     /// `VirtualFree(MEM_DECOMMIT)` can never race a live memcpy or diff.
@@ -8355,16 +8374,75 @@ impl Plain {
         }
         let words = pages.div_ceil(64);
         let committed = (0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
+        let os_pages = reserve / KERNEL_PAGE;
+        let unseeded_words = if decommittable { os_pages.div_ceil(64) } else { 0 };
+        let unseeded = (0..unseeded_words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
         Some(Plain {
             ptr: at.cast(),
             len: reserve,
             pages,
             committed,
+            os_pages,
+            unseeded,
             access: std::sync::RwLock::new(()),
             commit_lock: Mutex::new(()),
             ever_decommitted: std::sync::atomic::AtomicBool::new(false),
             decommittable,
         })
+    }
+
+    /// Returns true if any 4 KiB OS page intersecting `[off, off + len)` was
+    /// decommitted and has not yet been wholly re-seeded. Clears a page's bit
+    /// only when `[off, off + len)` completely covers `[p * KERNEL_PAGE, (p + 1) * KERNEL_PAGE)`.
+    #[inline]
+    fn take_unseeded_os_page(&self, off: usize, len: usize) -> bool {
+        if len == 0 || !self.ever_decommitted.load(Ordering::Relaxed) || self.unseeded.is_empty() {
+            return false;
+        }
+        let end = off.saturating_add(len).min(self.len);
+        if off >= end {
+            return false;
+        }
+        let p0 = off / KERNEL_PAGE;
+        let p1 = ((end - 1) / KERNEL_PAGE).min(self.os_pages.saturating_sub(1));
+        let mut any = false;
+        for p in p0..=p1 {
+            let word = &self.unseeded[p / 64];
+            let bit = 1u64 << (p % 64);
+            if word.load(Ordering::Acquire) & bit != 0 {
+                any = true;
+                let page_lo = p * KERNEL_PAGE;
+                let page_hi = page_lo + KERNEL_PAGE;
+                if off <= page_lo && end >= page_hi {
+                    word.fetch_and(!bit, Ordering::AcqRel);
+                }
+            }
+        }
+        any
+    }
+
+    /// Marks every full 4 KiB OS page contained in `[off, off + len)` as seeded.
+    #[inline]
+    fn clear_unseeded_range(&self, off: usize, len: usize) {
+        if !self.ever_decommitted.load(Ordering::Relaxed) || self.unseeded.is_empty() || len < KERNEL_PAGE {
+            return;
+        }
+        let first = off.div_ceil(KERNEL_PAGE);
+        let last = off.saturating_add(len).min(self.len) / KERNEL_PAGE;
+        for p in first..last.min(self.os_pages) {
+            let word = &self.unseeded[p / 64];
+            let bit = 1u64 << (p % 64);
+            if word.load(Ordering::Relaxed) & bit != 0 {
+                word.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
+    /// Marks every 4 KiB OS page as seeded (called after full-buffer re-seed).
+    fn clear_all_unseeded(&self) {
+        for w in self.unseeded.iter() {
+            w.store(0, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -8473,6 +8551,9 @@ impl Plain {
         for w in self.committed.iter() {
             w.store(0, Ordering::Release);
         }
+        for w in self.unseeded.iter() {
+            w.store(u64::MAX, Ordering::Release);
+        }
         self.ever_decommitted.store(true, Ordering::Release);
         let bytes = (committed_pages * PLAIN_PAGE) as u64;
         PLAIN_COMMIT_BYTES.fetch_sub(bytes, Ordering::Relaxed);
@@ -8524,13 +8605,13 @@ pub(crate) fn decommit_idle_plain() {
     if !plain_decommit_on() {
         return;
     }
-    const IDLE_FRAMES: u64 = 8;
+    const IDLE_FRAMES: u64 = 30;
     let idle_ms = if crate::residency::low_physical() || crate::residency::critical_commit() {
-        1_000
+        6_000
     } else if crate::residency::pressured() {
-        2_500
+        10_000
     } else {
-        8_000
+        15_000
     };
 
     // Every carded buffer and loose window with `Plain` is registered in `CARDED`.
@@ -8578,7 +8659,9 @@ pub(crate) fn decommit_idle_plain() {
         };
         // Re-check all invariants non-blockingly while holding exclusive `plain.access`:
         // no concurrent `take`/`copy`/`send::take`/`card_merge` can run while held.
-        let never_gpu_written = card.before.try_lock().is_ok_and(|b| b.is_none());
+        let never_gpu_written = !s.written.load(Ordering::Acquire)
+            && !s.landing.load(Ordering::Acquire)
+            && card.before.try_lock().is_ok_and(|b| b.is_none());
         if !never_gpu_written {
             skip_gpu += 1;
             continue;
@@ -8642,23 +8725,6 @@ impl Shadow {
         let guard = plain.access.read().unwrap_or_else(|e| e.into_inner());
         let _ = plain.ensure_committed(off, len);
         Some(guard)
-    }
-
-    /// As [`Shadow::pin_plain_committed`], also reporting whether any page in
-    /// `[off, off + len)` was uncommitted before this call (so `Shadow::take`
-    /// uploads the whole range including zeros after a decommit).
-    #[inline]
-    fn pin_plain_committed_check(
-        &self,
-        off: usize,
-        len: usize,
-    ) -> (Option<std::sync::RwLockReadGuard<'_, ()>>, bool) {
-        let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref()) else {
-            return (None, false);
-        };
-        let guard = plain.access.read().unwrap_or_else(|e| e.into_inner());
-        let (_, had_uncommitted) = plain.ensure_committed_check(off, len);
-        (Some(guard), had_uncommitted)
     }
 
     /// Pins `Plain` for shared reading and commits every `[a, b)` range.
@@ -9228,5 +9294,55 @@ mod track2_tests {
         assert!(pinned.has_committed());
         drop(pinned);
         assert_eq!(plain_committed_bytes(), before);
+    }
+
+    #[test]
+    fn plain_unseeded_os_page_tracks_siblings_and_unaligned_spans() {
+        let _serial = PLAIN_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plain = Plain::new(2 * PLAIN_PAGE).expect("Plain::new");
+
+        // Freshly allocated Plain has never been decommitted, so unseeded is false.
+        assert!(plain.ensure_committed(0, KERNEL_PAGE));
+        assert!(!plain.take_unseeded_os_page(0, KERNEL_PAGE));
+        assert!(!plain.take_unseeded_os_page(KERNEL_PAGE, KERNEL_PAGE));
+
+        // Decommit marks all 4 KiB OS pages unseeded.
+        {
+            let _w = plain.access.try_write().expect("unpinned try_write");
+            assert_eq!(plain.decommit_exclusive(), PLAIN_PAGE as u64);
+        }
+
+        // Re-commit 64 KiB `PLAIN_PAGE` 0 via a write to 4 KiB OS page 0:
+        // OS page 0 is cleared after full 4 KiB write, while sibling OS pages
+        // 1..16 inside the SAME 64 KiB `PLAIN_PAGE` MUST remain unseeded so
+        // `Shadow::take` never skips zero-overwrites via `word_runs`!
+        assert!(plain.ensure_committed(0, KERNEL_PAGE));
+        assert!(plain.take_unseeded_os_page(0, KERNEL_PAGE));
+        assert!(!plain.take_unseeded_os_page(0, KERNEL_PAGE));
+
+        // Partial write (< KERNEL_PAGE) on sibling OS page 1 returns true WITHOUT clearing bit 1.
+        assert!(plain.take_unseeded_os_page(KERNEL_PAGE, 128));
+        assert!(plain.take_unseeded_os_page(KERNEL_PAGE + 128, KERNEL_PAGE - 128));
+        // Full 4 KiB write on sibling OS page 1 returns true and clears bit 1.
+        assert!(plain.take_unseeded_os_page(KERNEL_PAGE, KERNEL_PAGE));
+        assert!(!plain.take_unseeded_os_page(KERNEL_PAGE, KERNEL_PAGE));
+
+        // Unaligned span crossing from seeded OS page 1 into unseeded OS page 2
+        // MUST return true and leave OS page 2 unseeded (not fully covered).
+        assert!(plain.take_unseeded_os_page(KERNEL_PAGE + KERNEL_PAGE / 2, KERNEL_PAGE));
+        assert!(plain.take_unseeded_os_page(2 * KERNEL_PAGE, KERNEL_PAGE));
+        assert!(!plain.take_unseeded_os_page(2 * KERNEL_PAGE, KERNEL_PAGE));
+
+        // `clear_unseeded_range` clears only fully covered 4 KiB OS pages.
+        plain.clear_unseeded_range(3 * KERNEL_PAGE + 16, 2 * KERNEL_PAGE); // covers [3.004, 5.004) -> only page 4 is fully covered
+        assert!(plain.take_unseeded_os_page(3 * KERNEL_PAGE, 64));
+        assert!(!plain.take_unseeded_os_page(4 * KERNEL_PAGE, KERNEL_PAGE));
+        assert!(plain.take_unseeded_os_page(5 * KERNEL_PAGE, 64));
+
+        // `clear_all_unseeded` clears every remaining page.
+        plain.clear_all_unseeded();
+        assert!(!plain.take_unseeded_os_page(3 * KERNEL_PAGE, KERNEL_PAGE));
+        assert!(!plain.take_unseeded_os_page(5 * KERNEL_PAGE, KERNEL_PAGE));
+        assert!(!plain.take_unseeded_os_page(PLAIN_PAGE, KERNEL_PAGE));
     }
 }
