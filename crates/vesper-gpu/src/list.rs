@@ -356,7 +356,7 @@ fn idle_max() -> usize {
     // Keep at least one full frame of live lists (~256) under normal/pressured
     // play so `vesper-submit` never destroys and recreates prelude allocators
     // every frame (+4.5 ms prelude / +1.5 ms deferred churn when capped <= 192).
-    if crate::residency::critical_commit() {
+    if crate::residency::critical_commit() || crate::residency::low_physical() {
         cap.min(96)
     } else if crate::residency::pressured() {
         cap.min(256)
@@ -2120,9 +2120,31 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 
 /// Draw state the host has no use for (root signatures: ours come with
-/// the pipeline; depth order and shading rate hints): any arguments,
-/// nothing returned.
+/// the pipeline; depth order hints): any arguments, nothing returned.
 extern "system" fn ignored_state(_: This) {}
+
+/// Diagnostic probe on `RSSetShadingRate` (slot 124 / `0x3f0` on newer lists):
+/// logs once if the title ever requests a coarse shading rate (`base_rate != 0`)
+/// so we can measure whether Tier-1 VRS forwarding is worthwhile.
+extern "system" fn shading_rate_probe(_: This, base_rate: u32, _combiners: *const u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static COARSE: AtomicU64 = AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, Relaxed) + 1;
+    let c = if base_rate != 0 {
+        COARSE.fetch_add(1, Relaxed) + 1
+    } else {
+        COARSE.load(Relaxed)
+    };
+    if n == 1 || (base_rate != 0 && (c == 1 || c == 100 || c == 10_000)) {
+        tracing::info!(
+            calls = n,
+            coarse_calls = c,
+            base_rate = format_args!("{base_rate:#x}"),
+            "RSSetShadingRate probe"
+        );
+    }
+}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -3897,7 +3919,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, shading_rate_probe as *const ()),       // 0x3e0 / 0x3f0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.

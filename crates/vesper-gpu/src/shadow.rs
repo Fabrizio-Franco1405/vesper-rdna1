@@ -1181,7 +1181,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
                 continue;
             }
             done += hi - lo;
-            shadow.ensure_plain_committed(lo - start, hi - lo);
+            let _plain_pin = shadow.pin_plain_committed(lo - start, hi - lo);
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
             let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
@@ -5077,7 +5077,7 @@ impl Shadow {
             // bytes for the title's.
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-            self.ensure_plain_committed(a.saturating_sub(start), e.saturating_sub(a));
+            let _plain_pin = self.pin_plain_committed(a.saturating_sub(start), e.saturating_sub(a));
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
@@ -5456,7 +5456,7 @@ impl Shadow {
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
-        self.ensure_plain_committed(from - start, to - from);
+        let _plain_pin = self.pin_plain_committed(from - start, to - from);
         let mut title = [0u8; SAMPLE];
         let mut at = from;
         while at < to {
@@ -5647,7 +5647,7 @@ impl Shadow {
                     self.copy(from, to);
                     continue;
                 }
-                self.ensure_plain_committed(from - start, to - from);
+                let _plain_pin = self.pin_plain_committed(from - start, to - from);
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
@@ -5687,10 +5687,10 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let whole = (!known || card.plain.as_ref().is_some_and(|p| p.was_decommitted()))
-            && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
-        self.ensure_plain_committed(from - start, to - from);
+        let (_plain_pin, had_uncommitted) = self.pin_plain_committed_check(from - start, to - from);
+        let whole = (!known || had_uncommitted)
+            && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5730,7 +5730,7 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        self.ensure_plain_committed(from - start, to - from);
+        let _plain_pin = self.pin_plain_committed(from - start, to - from);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -5849,7 +5849,7 @@ impl Shadow {
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
-            self.ensure_plain_committed(from, bytes.len());
+            let _plain_pin = self.pin_plain_committed(from, bytes.len());
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -5872,7 +5872,7 @@ impl Shadow {
         if self.card.is_none() || at >= to {
             return Vec::new();
         }
-        self.ensure_plain_committed(at, to - at);
+        let _plain_pin = self.pin_plain_committed(at, to - at);
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
         unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
@@ -6060,7 +6060,7 @@ impl Shadow {
             return 0;
         }
         self.clean.invalidate();
-        self.ensure_plain_committed(at, gpu.len());
+        let _plain_pin = self.pin_plain_committed(at, gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -6134,7 +6134,7 @@ impl Shadow {
         }
         self.clean.invalidate();
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        self.ensure_plain_committed(at, gpu.len());
+        let _plain_pin = self.pin_plain_committed(at, gpu.len());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
@@ -6251,9 +6251,7 @@ impl Shadow {
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        if from < to {
-            self.ensure_plain_committed(from, to - from);
-        }
+        let _plain_pin = (from < to).then(|| self.pin_plain_committed(from, to - from));
         let skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -8295,12 +8293,17 @@ struct Plain {
     len: usize,
     pages: usize,
     committed: Box<[AtomicU64]>,
+    /// Shared readers pin `ptr` while reading/writing `Shadow::data`; exclusive
+    /// non-blocking `try_write()` is acquired by `decommit_idle_plain` so
+    /// `VirtualFree(MEM_DECOMMIT)` can never race a live memcpy or diff.
+    access: std::sync::RwLock<()>,
     commit_lock: Mutex<()>,
     ever_decommitted: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: plain memory, written and read under the copy's own rules as a
-// mapped buffer's would be; committed pages stay committed until `Drop`.
+// mapped buffer's would be; readers hold `access.read()` while decommit takes
+// exclusive `access.try_write()`.
 unsafe impl Send for Plain {}
 unsafe impl Sync for Plain {}
 
@@ -8321,9 +8324,15 @@ impl Plain {
             len: reserve,
             pages,
             committed,
+            access: std::sync::RwLock::new(()),
             commit_lock: Mutex::new(()),
             ever_decommitted: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[inline]
+    fn has_committed(&self) -> bool {
+        self.committed.iter().any(|w| w.load(Ordering::Relaxed) != 0)
     }
 
     #[inline]
@@ -8346,16 +8355,22 @@ impl Plain {
     /// lock-free and syscall-free once pages are committed.
     #[inline]
     fn ensure_committed(&self, off: usize, len: usize) -> bool {
+        self.ensure_committed_check(off, len).0
+    }
+
+    /// Commits `[off, off + len)` and returns `(ok, had_uncommitted)`.
+    #[inline]
+    fn ensure_committed_check(&self, off: usize, len: usize) -> (bool, bool) {
         if len == 0 || off >= self.len {
-            return true;
+            return (true, false);
         }
         let end = off.saturating_add(len).min(self.len);
         let first = off / PLAIN_PAGE;
         let last = end.div_ceil(PLAIN_PAGE).min(self.pages);
         if first >= last || self.is_committed_range(first, last) {
-            return true;
+            return (true, false);
         }
-        self.commit_slow(first, last)
+        (self.commit_slow(first, last), true)
     }
 
     #[cold]
@@ -8399,11 +8414,8 @@ impl Plain {
 
     /// Decommits all committed 64 KiB pages back to `MEM_RESERVE` (keeping the
     /// virtual address reservation intact so future writes re-commit seamlessly).
-    ///
-    /// # Safety
-    /// Caller must guarantee no concurrent thread is reading or writing `self.ptr`.
-    #[cfg(test)]
-    unsafe fn decommit_all(&self) -> u64 {
+    /// Caller must already hold exclusive `self.access.write()` (or own `self`).
+    fn decommit_exclusive(&self) -> u64 {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let committed_pages: usize = self
@@ -8414,7 +8426,7 @@ impl Plain {
         if committed_pages == 0 {
             return 0;
         }
-        // SAFETY: caller guarantees exclusive access to `self.ptr`, reserved via `VirtualAlloc`.
+        // SAFETY: exclusive access held; `self.ptr` was reserved via `VirtualAlloc`.
         if unsafe { VirtualFree(self.ptr.cast(), self.len, MEM_DECOMMIT) } == 0 {
             return 0;
         }
@@ -8427,6 +8439,13 @@ impl Plain {
         bytes
     }
 
+    #[cfg(test)]
+    unsafe fn decommit_all(&self) -> u64 {
+        let _w = self.access.write().unwrap_or_else(|e| e.into_inner());
+        self.decommit_exclusive()
+    }
+
+    #[cfg(test)]
     #[inline]
     fn was_decommitted(&self) -> bool {
         self.ever_decommitted.load(Ordering::Acquire)
@@ -8450,24 +8469,160 @@ impl Drop for Plain {
     }
 }
 
+/// Whether idle CPU-only `Plain` mirrors of non-GPU-written carded buffers and
+/// loose windows are decommitted back to `MEM_RESERVE` (`VESPER_PLAIN_DECOMMIT`,
+/// on by default; `0` disables).
+fn plain_decommit_on() -> bool {
+    crate::toggled!("VESPER_PLAIN_DECOMMIT")
+}
+
+/// Reclaims Host RAM from idle CPU-only `Plain` mirrors (`card.before.is_none()`,
+/// zero pending uploads, non-blocking exclusive `Plain.access.try_write()`).
+/// Safe to run asynchronously on `vesper-sweep`: GPU never maps `Plain`, and
+/// any future CPU refresh transparently re-commits and uploads whole pages.
+pub(crate) fn decommit_idle_plain() {
+    if !plain_decommit_on() {
+        return;
+    }
+    const IDLE_FRAMES: u64 = 8;
+    let idle_ms = if crate::residency::low_physical() || crate::residency::critical_commit() {
+        1_000
+    } else if crate::residency::pressured() {
+        2_500
+    } else {
+        8_000
+    };
+
+    let mut candidates: Vec<Arc<Shadow>> = Vec::new();
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    {
+        let map = buffers_read();
+        for entry in map.values() {
+            if let Some(s) = &entry.shadow
+                && s.card.as_ref().and_then(|c| c.plain.as_ref()).is_some_and(Plain::has_committed)
+                && seen.insert(Arc::as_ptr(s) as usize)
+            {
+                candidates.push(s.clone());
+            }
+        }
+    }
+    if let Ok(loose) = LOOSE.read() {
+        for s in loose.values() {
+            if s.card.as_ref().and_then(|c| c.plain.as_ref()).is_some_and(Plain::has_committed)
+                && seen.insert(Arc::as_ptr(s) as usize)
+            {
+                candidates.push(s.clone());
+            }
+        }
+    }
+
+    let mut freed_count = 0u64;
+    let mut freed_bytes = 0u64;
+    for s in candidates {
+        if !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES) {
+            continue;
+        }
+        let Some(card) = s.card.as_ref() else { continue };
+        let Some(plain) = card.plain.as_ref() else { continue };
+        if card.touched.load(Ordering::Acquire) {
+            continue;
+        }
+        let Ok(_access) = plain.access.try_write() else {
+            continue;
+        };
+        // Re-check all invariants non-blockingly while holding exclusive `plain.access`:
+        // no concurrent `take`/`copy`/`send::take`/`card_merge` can run while held.
+        let never_gpu_written = card.before.try_lock().is_ok_and(|b| b.is_none());
+        if !never_gpu_written {
+            continue;
+        }
+        let clean_uploads = !card.touched.load(Ordering::Acquire)
+            && card.dirty.try_lock().is_ok_and(|d| d.is_empty())
+            && card.sent.try_lock().is_ok_and(|st| st.0.is_empty());
+        if !clean_uploads {
+            continue;
+        }
+        let bytes = plain.decommit_exclusive();
+        if bytes > 0 {
+            freed_count += 1;
+            freed_bytes += bytes;
+        }
+    }
+    if freed_bytes > 0 {
+        static TOTAL_COUNT: AtomicU64 = AtomicU64::new(0);
+        static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+        static LOGS: AtomicU64 = AtomicU64::new(0);
+        let total_n = TOTAL_COUNT.fetch_add(freed_count, Ordering::Relaxed) + freed_count;
+        let total_b = TOTAL_BYTES.fetch_add(freed_bytes, Ordering::Relaxed) + freed_bytes;
+        let n = LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+        if freed_bytes >= (16 << 20) || n == 1 || n.is_power_of_two() {
+            tracing::info!(
+                decommitted = freed_count,
+                freed_mib = freed_bytes >> 20,
+                total_decommitted = total_n,
+                total_freed_mib = total_b >> 20,
+                live_plain_mib = plain_committed_bytes() >> 20,
+                "decommitted idle CPU-only Plain buffer mirrors (VESPER_PLAIN_DECOMMIT)"
+            );
+        }
+    }
+}
+
 impl Shadow {
-    /// Commits `[off, off + len)` in a sparse `Plain` mirror (lock-free fast path).
+    /// Pins `Plain` for shared reading/writing and commits `[off, off + len)`.
+    /// Hold the returned guard until all accesses to `self.data` finish so
+    /// `decommit_idle_plain` cannot decommit pages underneath a live memcpy.
+    #[inline]
+    pub(crate) fn pin_plain_committed(
+        &self,
+        off: usize,
+        len: usize,
+    ) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        let plain = self.card.as_ref().and_then(|c| c.plain.as_ref())?;
+        let guard = plain.access.read().unwrap_or_else(|e| e.into_inner());
+        let _ = plain.ensure_committed(off, len);
+        Some(guard)
+    }
+
+    /// As [`Shadow::pin_plain_committed`], also reporting whether any page in
+    /// `[off, off + len)` was uncommitted before this call (so `Shadow::take`
+    /// uploads the whole range including zeros after a decommit).
+    #[inline]
+    fn pin_plain_committed_check(
+        &self,
+        off: usize,
+        len: usize,
+    ) -> (Option<std::sync::RwLockReadGuard<'_, ()>>, bool) {
+        let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref()) else {
+            return (None, false);
+        };
+        let guard = plain.access.read().unwrap_or_else(|e| e.into_inner());
+        let (_, had_uncommitted) = plain.ensure_committed_check(off, len);
+        (Some(guard), had_uncommitted)
+    }
+
+    /// Pins `Plain` for shared reading and commits every `[a, b)` range.
+    #[inline]
+    pub(crate) fn pin_plain_committed_ranges(
+        &self,
+        ranges: &[(usize, usize)],
+    ) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        let plain = self.card.as_ref().and_then(|c| c.plain.as_ref())?;
+        let guard = plain.access.read().unwrap_or_else(|e| e.into_inner());
+        for &(a, b) in ranges {
+            if a < b {
+                let _ = plain.ensure_committed(a, b - a);
+            }
+        }
+        Some(guard)
+    }
+
+    /// Commits `[off, off + len)` in a sparse `Plain` mirror (used by `memory.rs`
+    /// arenas which are never touched by `decommit_idle_plain`).
     #[inline]
     pub(crate) fn ensure_plain_committed(&self, off: usize, len: usize) {
         if let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref()) {
             let _ = plain.ensure_committed(off, len);
-        }
-    }
-
-    /// Commits every `[a, b)` range in a sparse `Plain` mirror.
-    #[inline]
-    pub(crate) fn ensure_plain_committed_ranges(&self, ranges: &[(usize, usize)]) {
-        if let Some(plain) = self.card.as_ref().and_then(|c| c.plain.as_ref()) {
-            for &(a, b) in ranges {
-                if a < b {
-                    let _ = plain.ensure_committed(a, b - a);
-                }
-            }
         }
     }
 }
@@ -8911,8 +9066,11 @@ mod track2_tests {
         }
     }
 
+    static PLAIN_BYTES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sparse_plain_commits_lazily_and_tracks_bytes() {
+        let _serial = PLAIN_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = plain_committed_bytes();
         let plain = Plain::new(4 * PLAIN_PAGE).expect("Plain::new");
         // Upfront reservation commits zero bytes.
@@ -8945,6 +9103,47 @@ mod track2_tests {
             plain.ptr.add(PLAIN_PAGE).write_volatile(0x5A);
             assert_eq!(plain.ptr.add(PLAIN_PAGE).read_volatile(), 0x5A);
         }
+        drop(plain);
+        assert_eq!(plain_committed_bytes(), before);
+    }
+
+    #[test]
+    fn plain_pin_blocks_decommit_and_recommit_reports_had_uncommitted() {
+        let _serial = PLAIN_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = plain_committed_bytes();
+        let plain = Plain::new(4 * PLAIN_PAGE).expect("Plain::new");
+        assert!(!plain.has_committed());
+
+        // First commit reports `(true, true)` (had uncommitted pages).
+        assert_eq!(plain.ensure_committed_check(PLAIN_PAGE, 256), (true, true));
+        assert!(plain.has_committed());
+        assert_eq!(plain_committed_bytes(), before + PLAIN_PAGE as u64);
+
+        // Second commit on the same range takes lock-free fast path and reports `(true, false)`.
+        assert_eq!(plain.ensure_committed_check(PLAIN_PAGE, 256), (true, false));
+
+        // While a reader pins `plain.access.read()`, `try_write()` (used by `decommit_idle_plain`)
+        // MUST fail non-blockingly so active copy/take callers can never see decommitted pages.
+        {
+            let _pin = plain.access.read().unwrap();
+            assert!(plain.access.try_write().is_err());
+        }
+
+        // Once unpinned, exclusive decommit frees the committed pages back to `MEM_RESERVE`.
+        {
+            let _w = plain.access.try_write().expect("unpinned try_write should succeed");
+            let freed = plain.decommit_exclusive();
+            assert_eq!(freed, PLAIN_PAGE as u64);
+        }
+        assert!(!plain.has_committed());
+        assert_eq!(plain_committed_bytes(), before);
+
+        // Re-commit after decommit reports `(true, true)` so `Shadow::take()` knows to upload whole
+        // pages rather than diffing against zero-filled re-committed pages!
+        assert_eq!(plain.ensure_committed_check(PLAIN_PAGE, 256), (true, true));
+        assert_eq!(plain.ensure_committed_check(PLAIN_PAGE, 256), (true, false));
+        assert_eq!(plain_committed_bytes(), before + PLAIN_PAGE as u64);
+
         drop(plain);
         assert_eq!(plain_committed_bytes(), before);
     }

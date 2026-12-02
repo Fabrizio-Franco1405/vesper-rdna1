@@ -575,8 +575,11 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let base_data = memory.slab.data + memory.offset as usize;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut plain_pins = Vec::with_capacity(dirty.len());
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        shadow.ensure_plain_committed_ranges(ranges);
+        if let Some(pin) = shadow.pin_plain_committed_ranges(ranges) {
+            plain_pins.push(pin);
+        }
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, base_data + to as usize, n)));
         if copy.pairs.1 > 0 {

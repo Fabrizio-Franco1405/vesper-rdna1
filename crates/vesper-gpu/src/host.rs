@@ -684,6 +684,7 @@ fn sweep_now() {
         crate::resource::evict_unmapped(&unmapped);
     }
     crate::shadow::let_go_idle();
+    crate::shadow::decommit_idle_plain();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }
@@ -6799,6 +6800,10 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
+        // Flip any already-finished ahead/deferred texture uploads into their
+        // descriptor slots before this submission executes, preventing 1-frame
+        // neutral-texture flashes on ready textures.
+        crate::descriptor::host::flip_now();
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when

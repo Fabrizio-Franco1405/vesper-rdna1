@@ -1166,11 +1166,37 @@ impl TextureQueue {
             .len()
             .min(ideal_again + ideal_fresh.saturating_sub(fresh.len()));
         let take_fresh = count - take_again;
-        if again.len() > take_again {
-            again.select_nth_unstable_by(take_again, newest_first);
-            again.truncate(take_again);
-        }
-        again.sort_unstable_by(newest_first);
+        // Split retries 50/50 newest + oldest (same as `fresh`) so older
+        // partially-mapped or mip-upgrade retries cannot starve indefinitely
+        // under a large backlog.
+        let (again_newest, again_oldest): (&[(u32, u64)], &[(u32, u64)]) = if take_again == 0 {
+            (&[], &[])
+        } else {
+            let newest_count = if newest_first_flag {
+                take_again.div_ceil(2)
+            } else {
+                take_again / 2
+            };
+            let oldest_count = take_again - newest_count;
+            if take_again == again.len() {
+                again.sort_unstable_by(newest_first);
+                let (newest, oldest) = again.split_at_mut(newest_count);
+                (newest, oldest)
+            } else {
+                if newest_count > 0 && newest_count < again.len() {
+                    again.select_nth_unstable_by(newest_count, newest_first);
+                }
+                let (newest, rest) = again.split_at_mut(newest_count);
+                let start_of_oldest = rest.len().saturating_sub(oldest_count);
+                if oldest_count > 0 && start_of_oldest < rest.len() {
+                    rest.select_nth_unstable_by(start_of_oldest, newest_first);
+                }
+                let oldest = &mut rest[start_of_oldest..];
+                newest.sort_unstable_by(newest_first);
+                oldest.sort_unstable_by(newest_first);
+                (newest, oldest)
+            }
+        };
         let (newest_slice, oldest_slice): (&[(u32, u64)], &[(u32, u64)]) = if take_fresh == 0 {
             (&[], &[])
         } else {
@@ -1200,14 +1226,25 @@ impl TextureQueue {
             }
         };
         let mut out = Vec::with_capacity(count);
-        let mut again_it = again.iter().copied();
+        let mut again_new_it = again_newest.iter().copied();
+        let mut again_old_it = again_oldest.iter().rev().copied();
+        let mut pick_again_newest = newest_first_flag;
+        let mut next_again = || {
+            let v = if pick_again_newest {
+                again_new_it.next().or_else(|| again_old_it.next())
+            } else {
+                again_old_it.next().or_else(|| again_new_it.next())
+            };
+            pick_again_newest = !pick_again_newest;
+            v
+        };
         let mut newest_it = newest_slice.iter().copied();
         let mut oldest_it = oldest_slice.iter().rev().copied();
         let mut retry = retry_first;
         let mut pick_newest = newest_first_flag;
         while out.len() < count {
             let next = if retry {
-                again_it.next().or_else(|| {
+                next_again().or_else(|| {
                     let v = if pick_newest {
                         newest_it.next().or_else(|| oldest_it.next())
                     } else {
@@ -1226,7 +1263,7 @@ impl TextureQueue {
                     pick_newest = !pick_newest;
                     v
                 } else {
-                    again_it.next()
+                    next_again()
                 }
             };
             retry = !retry;
@@ -5772,7 +5809,7 @@ fn keep_shown() -> u8 {
         return if on { 2 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VESPER_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+    *KEEP.get_or_init(|| std::env::var("VESPER_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
 /// Slots that showed a texture and were written with a view of another,

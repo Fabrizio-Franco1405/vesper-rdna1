@@ -2575,13 +2575,16 @@ pub(crate) fn let_go_idle() {
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 200, 2));
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
             crate::host::retire(made);
         }
     }
+    // Reclaim rested pieces and excess empty texture pool blocks before
+    // sampling DXGI VRAM pressure.
+    crate::pool::reclaim_textures_now();
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP

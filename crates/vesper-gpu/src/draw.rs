@@ -3469,7 +3469,7 @@ impl State {
             std::time::Duration::from_millis(crate::live_controls::tex_stage_ms())
         };
         let catchup = crate::live_controls::tex_catchup();
-        let (per_frame, span) = if !bench_loading && catchup && on_time >= 1024 && !pressured {
+        let (per_frame, span) = if !bench_loading && catchup && on_time >= 1024 && !critical {
             (
                 per_frame.saturating_add(per_frame / 2),
                 span.saturating_add(span / 2).min(std::time::Duration::from_millis(10)),
@@ -3825,7 +3825,7 @@ impl State {
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
                 None if flip_deferred => Some((frame + 1, 0)),
-                None => (!whole).then_some((frame + 120, 0)),
+                None => (!whole).then_some((frame + 15, 0)),
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
