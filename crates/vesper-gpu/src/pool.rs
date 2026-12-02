@@ -1088,4 +1088,69 @@ mod tests {
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
     }
+
+    #[test]
+    fn aliasing_barrier_rejected_on_committed_accepted_on_pooled() {
+        let Some(host) = crate::host::host() else { return };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut committed: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed texture creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut committed)
+                .unwrap();
+        }
+        let committed = committed.unwrap();
+        // SAFETY: valid D3D12 command list recording for aliasing barrier validation.
+        let committed_close = unsafe {
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        pResourceAfter: std::mem::transmute_copy(&committed),
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[barrier]);
+            list.Close()
+        };
+        assert!(
+            committed_close.is_err(),
+            "D3D12 must reject ALIASING barriers on committed fallback textures (E_INVALIDARG)"
+        );
+
+        // SAFETY: valid pooled texture creation + aliasing barrier recording.
+        let Some(pooled) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        let pooled_close = unsafe {
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        pResourceAfter: std::mem::transmute_copy(&pooled),
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[barrier]);
+            list.Close()
+        };
+        assert!(pooled_close.is_ok(), "D3D12 must accept ALIASING barriers on pooled placed textures: {pooled_close:?}");
+    }
 }

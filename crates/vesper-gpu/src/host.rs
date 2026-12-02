@@ -7792,6 +7792,15 @@ impl HostList {
         }
     }
 
+    /// Resets a host list before returning it to the idle pool, closing it
+    /// first if it was left open in a non-pristine state.
+    pub(crate) fn reset_for_idle(&self) {
+        if !self.pristine.load(Ordering::Acquire) {
+            self.ensure_closed();
+        }
+        self.reset();
+    }
+
     pub(crate) fn close(&self) {
         self.pristine.store(false, Ordering::Release);
         if !self.open.swap(false, Ordering::AcqRel) {
@@ -8297,7 +8306,7 @@ impl HostList {
             if track_touched {
                 touched.insert(key);
             }
-            if crate::pool::on() && plan.first_upload {
+            if (copy.pooled || copy.tiled.is_some()) && plan.first_upload {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -8392,7 +8401,14 @@ impl HostList {
             })
         };
         if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+            fail(format_args!(
+                "a host state prelude did not record ({e}; aliasing={}, to_copy={}, syncs={}, uploads={}, barriers={})",
+                work.aliasing.len(),
+                work.to_copy.len(),
+                work.syncs.len(),
+                work.uploads.len(),
+                work.barriers.len(),
+            ));
         }
         list.cast().ok()
     }

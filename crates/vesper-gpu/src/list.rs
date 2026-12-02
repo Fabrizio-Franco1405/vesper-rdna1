@@ -445,7 +445,7 @@ pub(super) fn return_idle(host: crate::host::HostList) {
     if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max {
         return;
     }
-    host.reset();
+    host.reset_for_idle();
     let bytes = host.scratch_kept();
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
     if idle.0.len() < max && idle.1 + bytes <= IDLE_MOST.1 {

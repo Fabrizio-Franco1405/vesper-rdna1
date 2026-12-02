@@ -1210,6 +1210,10 @@ pub(crate) struct HostTexture {
     /// with D3D12 Relaxed Format Casting (`R32_* <-> R9G9B9E5_SHAREDEXP`):
     /// every view format in this list can bind directly without an alias copy.
     castable: &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    /// True when placed inside a shared `crate::pool` `ID3D12Heap` (requires
+    /// a `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` barrier on first upload; D3D12
+    /// rejects aliasing barriers on committed resources with `E_INVALIDARG`).
+    pub(crate) pooled: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1930,7 +1934,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
             let reserved = if partly {
-                host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _, _)| t)
+                host_texture_as(&r.desc, r.host.state, clear, true).map(|(t, _, _, _)| t)
             } else {
                 None
             };
@@ -1965,10 +1969,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let made_texture = match texture {
-            Some(texture) => Some((texture, &[][..], false)),
+            Some(texture) => Some((texture, &[][..], false, false)),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
-        let Some((texture, castable, initial_common)) = made_texture else {
+        let Some((texture, castable, initial_common, pooled)) = made_texture else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1994,6 +1998,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.castable = castable;
+        host.pooled = pooled;
         host.base = base;
         *host.prefill.get_mut().unwrap_or_else(|e| e.into_inner()) = prefill;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -3095,6 +3100,7 @@ impl HostTexture {
             prefilled: Default::default(),
             flags,
             castable: &[],
+            pooled: false,
         }
     }
 
@@ -3123,6 +3129,7 @@ impl HostTexture {
             prefilled: Default::default(),
             flags,
             castable: &[],
+            pooled: false,
         }
     }
 }
@@ -3259,7 +3266,7 @@ fn create_committed_castable(
 }
 
 /// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags. Returns `(texture, castable_formats, initial_common)`.
+/// without the console's layout and flags. Returns `(texture, castable_formats, initial_common, pooled)`.
 #[cfg(windows)]
 fn host_texture(
     desc: &ResourceDesc,
@@ -3268,6 +3275,7 @@ fn host_texture(
 ) -> Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    bool,
     bool,
 )> {
     host_texture_as(desc, state, clear, false)
@@ -3284,6 +3292,7 @@ fn host_texture_as(
 ) -> Option<(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    bool,
     bool,
 )> {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -3358,7 +3367,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, &[], false));
+        return Some((t, &[], false, true));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let mut castable: &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT] = &[];
@@ -3447,7 +3456,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|t| (t, castable, initial_common))
+    texture.map(|t| (t, castable, initial_common, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made
