@@ -684,7 +684,6 @@ fn sweep_now() {
         crate::resource::evict_unmapped(&unmapped);
     }
     crate::shadow::let_go_idle();
-    crate::shadow::decommit_idle_plain();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }

@@ -23,7 +23,6 @@ pub(crate) fn on() -> bool {
 }
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
-static LOW_PHYSICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -164,7 +163,6 @@ pub(crate) fn refresh() -> bool {
     if limit_prefetch {
         HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     }
-    LOW_PHYSICAL.store(physical < 768 * MIB, Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
@@ -196,13 +194,6 @@ pub(crate) fn headroom() -> Option<u64> {
 /// Pressure as seen by speculative texture work.
 pub(crate) fn pressured() -> bool {
     on() && PRESSURED.load(Ordering::Relaxed)
-}
-
-/// True when free physical RAM has dropped below 768 MiB, triggering
-/// aggressive idle-pool trimming (idle command lists, staging spares, and
-/// CPU-only `Plain` mirror decommit) without blocking texture admission.
-pub(crate) fn low_physical() -> bool {
-    on() && LOW_PHYSICAL.load(Ordering::Relaxed)
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB, or < 256 MiB with
