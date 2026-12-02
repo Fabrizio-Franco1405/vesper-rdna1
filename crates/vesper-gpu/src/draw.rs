@@ -4723,7 +4723,11 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let once = direct_once && !group.has_uav && !group.entries.is_empty() && !has_half;
+            let once = direct_once
+                && !group.has_uav
+                && !group.entries.is_empty()
+                && !has_half
+                && (!group.has_cbv || inplace_cbv);
             let cache_key = once
                 .then(|| {
                     let mut h = RecordHash::default();
@@ -6086,10 +6090,12 @@ struct DirectTable {
 
 /// Whether descriptor tables whose declared constant buffers all lie in-place
 /// (`VESPER_PORT_CBV=1`) are mirrored directly in the title's host heap
-/// instead of being snapshotted into dynamic slots (`VESPER_INPLACE_CBV_TABLES`,
-/// on by default; `0` disables).
+/// instead of being snapshotted into dynamic slots (`VESPER_INPLACE_CBV_TABLES=1`
+/// opt-in; default off because bypassing `ListViews` loses cross-table SRV
+/// caching and risks overwriting in-flight title CBV descriptor slots).
 fn inplace_cbv_tables() -> bool {
-    crate::toggled!("VESPER_INPLACE_CBV_TABLES")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_INPLACE_CBV_TABLES").is_some_and(|v| v == "1"))
 }
 
 /// Fast thread-local lookup of an in-place shadow suitable for a raw-twin CBV

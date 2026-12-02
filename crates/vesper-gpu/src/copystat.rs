@@ -880,6 +880,22 @@ fn log_memory() {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VESPER_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
+    {
+        let [live, virt, heap, heaps, barriers, discards, skip_duav] = crate::alias_pool::stats();
+        if live > 0 || heap > 0 || skip_duav > 0 {
+            tracing::info!(
+                "alias RT pool (VESPER_ALIAS_RT_POOL=0 turns it off): {} live ({:.0} MB virtual -> {:.0} MB physical across {} heaps, {:.0} MB saved); {} aliasing barriers, {} discards, {:.0} MB skipped depth+UAV",
+                live,
+                mb(virt),
+                mb(heap),
+                heaps,
+                mb(virt.saturating_sub(heap)),
+                barriers,
+                discards,
+                mb(skip_duav),
+            );
+        }
+    }
     let targets = crate::resource::targets_census();
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",

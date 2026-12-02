@@ -1799,6 +1799,13 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<Twins>,
+    /// Per-list activation and handoff state for textures placed in the Tier-2
+    /// transient RT aliasing pool (`crate::alias_pool`).
+    alias_track: Mutex<AliasListTrack>,
+    /// Fast atomic flag set when any aliased texture has been touched on this
+    /// list so `close`, `reset`, and `collect_prelude_work` skip locking
+    /// `alias_track` on lists with no aliased textures.
+    has_aliases: std::sync::atomic::AtomicBool,
     /// Fast atomic flag set when any twin entry has been recorded on this list
     /// so `collect_prelude_work` skips locking `twins` on the >95% of lists
     /// without depth twins.
@@ -2935,32 +2942,73 @@ fn step_seen(step: &Step) -> crate::port_rt::Seen {
 }
 
 #[derive(Default)]
+struct AliasListTrack {
+    /// First-touch aliased textures in this list that were NOT already
+    /// activated inline (so `collect_prelude_work` verifies global ownership
+    /// and emits scoped `AliasingBarrier` + `DiscardResource` in the prelude
+    /// if a different overlapping resource owned the heap interval previously).
+    first: Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    /// Currently active aliased textures in this list. Deactivated mid-list
+    /// (transitioned back to `rest_state`) when a later overlapping aliased
+    /// texture activates; all remaining entries return to `rest_state` at
+    /// `HostList::close()`.
+    active: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Keys (`Arc::as_ptr` as usize) of aliased textures whose initial
+    /// transition was already emitted inline inside the main command list
+    /// (via `discard_aliased` or intra-list handoff), so `collect_prelude_work`
+    /// must NOT emit prelude transitions for them.
+    skip_prelude: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Chronological activation log so `collect_prelude_work` advances
+    /// `alias_pool`'s global owner table to match the end of this list.
+    activations: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+#[derive(Default)]
 struct PreludeWork {
+    /// Prior overlapping aliased resources kept alive while `aliasing` holds
+    /// borrowed pointers to them during `record_prelude_work`.
+    alias_keep: Vec<ID3D12Resource>,
     aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
     uploads: Vec<(crate::texture::PreludeUpload, crate::texture::UploadPlan)>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    /// Aliased RT/DSV textures that need `DiscardResource` after `barriers`
+    /// transitions them into `RENDER_TARGET` / `DEPTH_WRITE`.
+    discards: Vec<ID3D12Resource>,
+    /// Post-discard transitions (`init_state -> first`) for aliased RT/DSV
+    /// textures whose first list state is not `RENDER_TARGET` / `DEPTH_WRITE`
+    /// (e.g. `UNORDERED_ACCESS`, `COPY_DEST`, or Frame-1 `SHADER_RESOURCE`).
+    post_discard_barriers: Vec<D3D12_RESOURCE_BARRIER>,
     touched: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
 // SAFETY: `D3D12_RESOURCE_BARRIER` entries hold borrowed pointers to COM
-// resources kept alive for the entire submission by `runs`, `syncs`, and
-// `uploads`; `PreludeWork` is read-only during parallel `record_prelude_work`.
+// resources kept alive for the entire submission by `runs`, `alias_keep`,
+// `syncs`, and `uploads`; `PreludeWork` is read-only during parallel
+// `record_prelude_work`.
 unsafe impl Send for PreludeWork {}
 unsafe impl Sync for PreludeWork {}
 
 impl PreludeWork {
     fn is_empty(&self) -> bool {
-        self.barriers.is_empty() && self.syncs.is_empty() && self.uploads.is_empty()
+        self.aliasing.is_empty()
+            && self.barriers.is_empty()
+            && self.discards.is_empty()
+            && self.post_discard_barriers.is_empty()
+            && self.syncs.is_empty()
+            && self.uploads.is_empty()
     }
 
     fn merge(&mut self, mut other: Self) {
+        self.alias_keep.append(&mut other.alias_keep);
         self.aliasing.append(&mut other.aliasing);
         self.to_copy.append(&mut other.to_copy);
         self.syncs.append(&mut other.syncs);
         self.uploads.append(&mut other.uploads);
         self.barriers.append(&mut other.barriers);
+        self.discards.append(&mut other.discards);
+        self.post_discard_barriers.append(&mut other.post_discard_barriers);
         self.touched.extend(other.touched);
     }
 }
@@ -5115,6 +5163,8 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                alias_track: Mutex::default(),
+                has_aliases: std::sync::atomic::AtomicBool::new(false),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
                 has_writing_twin: std::sync::atomic::AtomicBool::new(false),
                 prelude,
@@ -7795,6 +7845,7 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
+        self.aliases_to_rest();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
@@ -7869,6 +7920,13 @@ impl HostList {
         give_between_buffers(between);
         self.states().clear();
         self.twins().clear();
+        if self.has_aliases.swap(false, Ordering::AcqRel) {
+            let mut track = self.alias_track.lock().unwrap_or_else(|e| e.into_inner());
+            track.first.clear();
+            track.active.clear();
+            track.skip_prelude.clear();
+            track.activations.clear();
+        }
         self.has_twins.store(false, Ordering::Release);
         self.has_writing_twin.store(false, Ordering::Release);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7937,6 +7995,11 @@ impl HostList {
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
+    ///
+    /// For textures in the Tier-2 transient RT aliasing pool (`copy.alias.is_some()`),
+    /// tracks per-list activation order and transparently performs an inline
+    /// deactivation + `AliasingBarrier` + `DiscardResource` handoff whenever two
+    /// overlapping aliased textures are used within the same command list.
     pub(crate) fn transition(
         &self,
         resource: crate::object::This,
@@ -7947,6 +8010,9 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        if copy.alias.is_some() {
+            return self.transition_aliased(copy, texture, wanted);
+        }
         let mut states = self.states();
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -7964,12 +8030,282 @@ impl HostList {
         }
     }
 
+    fn transition_aliased(
+        &self,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        texture: &'static ID3D12Resource,
+        wanted: u32,
+    ) -> Option<(&'static ID3D12Resource, u32)> {
+        let key = std::sync::Arc::as_ptr(&copy) as usize;
+        let lease = copy.alias.as_ref()?;
+        let need_inline = {
+            let mut track = self.alias_track.lock().unwrap_or_else(|e| e.into_inner());
+            let already_active = track.active.iter().any(|c| std::sync::Arc::as_ptr(c) as usize == key);
+            if already_active {
+                drop(track);
+                let mut states = self.states();
+                return match states.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                        if before != wanted {
+                            self.changed_something();
+                        }
+                        (before != wanted).then_some((texture, before))
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((wanted, wanted, copy));
+                        self.changed_something();
+                        None
+                    }
+                };
+            }
+            let overlaps_active = track.active.iter().any(|prev| {
+                prev.alias.as_ref().is_some_and(|p| p.overlaps(lease))
+            });
+            if !overlaps_active {
+                let mut states = self.states();
+                if let std::collections::hash_map::Entry::Vacant(v) = states.entry(key) {
+                    v.insert((wanted, wanted, copy.clone()));
+                    track.first.push((copy.clone(), wanted));
+                    track.active.push(copy.clone());
+                    track.activations.push(copy);
+                    self.has_aliases.store(true, Ordering::Release);
+                    self.changed_something();
+                    return None;
+                }
+                // Texture was previously active in this list, deactivated by
+                // an overlapping RT, and is now reactivated: perform inline
+                // aliasing handoff below.
+                true
+            } else {
+                true
+            }
+        };
+        if need_inline {
+            self.activate_alias_inline(&copy, wanted, false);
+        }
+        None
+    }
+
+    /// Performs an inline aliased-texture activation on `self.list`:
+    /// 1. Transitions any currently active overlapping aliased texture in this
+    ///    list back to its deterministic resting state while it is still active.
+    /// 2. Emits scoped `AliasingBarrier(prev -> copy)` (or `None -> copy` when
+    ///    `force_discard` fires with no in-list predecessor).
+    /// 3. Transitions `copy` into its D3D12-required discard state (`RENDER_TARGET`
+    ///    or `DEPTH_WRITE`), calls `DiscardResource(&copy.texture, None)`, and
+    ///    transitions into `wanted`.
+    /// 4. Marks `copy` as `skip_prelude` if it was not yet in `self.states`, so
+    ///    the prelude never touches `copy` ahead of earlier draws/bindless reads.
+    fn activate_alias_inline(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+        force_discard: bool,
+    ) {
+        let Some(lease) = copy.alias.as_ref() else {
+            return;
+        };
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let rest = lease.rest_state;
+        let effective_wanted = if wanted != 0 || !force_discard {
+            legal_for(copy.flags(), wanted)
+        } else if let Some(init) = crate::alias_pool::discard_init_state(copy.flags()) {
+            init
+        } else if (copy.flags() & 4) != 0 {
+            0x8 // UNORDERED_ACCESS
+        } else {
+            rest
+        };
+
+        let (prevs, prev_rest_barriers, before_state) = {
+            let mut track = self.alias_track.lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = self.states();
+
+            let mut prevs: Vec<std::sync::Arc<crate::resource::HostTexture>> = Vec::new();
+            let mut keep_active: Vec<std::sync::Arc<crate::resource::HostTexture>> =
+                Vec::with_capacity(track.active.len() + 1);
+            let mut already_active = false;
+            for cur in track.active.drain(..) {
+                let cur_key = std::sync::Arc::as_ptr(&cur) as usize;
+                if cur_key == key {
+                    already_active = true;
+                    keep_active.push(cur);
+                } else if cur.alias.as_ref().is_some_and(|p| p.overlaps(lease)) {
+                    prevs.push(cur);
+                } else {
+                    keep_active.push(cur);
+                }
+            }
+            if !already_active {
+                keep_active.push(copy.clone());
+            }
+            track.active = keep_active;
+            track.activations.push(copy.clone());
+
+            let mut prev_rest_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            for prev in &prevs {
+                let pkey = std::sync::Arc::as_ptr(prev) as usize;
+                let prest = prev.alias_rest_state();
+                if let Some(entry) = states.get_mut(&pkey) {
+                    let cur = std::mem::replace(&mut entry.1, prest);
+                    if cur != prest {
+                        prev_rest_barriers.push(transition(
+                            &prev.texture,
+                            D3D12_RESOURCE_STATES(cur as i32),
+                            D3D12_RESOURCE_STATES(prest as i32),
+                        ));
+                    }
+                }
+            }
+
+            let before_state = match states.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((rest, effective_wanted, copy.clone()));
+                    track.skip_prelude.insert(key);
+                    rest
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    std::mem::replace(&mut o.get_mut().1, effective_wanted)
+                }
+            };
+            self.has_aliases.store(true, Ordering::Release);
+            (prevs, prev_rest_barriers, before_state)
+        };
+        self.changed_something();
+
+        // 1. Transition deactivated overlapping textures to their resting state
+        //    while they are still active.
+        if !prev_rest_barriers.is_empty() {
+            // SAFETY: open list; every `prev` is kept alive in `self.states`.
+            unsafe { self.list.barriers(&prev_rest_barriers) };
+        }
+
+        // 2. Emit scoped AliasingBarrier(s) before touching `copy`.
+        let did_alias = force_discard || !prevs.is_empty();
+        if did_alias {
+            let mut alias_barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                Vec::with_capacity(prevs.len().max(1));
+            if prevs.is_empty() {
+                alias_barriers.push(aliasing_barrier(None, &copy.texture));
+            } else {
+                for prev in &prevs {
+                    alias_barriers.push(aliasing_barrier(Some(&prev.texture), &copy.texture));
+                }
+            }
+            crate::alias_pool::note_barrier(alias_barriers.len() as u64);
+            // SAFETY: open list; `prevs` and `copy` are kept alive in `self.states`.
+            unsafe { self.list.barriers(&alias_barriers) };
+        }
+
+        // 3. Transition & DiscardResource in D3D12-spec-required write state.
+        if did_alias
+            && let Some(init_state) = crate::alias_pool::discard_init_state(copy.flags())
+        {
+            if before_state != init_state {
+                let b = transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(before_state as i32),
+                    D3D12_RESOURCE_STATES(init_state as i32),
+                );
+                // SAFETY: open list and live texture.
+                unsafe { self.list.barriers(&[b]) };
+            }
+            crate::alias_pool::note_discard(1);
+            // SAFETY: `Rec::Deref` flushes held AliasingBarrier + Transition
+            // before recording `DiscardResource` while `copy` is in `init_state`.
+            unsafe { self.list.DiscardResource(&copy.texture, None) };
+            if effective_wanted != init_state {
+                let b = transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(init_state as i32),
+                    D3D12_RESOURCE_STATES(effective_wanted as i32),
+                );
+                // SAFETY: open list and live texture.
+                unsafe { self.list.barriers(&[b]) };
+            }
+        } else if before_state != effective_wanted {
+            let b = transition(
+                &copy.texture,
+                D3D12_RESOURCE_STATES(before_state as i32),
+                D3D12_RESOURCE_STATES(effective_wanted as i32),
+            );
+            // SAFETY: open list and live texture.
+            unsafe { self.list.barriers(&[b]) };
+        }
+    }
+
+    /// Handles an explicit title Enhanced Barrier with `LAYOUT_UNDEFINED` or
+    /// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD` on a Tier-2 aliased texture at its
+    /// exact command-list position (never hoisted to the prelude).
+    pub(crate) fn discard_aliased(&self, resource: crate::object::This, target_state: u32) {
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return;
+        };
+        if copy.alias.is_none() {
+            return;
+        }
+        self.activate_alias_inline(&copy, target_state, true);
+    }
+
+    /// Before `self.list.Close()`: returns every currently active Tier-2 aliased
+    /// texture to its deterministic resting state so subsequent command lists
+    /// always know its exact starting state without cross-list prelude hoisting.
+    fn aliases_to_rest(&self) {
+        if !self.has_aliases.load(Ordering::Acquire) {
+            return;
+        }
+        let active = {
+            let track = self.alias_track.lock().unwrap_or_else(|e| e.into_inner());
+            track.active.clone()
+        };
+        if active.is_empty() {
+            return;
+        }
+        let mut barriers = Vec::new();
+        {
+            let mut states = self.states();
+            for copy in &active {
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                let rest = copy.alias_rest_state();
+                if let Some(entry) = states.get_mut(&key) {
+                    let cur = std::mem::replace(&mut entry.1, rest);
+                    if cur != rest {
+                        barriers.push(transition(
+                            &copy.texture,
+                            D3D12_RESOURCE_STATES(cur as i32),
+                            D3D12_RESOURCE_STATES(rest as i32),
+                        ));
+                    }
+                }
+            }
+        }
+        if !barriers.is_empty() {
+            // SAFETY: open list; every texture in `active` is kept alive in `self.states`.
+            unsafe { self.list.barriers(&barriers) };
+        }
+    }
+
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
+        if copy.alias.is_some() {
+            // SAFETY: `copy` is inserted into `self.states` by `transition_aliased`.
+            let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+            if let Some((_, before)) = self.transition_aliased(copy.clone(), texture, wanted) {
+                let barrier = transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATES(wanted as i32),
+                );
+                // SAFETY: an open list and a live texture.
+                unsafe { self.list.barriers(&[barrier]) };
+            }
+            return;
+        }
         self.changed_something();
         let mut states = self.states();
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -8252,9 +8588,12 @@ impl HostList {
             std::collections::HashSet::default()
         };
 
+        let mut alias_keep = Vec::new();
         let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
+        let mut discards = Vec::new();
+        let mut post_discard_barriers = Vec::new();
         let mut copying: std::collections::HashMap<usize, u32, std::hash::BuildHasherDefault<AddressHash>> =
             std::collections::HashMap::default();
         for (depth, twin, colour) in &syncs {
@@ -8293,17 +8632,7 @@ impl HostList {
                 touched.insert(key);
             }
             if crate::pool::on() && plan.first_upload {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: a borrowed pointer the barrier never releases.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
+                aliasing.push(aliasing_barrier(None, &copy.texture));
             }
             let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
@@ -8324,18 +8653,87 @@ impl HostList {
                 copying.insert(key, COPY_DEST);
             }
         }
+
+        // Handle Tier-2 transient RT aliasing pool handoffs in strict
+        // submission order.
+        let mut alias_handled: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
+            std::collections::HashSet::default();
+        if self.has_aliases.load(Ordering::Acquire) {
+            if track_touched {
+                // Never collapse preludes across lists that touch aliased pools.
+                touched.insert(usize::MAX - 1);
+            }
+            let track = self.alias_track.lock().unwrap_or_else(|e| e.into_inner());
+            for &skip_key in &track.skip_prelude {
+                alias_handled.insert(skip_key);
+            }
+            for (copy, first_state) in &track.first {
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                let Some(lease) = copy.alias.as_ref() else {
+                    continue;
+                };
+                let outcome = crate::alias_pool::acquire_owner(lease, &copy.texture);
+                if outcome.needs_aliasing {
+                    if outcome.prev_owners.is_empty() {
+                        aliasing.push(aliasing_barrier(None, &copy.texture));
+                        crate::alias_pool::note_barrier(1);
+                    } else {
+                        crate::alias_pool::note_barrier(outcome.prev_owners.len() as u64);
+                        for prev in outcome.prev_owners {
+                            self.keep(&prev);
+                            aliasing.push(aliasing_barrier(Some(&prev), &copy.texture));
+                            alias_keep.push(prev);
+                        }
+                    }
+                    if let Some(init_state) = crate::alias_pool::discard_init_state(copy.flags()) {
+                        let real = copy.state.swap(lease.rest_state, Ordering::Relaxed);
+                        let real = copying.get(&key).copied().unwrap_or(real);
+                        if real != init_state {
+                            barriers.push(transition(
+                                &copy.texture,
+                                host_state(real),
+                                host_state(init_state),
+                            ));
+                        }
+                        discards.push(copy.texture.clone());
+                        crate::alias_pool::note_discard(1);
+                        if *first_state != init_state {
+                            post_discard_barriers.push(transition(
+                                &copy.texture,
+                                host_state(init_state),
+                                host_state(*first_state),
+                            ));
+                        }
+                        alias_handled.insert(key);
+                    }
+                }
+            }
+            // Advance global alias_pool ownership to match the end of this list.
+            for copy in &track.activations {
+                if let Some(lease) = copy.alias.as_ref() {
+                    crate::alias_pool::set_owner(lease, &copy.texture);
+                }
+            }
+        }
+
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
+            if alias_handled.contains(key) {
+                return None;
+            }
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         PreludeWork {
+            alias_keep,
             aliasing,
             to_copy,
             syncs,
             uploads,
             barriers,
+            discards,
+            post_discard_barriers,
             touched,
         }
     }
@@ -8382,6 +8780,12 @@ impl HostList {
                 }
                 if !work.barriers.is_empty() {
                     list.ResourceBarrier(&work.barriers);
+                }
+                for tex in &work.discards {
+                    list.DiscardResource(tex, None);
+                }
+                if !work.post_discard_barriers.is_empty() {
+                    list.ResourceBarrier(&work.post_discard_barriers);
                 }
                 list.Close()
             })
@@ -11069,6 +11473,22 @@ impl Meter {
                     ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6]
                 );
             }
+            {
+                let [live, virt, heap, heaps, barriers, discards, skip_duav] = crate::alias_pool::stats();
+                if live > 0 || heap > 0 || skip_duav > 0 {
+                    tracing::info!(
+                        "alias RT pool (VESPER_ALIAS_RT_POOL=0 off): {} live ({:.0} MB virt -> {:.0} MB phys in {} heaps, {:.0} MB saved); {} aliasing barriers, {} discards, {:.0} MB skipped depth+UAV",
+                        live,
+                        virt as f64 / (1 << 20) as f64,
+                        heap as f64 / (1 << 20) as f64,
+                        heaps,
+                        virt.saturating_sub(heap) as f64 / (1 << 20) as f64,
+                        barriers,
+                        discards,
+                        skip_duav as f64 / (1 << 20) as f64,
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             split_line(frames);
             {
@@ -12304,6 +12724,30 @@ pub(crate) fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 // SAFETY: a borrowed pointer; the barrier never releases it.
                 pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// Builds a scoped legacy `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` borrowing
+/// optional `before` and `after` (caller must guarantee both outlive recording
+/// and GPU execution).
+pub(crate) fn aliasing_barrier(
+    before: Option<&ID3D12Resource>,
+    after: &ID3D12Resource,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: match before {
+                    // SAFETY: borrowed COM pointer; `ManuallyDrop` never releases it.
+                    Some(res) => unsafe { std::mem::transmute_copy(res) },
+                    None => std::mem::ManuallyDrop::new(None),
+                },
+                // SAFETY: borrowed COM pointer; `ManuallyDrop` never releases it.
+                pResourceAfter: unsafe { std::mem::transmute_copy(after) },
             }),
         },
     }

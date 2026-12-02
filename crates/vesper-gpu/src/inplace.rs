@@ -338,6 +338,9 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
+    /// Per section handle: how many 64 KiB physical pages of that section are
+    /// currently mapped into 2 or more distinct title virtual addresses.
+    aliased_per_section: BTreeMap<usize, usize>,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
     /// Our own view of a whole section, by its handle (0: the host gave
@@ -351,6 +354,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
+    aliased_per_section: BTreeMap::new(),
     sections: Vec::new(),
     whole: Vec::new(),
 });
@@ -372,6 +376,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
+    v.aliased_per_section.remove(&section);
     v.sections.push((section, bytes, committed));
 }
 
@@ -382,9 +387,11 @@ pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
         v.sections.retain(|s| s.0 != section);
+        v.aliased_per_section.remove(&section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
+    crate::alias_pool::evict_section(section);
     if let Some(base) = whole.filter(|&base| base != 0) {
         // SAFETY: a view of ours. Who writes through it found the section
         // in a view the title saw and holds off its unmapping
@@ -399,11 +406,16 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
+        let mut newly_aliased = 0usize;
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
             v.pages_twice += usize::from(twice);
+            newly_aliased += usize::from(twice);
+        }
+        if newly_aliased > 0 {
+            *v.aliased_per_section.entry(section).or_default() += newly_aliased;
         }
     }
     sections::bump_generation();
@@ -430,6 +442,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             continue;
         };
         removed = true;
+        let mut unaliased = 0usize;
         for k in 0..bytes.div_ceil(K64) {
             let key = (section, offset + (k * K64) as u64);
             if let Some(pages) = v.pages.get_mut(&key) {
@@ -440,7 +453,17 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                 if after == 0 {
                     v.pages.remove(&key);
                 }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                let dropped = usize::from(before >= 2 && after < 2);
+                v.pages_twice = v.pages_twice.saturating_sub(dropped);
+                unaliased += dropped;
+            }
+        }
+        if unaliased > 0
+            && let Some(count) = v.aliased_per_section.get_mut(&section)
+        {
+            *count = count.saturating_sub(unaliased);
+            if *count == 0 {
+                v.aliased_per_section.remove(&section);
             }
         }
     }
@@ -448,6 +471,83 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     if removed {
         sections::bump_generation();
     }
+}
+
+/// If every 64 KiB page covering `[va, va + len)` is mapped from a single
+/// aliased physical-page section (size in `[64 MiB, 2 GiB]` with at least
+/// 64 aliased 64 KiB pages), returns `(section, section_bytes, sorted_unique_offsets)`.
+pub(crate) fn aliased_section_pages(va: usize, len: usize) -> Option<(usize, u64, Vec<u64>)> {
+    const MIN_SECTION_BYTES: u64 = 64 << 20;
+    const MAX_SECTION_BYTES: u64 = 2048 << 20;
+    const MIN_ALIASED_PAGES: usize = 64;
+
+    if va == 0 || len == 0 {
+        return None;
+    }
+    let start = va & !(K64 - 1);
+    let end = va.checked_add(len)?.checked_next_multiple_of(K64)?;
+    let page_count = (end - start) / K64;
+    if page_count == 0 {
+        return None;
+    }
+
+    let v = views();
+    if v.aliased_per_section.is_empty() {
+        return None;
+    }
+    let first_base = v
+        .views
+        .range(..=start)
+        .next_back()
+        .filter(|(base, view)| *base + view.0 > start)
+        .map(|(base, _)| *base)?;
+
+    let mut target_section: Option<usize> = None;
+    let mut phys_pages: Vec<u64> = Vec::with_capacity(page_count);
+    let mut cur = start;
+    for (&base, &(vlen, section, offset)) in v.views.range(first_base..end) {
+        if base > cur {
+            // Unmapped hole inside `[start, end)`.
+            return None;
+        }
+        let view_end = base.saturating_add(vlen);
+        if view_end <= cur {
+            continue;
+        }
+        match target_section {
+            None => {
+                if v.aliased_per_section.get(&section).copied().unwrap_or(0) < MIN_ALIASED_PAGES {
+                    return None;
+                }
+                target_section = Some(section);
+            }
+            Some(sec) if sec != section => return None,
+            Some(_) => {}
+        }
+        let take_end = end.min(view_end);
+        while cur + K64 <= take_end {
+            phys_pages.push(offset + (cur - base) as u64);
+            cur += K64;
+        }
+        if cur >= end {
+            break;
+        }
+    }
+    if cur < end || phys_pages.is_empty() {
+        return None;
+    }
+    let section = target_section?;
+    let section_bytes = v
+        .sections
+        .iter()
+        .find(|s| s.0 == section)
+        .map(|s| s.1)?;
+    if !(MIN_SECTION_BYTES..=MAX_SECTION_BYTES).contains(&section_bytes) {
+        return None;
+    }
+    phys_pages.sort_unstable();
+    phys_pages.dedup();
+    Some((section, section_bytes, phys_pages))
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other
