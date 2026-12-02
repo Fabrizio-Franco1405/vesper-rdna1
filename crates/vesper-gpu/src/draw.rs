@@ -4503,6 +4503,19 @@ impl State {
             return;
         };
 
+        // Ensure a view heap is bound if the emulated compute stage needs root tables.
+        if self.heaps[0] == 0
+            && (!emu.compute_stage.root_uavs.is_empty() || !emu.compute_stage.root_srvs.is_empty())
+            && let Some(heap) = crate::descriptor::lent_heap()
+        {
+            self.heaps[0] = heap;
+        }
+
+        // Bind descriptor heaps and graphics state first (required before compute root signature).
+        if !self.prepare_with_pso(list, p, false, true, &p.pso) {
+            return;
+        }
+
         // 1. Run the emulated mesh shader as a compute dispatch.
         let l = list.list.raw_state();
         // SAFETY: open command list; compute root signature and PSO are valid.
@@ -4552,6 +4565,7 @@ impl State {
                     self.set_root_cbv(list, true, param, gpu);
                 }
             }
+            let tabled = crate::pipeline::host::bounded_root_srvs();
             for &(slot, param) in &emu.compute_stage.root_srvs {
                 if slot == vesper_shader::emit::SLOT_MEMORY {
                     if let Some(m) = &memory {
@@ -4577,9 +4591,33 @@ impl State {
                     }
                     continue;
                 }
-                if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
-                    && let Some(gpu) = root_view(list, address, true)
-                {
+                let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
+                else {
+                    if tabled && !self.root_srv_table(list, None, param, true, false) {
+                        return;
+                    }
+                    continue;
+                };
+                let biased = t.host.user_data.iter().any(|u| {
+                    u.slot == slot
+                        && u.root == RootType::Other(vesper_shader::emit::USER_VIEW_BIAS)
+                });
+                if tabled {
+                    if !self.root_srv_table(list, Some(address), param, true, biased) {
+                        return;
+                    }
+                    continue;
+                }
+                if let Some(mut gpu) = root_view(list, address, true) {
+                    if biased {
+                        gpu -= u64::from(self.host_word(
+                            false,
+                            vesper_shader::emit::USER_VIEW_BIAS,
+                            slot,
+                            0,
+                            None,
+                        ));
+                    }
                     self.set_root_srv(list, true, param, gpu);
                 }
             }
@@ -4587,15 +4625,17 @@ impl State {
                 if slot == vesper_shader::emit::SLOT_FAULTS
                     || slot == vesper_shader::emit::SLOT_AMD_EXT
                 {
-                    if let Some(m) = &memory {
-                        self.set_root_uav(list, true, param, m.faults);
-                    }
+                    let va = memory.as_ref().map_or(alloc.prims_va, |m| m.faults);
+                    self.set_root_uav(list, true, param, va);
                     continue;
                 }
-                if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
-                    && let Some(gpu) = root_view(list, address, true)
-                {
-                    self.set_root_uav(list, true, param, gpu);
+                let address = match self.roots_ref(false).get(usize::from(slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => None,
+                };
+                let uav_writes = t.host.written_root_uavs().contains(&slot);
+                if !self.root_uav(list, address, param, true, uav_writes) {
+                    return;
                 }
             }
         }
@@ -4612,25 +4652,45 @@ impl State {
         // SAFETY: open command list with compute PSO and root parameters bound.
         unsafe { list.list.Dispatch(count, 1, 1) };
 
-        // 2. UAV barrier so the passthrough VS and IA read the freshly written buffers.
-        let barrier = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER {
-            Type: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(
-                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    },
-                ),
-            },
+        // 2. Transition verts -> NON_PIXEL_SHADER_RESOURCE and indices -> INDEX_BUFFER.
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_TRANSITION_BARRIER,
         };
-        // SAFETY: open command list; global UAV barrier is always valid.
-        unsafe { l.ResourceBarrier(&[barrier]) };
+        let to_read = [
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(alloc.verts_res.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    }),
+                },
+            },
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(alloc.indices_res.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                    }),
+                },
+            },
+        ];
+        // SAFETY: open command list; resources are in UNORDERED_ACCESS.
+        unsafe { l.ResourceBarrier(&to_read) };
 
-        // 3. Rasterize with passthrough VS + original PS.
-        if !self.prepare_with_pso(list, p, false, true, &p.pso) {
-            return;
-        }
+        // 3. Rasterize with passthrough VS + original PS (heaps & graphics root already bound).
+        unsafe { l.SetPipelineState(&p.pso) };
+        self.host_pipeline = p.pso.as_raw() as usize;
         self.set_root_srv(list, false, emu.vs_srv_param, alloc.verts_va);
         self.mesh_scissor(list, true);
         let ibv = windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_VIEW {
@@ -4647,6 +4707,37 @@ impl State {
             l.IASetIndexBuffer(Some(&ibv));
             l.DrawIndexedInstanced(index_count, 1, 0, 0, 0);
         }
+
+        // Transition back to UNORDERED_ACCESS for the next emulated mesh dispatch.
+        let to_uav = [
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(alloc.verts_res)),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            },
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(alloc.indices_res)),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            },
+        ];
+        // SAFETY: open command list; returning ring buffers to UNORDERED_ACCESS.
+        unsafe { l.ResourceBarrier(&to_uav) };
+
         self.drew(list, Some(p));
         self.mesh_scissor(list, false);
         DRAWN.fetch_add(1, Ordering::Relaxed);

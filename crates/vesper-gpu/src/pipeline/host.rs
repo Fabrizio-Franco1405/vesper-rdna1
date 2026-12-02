@@ -1315,6 +1315,7 @@ fn make_emulated_mesh_pipeline(
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
     }
+    let mut c_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut uav_verts_param = None;
     let mut uav_indices_param = None;
     let mut uav_prims_param = None;
@@ -1325,6 +1326,52 @@ fn make_emulated_mesh_pipeline(
     ] {
         for &slot in slots {
             let param_idx = c_params.len() as u32;
+            let ours = if is_uav {
+                matches!(
+                    slot,
+                    vesper_shader::emit::SLOT_FAULTS
+                        | vesper_shader::emit::SLOT_AMD_EXT
+                        | vesper_shader::emit::SLOT_MESH_VERTS
+                        | vesper_shader::emit::SLOT_MESH_INDICES
+                        | vesper_shader::emit::SLOT_MESH_PRIMS
+                )
+            } else {
+                matches!(
+                    slot,
+                    vesper_shader::emit::SLOT_STRIDES
+                        | vesper_shader::emit::SLOT_TABLE_STRIDES
+                        | vesper_shader::emit::SLOT_MEMORY
+                        | vesper_shader::emit::SLOT_MEMORY_VAS
+                )
+            };
+            if (is_uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                c_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: if is_uav {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                    },
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(slot),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**c_ranges.last()?;
+                out.push((slot, param_idx));
+                c_params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                continue;
+            }
             let (register, space) = if is_uav {
                 match slot {
                     vesper_shader::emit::SLOT_AMD_EXT => (0, vesper_shader::emit::AMD_EXT_SPACE),
@@ -1400,6 +1447,7 @@ fn make_emulated_mesh_pipeline(
 
     // 2. Graphics root signature & PSO (passthrough VS + original PS)
     let mut g_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+    let mut g_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
     let mut g_samplers = Vec::new();
     let vs_srv_param = 0u32;
     g_params.push(D3D12_ROOT_PARAMETER1 {
@@ -1449,13 +1497,56 @@ fn make_emulated_mesh_pipeline(
             (&ps_tr.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut p_stage.root_uavs),
         ] {
             for &slot in slots {
+                let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                let ours = if uav {
+                    slot == vesper_shader::emit::SLOT_FAULTS
+                        || slot == vesper_shader::emit::SLOT_AMD_EXT
+                } else {
+                    slot == vesper_shader::emit::SLOT_STRIDES
+                        || slot == vesper_shader::emit::SLOT_TABLE_STRIDES
+                        || slot == vesper_shader::emit::SLOT_MEMORY
+                        || slot == vesper_shader::emit::SLOT_MEMORY_VAS
+                };
+                if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    g_ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: if uav {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                        } else {
+                            D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                        },
+                        NumDescriptors: 1,
+                        BaseShaderRegister: u32::from(slot),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    }));
+                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**g_ranges.last()?;
+                    out.push((slot, g_params.len() as u32));
+                    g_params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: 1,
+                                pDescriptorRanges: range,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                    });
+                    continue;
+                }
+                let (register, space) = if uav && slot == vesper_shader::emit::SLOT_AMD_EXT {
+                    (0, vesper_shader::emit::AMD_EXT_SPACE)
+                } else {
+                    (u32::from(slot), ROOT_CBV_SPACE)
+                };
                 out.push((slot, g_params.len() as u32));
                 g_params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: kind,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                            ShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
+                            ShaderRegister: register,
+                            RegisterSpace: space,
                             Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                         },
                     },
