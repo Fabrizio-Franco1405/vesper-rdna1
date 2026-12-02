@@ -5115,14 +5115,18 @@ impl State {
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );
                 l.IASetIndexBuffer(Some(&ibv));
-                l.ExecuteIndirect(
-                    &indexed_sig,
-                    1,
-                    &alloc.indirect_res,
-                    alloc.indirect_offset + 16,
-                    None::<&ID3D12Resource>,
-                    0,
-                );
+                if std::env::var_os("VESPER_MESH_EMU_TEST_TRI").is_some() {
+                    l.DrawInstanced(3, 1, 0, 0);
+                } else {
+                    l.ExecuteIndirect(
+                        &indexed_sig,
+                        1,
+                        &alloc.indirect_res,
+                        alloc.indirect_offset + 16,
+                        None::<&ID3D12Resource>,
+                        0,
+                    );
+                }
             }
 
             // 4. Return ring buffers to UNORDERED_ACCESS.

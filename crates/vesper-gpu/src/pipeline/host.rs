@@ -1590,7 +1590,13 @@ fn make_emulated_mesh_pipeline(
         g_stages.push(p_stage);
     }
     let (graphics_root, _) = match root_signature(&host.device, &g_params, &g_samplers, false) { Ok(r) => r, Err(e) => return emu_fail("graphics_root", &e.to_string(), shaders) };
-    let ms_state = MeshState::of(g);
+    let mut ms_state = MeshState::of(g);
+    if std::env::var_os("VESPER_MESH_EMU_NO_CULL").is_some() {
+        ms_state.rasterizer.CullMode =
+            windows::Win32::Graphics::Direct3D12::D3D12_CULL_MODE_NONE;
+        ms_state.depth.DepthEnable = windows::core::BOOL(0);
+        ms_state.rasterizer.DepthClipEnable = windows::core::BOOL(0);
+    }
     let mut rtv_formats = [DXGI_FORMAT::default(); 8];
     let n_rt = (ms_state.targets.NumRenderTargets as usize).min(8);
     rtv_formats[..n_rt].copy_from_slice(&ms_state.targets.RTFormats[..n_rt]);

@@ -728,7 +728,30 @@ pub fn mesh_passthrough_vs(container: &[u8]) -> Result<HostShader, ShaderError> 
     let align = s.m.i32(4);
     let void = s.t.void;
     let res_ret = s.t.res_ret;
+    let test_tri = std::env::var_os("VESPER_MESH_EMU_TEST_TRI").is_some();
     for (id, el) in outputs.iter().enumerate() {
+        if test_tri && el.kind == 3 {
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let k3 = s.m.i32(3);
+            let m = s.m.bin(b, bitcode::Bin::URem, vid, k3);
+            let is0 = s.m.cmp(b, bitcode::pred::IULT, m, k1);
+            let lt2 = s.m.cmp(b, bitcode::pred::IULT, m, k2);
+            let neg_half = s.m.i32((-0.5f32).to_bits());
+            let pos_half = s.m.i32((0.5f32).to_bits());
+            let zero_f = s.m.i32(0.0f32.to_bits());
+            let one_f = s.m.i32(1.0f32.to_bits());
+            let x_12 = s.m.select(b, lt2, pos_half, zero_f);
+            let x_i = s.m.select(b, is0, neg_half, x_12);
+            let y_i = s.m.select(b, lt2, neg_half, pos_half);
+            let coords = [x_i, y_i, pos_half, one_f];
+            for col in 0..el.cols.min(4) {
+                let f = s.m.cast(b, bitcode::Cast::Bitcast, coords[usize::from(col)], s.t.f32);
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), f];
+                s.op(b, "storeOutput.f32", bitcode::Attr::NoUnwind, void, 5, &args);
+            }
+            continue;
+        }
         let row = el.row.unwrap_or(0);
         let off = s.m.i32(row * 16 + u32::from(el.col) * 4);
         let addr = s.m.bin(b, bitcode::Bin::Add, base, off);
