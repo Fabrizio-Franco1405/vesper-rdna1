@@ -7614,7 +7614,7 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
             // upload ring on the CPU, so back the CPU side with plain zeroed
             // virtual memory instead of pinning gigabytes of D3D12 SHARED GPU memory.
             let plain = if crate::host::sends_own() && !crate::host::upcheck::on() {
-                Plain::new(len as usize)
+                Plain::new_pinned(len as usize)
             } else {
                 None
             };
@@ -7708,7 +7708,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     match on_card {
         Some(buffer) => {
             let plain = if crate::host::sends_own() && !crate::host::upcheck::on() {
-                Plain::new(len as usize)
+                Plain::new_pinned(len as usize)
             } else {
                 None
             };
@@ -8324,6 +8324,9 @@ struct Plain {
     access: std::sync::RwLock<()>,
     commit_lock: Mutex<()>,
     ever_decommitted: std::sync::atomic::AtomicBool,
+    /// False for `memory.rs` by-address mirrors (`owned_by_address` / `by_address`)
+    /// where callers hold raw pointers into `ptr` across frames.
+    decommittable: bool,
 }
 
 // SAFETY: plain memory, written and read under the copy's own rules as a
@@ -8334,6 +8337,14 @@ unsafe impl Sync for Plain {}
 
 impl Plain {
     fn new(len: usize) -> Option<Plain> {
+        Self::new_with(len, true)
+    }
+
+    fn new_pinned(len: usize) -> Option<Plain> {
+        Self::new_with(len, false)
+    }
+
+    fn new_with(len: usize, decommittable: bool) -> Option<Plain> {
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
         let pages = len.div_ceil(PLAIN_PAGE).max(1);
         let reserve = pages * PLAIN_PAGE;
@@ -8352,6 +8363,7 @@ impl Plain {
             access: std::sync::RwLock::new(()),
             commit_lock: Mutex::new(()),
             ever_decommitted: std::sync::atomic::AtomicBool::new(false),
+            decommittable,
         })
     }
 
@@ -8442,6 +8454,9 @@ impl Plain {
     /// Caller must already hold exclusive `self.access.write()` (or own `self`).
     fn decommit_exclusive(&self) -> u64 {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        if !self.decommittable {
+            return 0;
+        }
         let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let committed_pages: usize = self
             .committed
@@ -8524,7 +8539,12 @@ pub(crate) fn decommit_idle_plain() {
         let mut out = Vec::new();
         carded.retain(|w| match w.upgrade() {
             Some(s) => {
-                if s.card.as_ref().and_then(|c| c.plain.as_ref()).is_some_and(Plain::has_committed) {
+                if !s.by_address
+                    && s.card
+                        .as_ref()
+                        .and_then(|c| c.plain.as_ref())
+                        .is_some_and(|p| p.decommittable && p.has_committed())
+                {
                     out.push(s);
                 }
                 true
@@ -9145,6 +9165,17 @@ mod track2_tests {
         }
         drop(plain);
         assert_eq!(plain_committed_bytes(), before);
+
+        // Pinned `Plain` (used by `memory.rs` by-address tables/arenas) must NEVER be decommitted.
+        let pinned = Plain::new_pinned(2 * PLAIN_PAGE).expect("Plain::new_pinned");
+        assert!(pinned.ensure_committed(0, 128));
+        {
+            let _w = pinned.access.try_write().expect("unpinned try_write");
+            assert_eq!(pinned.decommit_exclusive(), 0);
+        }
+        assert!(pinned.has_committed());
+        drop(pinned);
+        assert_eq!(plain_committed_bytes(), before);
     }
 
     #[test]
@@ -9185,6 +9216,17 @@ mod track2_tests {
         assert_eq!(plain_committed_bytes(), before + PLAIN_PAGE as u64);
 
         drop(plain);
+        assert_eq!(plain_committed_bytes(), before);
+
+        // Pinned `Plain` (used by `memory.rs` by-address tables/arenas) must NEVER be decommitted.
+        let pinned = Plain::new_pinned(2 * PLAIN_PAGE).expect("Plain::new_pinned");
+        assert!(pinned.ensure_committed(0, 128));
+        {
+            let _w = pinned.access.try_write().expect("unpinned try_write");
+            assert_eq!(pinned.decommit_exclusive(), 0);
+        }
+        assert!(pinned.has_committed());
+        drop(pinned);
         assert_eq!(plain_committed_bytes(), before);
     }
 }
