@@ -3660,7 +3660,7 @@ pub(crate) fn apply_barrier_summary_with_extras(
                 for b in buf_barriers {
                     if enhanced_on
                         && let Some(shadow) = crate::shadow::peek(b.address, b.size)
-                        && crate::indirect::uav_capable(&shadow.buffer)
+                        && shadow.uav_capable()
                     {
                         list.keep(&shadow.buffer);
                         resolved.push(crate::indirect::enhanced_buffer_barrier(

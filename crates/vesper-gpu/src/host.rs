@@ -1799,6 +1799,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<Twins>,
+    /// Fast atomic flag set when any twin entry has been recorded on this list
+    /// so `collect_prelude_work` skips locking `twins` on the >95% of lists
+    /// without depth twins.
+    has_twins: std::sync::atomic::AtomicBool,
     /// Fast atomic flag set when any twin is marked `writing` for the draw or
     /// dispatch currently being prepared, so `twins_written()` skips locking
     /// `twins` on the 99.9% of draws that do not write a depth twin.
@@ -2962,6 +2966,10 @@ impl PreludeWork {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Fast O(1) flag set whenever `Step::Placed` is pushed into `copies` so
+    /// `forward_fill` and `placed_between` skip O(N) reverse scans on the >85%
+    /// of lists that have no placed buffer copies.
+    has_placed: bool,
     uploads: Vec<ID3D12Resource>,
     /// Pooled per-list upload buffers returned on [`HostList::reset`] (after the
     /// list's GPU work completes) or dropped un-pooled if the list is dropped first.
@@ -3060,6 +3068,7 @@ impl Deferred {
         ALIVE[6].fetch_sub((self.uploads.len() + self.pooled_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.copies.clear();
+        self.has_placed = false;
         self.uploads.clear();
         self.pooled_uploads.clear();
         self.upload_bytes = 0;
@@ -5025,6 +5034,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                has_twins: std::sync::atomic::AtomicBool::new(false),
                 has_writing_twin: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
@@ -5252,11 +5262,15 @@ impl Host {
         // read; skip its `NON_PIXEL_SHADER_RESOURCE` transition and `card_pass`
         // compute dispatches, marking `before_stale` so any future demotion
         // re-hashes whole before comparing.
+        let mut hash_targets: Vec<usize> = Vec::with_capacity(declared.len() + looked.len());
+        hash_targets.extend(declared.iter().map(|(s, _)| Arc::as_ptr(s) as usize));
+        hash_targets.extend(looked.iter().map(|l| Arc::as_ptr(&l.0) as usize));
+        hash_targets.sort_unstable();
+        hash_targets.dedup();
         let needs_hash = |shadow: &crate::shadow::Shadow| {
             shadow.card_before().is_some()
                 && (!shadow.gpu_only_skip()
-                    || declared.iter().any(|(s, _)| std::ptr::eq(Arc::as_ptr(s), shadow))
-                    || looked.iter().any(|l| std::ptr::eq(Arc::as_ptr(&l.0), shadow)))
+                    || hash_targets.binary_search(&(std::ptr::from_ref(shadow) as usize)).is_ok())
         };
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
@@ -6841,7 +6855,7 @@ impl Host {
                 let uploads = list.run_deferred(&mut batch, &air, |i| {
                     own.as_ref().is_some_and(|own| own.takes(list, i))
                 });
-                let work = list.collect_prelude_work(&uploads);
+                let work = list.collect_prelude_work(uploads, true);
                 let mid_prelude = if work.is_empty() {
                     None
                 } else if run_idx == 0 || merged_keys.is_disjoint(&work.touched) {
@@ -6892,7 +6906,7 @@ impl Host {
                 deferred_us += (t1 - t0).as_micros() as u64;
                 {
                     let _pix = telemetry::pix_scope(0xff_aa_66_ff, c"vesper:prelude");
-                    if let Some(prelude) = list.prelude(&uploads) {
+                    if let Some(prelude) = list.prelude(uploads) {
                         #[cfg(feature = "diagnostics")]
                         marks.push((lists.len(), crate::copystat::Timed::Prelude));
                         lists.push(Some(prelude));
@@ -7690,6 +7704,7 @@ impl HostList {
         give_between_buffers(between);
         self.states().clear();
         self.twins().clear();
+        self.has_twins.store(false, Ordering::Release);
         self.has_writing_twin.store(false, Ordering::Release);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -7844,6 +7859,7 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins();
+        self.has_twins.store(true, Ordering::Release);
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
@@ -7949,6 +7965,9 @@ impl HostList {
     /// (in a captured frame of the title no table names a shadow
     /// map for reading but the pass that fills the next one).
     fn twins_to_depth(&self) {
+        if !self.has_twins.load(Ordering::Acquire) {
+            return;
+        }
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins();
         let written: Vec<_> = twins
@@ -8031,8 +8050,8 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, crate::texture::UploadPlan)]) -> Option<ID3D12CommandList> {
-        let work = self.collect_prelude_work(uploads);
+    fn prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, crate::texture::UploadPlan)>) -> Option<ID3D12CommandList> {
+        let work = self.collect_prelude_work(uploads, false);
         self.record_prelude_work(&work)
     }
 
@@ -8040,37 +8059,43 @@ impl HostList {
     /// so independent runs in a submission can collapse into 1 prelude list.
     fn collect_prelude_work(
         &self,
-        uploads: &[(crate::texture::PreludeUpload, crate::texture::UploadPlan)],
+        uploads: Vec<(crate::texture::PreludeUpload, crate::texture::UploadPlan)>,
+        track_touched: bool,
     ) -> PreludeWork {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states();
         let mut syncs = Vec::new();
-        let twins = self.twins();
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
+        if self.has_twins.load(Ordering::Acquire) {
+            let twins = self.twins();
+            for u in twins.values() {
+                let real = u.twin.behind.load(Ordering::Relaxed);
+                let mut behind = [real & 1 != 0, real & 2 != 0];
+                for side in [0, 1] {
+                    if u.needs[side] && behind[side] {
+                        syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                        behind = [false; 2];
+                    }
                 }
+                let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+                let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+                u.twin.behind.store(left, Ordering::Relaxed);
             }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
         }
-        drop(twins);
 
-        let mut touched: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
-            std::collections::HashSet::with_capacity_and_hasher(
+        let mut touched: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = if track_touched {
+            let mut set = std::collections::HashSet::with_capacity_and_hasher(
                 states.len() + uploads.len() + syncs.len() * 2,
                 std::hash::BuildHasherDefault::default(),
             );
-        for &key in states.keys() {
-            touched.insert(key);
-        }
+            for &key in states.keys() {
+                set.insert(key);
+            }
+            set
+        } else {
+            std::collections::HashSet::default()
+        };
 
         let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
@@ -8085,7 +8110,9 @@ impl HostList {
             };
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
-                touched.insert(key);
+                if track_touched {
+                    touched.insert(key);
+                }
                 let real = texture.state.load(Ordering::Relaxed);
                 copying.insert(key, state);
                 if real != state {
@@ -8104,10 +8131,12 @@ impl HostList {
                 }
             }
         }
-        for (upload, plan) in uploads {
+        for (upload, plan) in &uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
-            touched.insert(key);
+            if track_touched {
+                touched.insert(key);
+            }
             if crate::pool::on() && plan.first_upload {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
@@ -8150,7 +8179,7 @@ impl HostList {
             aliasing,
             to_copy,
             syncs,
-            uploads: uploads.to_vec(),
+            uploads,
             barriers,
             touched,
         }
@@ -8367,6 +8396,9 @@ impl HostList {
             return src;
         }
         let deferred = self.deferred();
+        if !deferred.has_placed {
+            return src;
+        }
         let seen = deferred.copies.iter().rev().map(step_seen);
         match crate::port_rt::forwarded(seen, src, len) {
             Some(from) => {
@@ -9976,10 +10008,27 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        // Steal slow texture refreshes (`0..due.len()`) 1-by-1 so they spread
-        // evenly across all workers instead of serializing in the first chunk,
-        // then steal fast buffer spans in chunks.
-        crate::shadow::wide_each_split(due.len(), spans.len() + due.len(), move |i| {
+        // Partition large buffer spans (`>= 128 KiB` total bytes) to the front
+        // (sorted descending by bytes) and steal both slow texture refreshes
+        // and large buffer spans 1-by-1 so giant dirty shadows start first on
+        // separate workers instead of tail-straggling inside a 32-item chunk.
+        const BIG_SPAN: usize = 128 << 10;
+        let mut big_count = 0usize;
+        if spans.len() >= 4 {
+            let span_bytes = |ranges: &RefreshRanges| -> usize {
+                ranges.spans().iter().map(|&(a, b)| b.saturating_sub(a)).sum()
+            };
+            for i in 0..spans.len() {
+                if span_bytes(&spans[i].1) >= BIG_SPAN {
+                    spans.swap(big_count, i);
+                    big_count += 1;
+                }
+            }
+            if big_count > 1 {
+                spans[..big_count].sort_unstable_by_key(|a| std::cmp::Reverse(span_bytes(&a.1)));
+            }
+        }
+        crate::shadow::wide_each_split(due.len() + big_count, spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -10824,6 +10873,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
         meter_lines(move || {
+            // Check placeholder holes on the background meter thread rather than
+            // blocking `heap_buffer_pass` / `HostList::close()`.
+            crate::watch::look_at_holes();
             // Of a frame, ms preparing submissions and ms waiting for the GPU.
             let [cpu, gpu] = [0, 1].map(|i| {
                 SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -11013,7 +11065,7 @@ impl Meter {
                     tracing::info!(
                         "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                          {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                         ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                         ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); plain committed {} MB",
                         card[7],
                         card[8] >> 20,
                         card[9] >> 20,
@@ -11023,7 +11075,8 @@ impl Meter {
                         per_frame(3),
                         per_frame(4) / 1e6,
                         per_frame(5),
-                        per_frame(6) / 1e3
+                        per_frame(6) / 1e3,
+                        crate::shadow::plain_committed_bytes() >> 20
                     );
                 }
                 crate::shadow::gpu_only::log(frames);

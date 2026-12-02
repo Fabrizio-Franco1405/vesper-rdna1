@@ -638,6 +638,7 @@ impl Ahead {
         std::mem::take(&mut self.ranges)
     }
 
+    #[cfg(test)]
     fn take_published(&mut self) -> Vec<(usize, usize)> {
         AHEAD_FAST.clear();
         self.take()
@@ -1157,7 +1158,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 }
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
-fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+/// Runs the coalesced `ask_ahead` kernel queries without touching the journal,
+/// returning `(asked_page_ranges, written_pages)` so [`ask_once`] can combine
+/// ahead + rest into a single `journal_mut()` lock.
+fn ask_ahead_collect(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -1166,15 +1170,9 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
-        return;
+        return (Vec::new(), Vec::new());
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
-    let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let run_max = if spread() { (32 << 20) / PAGE } else { AHEAD_MAX };
     let res_aware = watch_reservation();
@@ -1206,6 +1204,20 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     }) {
         asked.extend(a);
         written.extend(w);
+    }
+    (asked, written)
+}
+
+fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`.
+    if journal().kept {
+        return;
+    }
+    let _all = (!held).then(Asking::hold_all);
+    let (asked, written) = ask_ahead_collect(ranges);
+    if asked.is_empty() && written.is_empty() {
+        return;
     }
     note_hot(&written);
     if port_journal() {
@@ -1468,41 +1480,54 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
+    // Both parts under one hold of everything and a single `journal_mut()`
+    // acquisition (avoiding 3x exclusive journal locks per submission).
     let _all = Asking::hold_all();
-    ask_ahead_held(ranges, true);
+    let (ahead, written) = ask_ahead_collect(ranges);
     spent.next("asking: the rest");
-    ask_rest(ranges, true);
+    ask_rest_with(ranges, ahead, written);
     spent.end();
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
+#[cfg(test)]
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
-    let mut ahead = {
+    let ahead = {
         let mut j = journal_mut();
         j.ahead.take_published()
     };
+    ask_rest_with(ranges, ahead, Vec::new());
+}
+
+fn ask_rest_with(ranges: &[(usize, usize)], mut ahead: Vec<(usize, usize)>, mut written: Vec<(usize, u16)>) {
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
-    let mut written = Vec::new();
-    // Those not held by an asking ahead, each once.
-    let mut alone_ranges: Vec<(usize, usize)> = Vec::new();
+    // Deduplicate uncovered ranges in O(N log N) via sort + containment sweep
+    // instead of an O(N^2) linear scan over `alone_ranges`.
     let mut held_ahead = Ahead::new();
     held_ahead.set(std::mem::take(&mut ahead));
+    let mut raw_alone: Vec<(usize, usize)> = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) || refused_as_view(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !held_ahead.holds(first, last) {
+            raw_alone.push((first, last));
+        }
+    }
+    raw_alone.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut alone_ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_alone.len());
+    let mut max_end = 0usize;
+    for (first, last) in raw_alone {
+        if last > max_end {
             alone_ranges.push((first, last));
+            max_end = last;
         }
     }
     let mut ahead = held_ahead.take();
