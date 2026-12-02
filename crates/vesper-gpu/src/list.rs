@@ -1121,19 +1121,6 @@ pub(crate) fn ensure_states(list: &crate::host::HostList, transitions: &[(This, 
         _ => {}
     }
 
-    // Preserve strict inline barrier ordering whenever any texture in the batch
-    // lives in the Tier-2 aliasing pool (`Rec` still coalesces non-conflicting
-    // barriers into a single D3D12 `ResourceBarrier` call).
-    if transitions
-        .iter()
-        .any(|&(resource, _)| crate::resource::is_aliased_made(resource))
-    {
-        for &(resource, state) in transitions {
-            ensure_state(list, resource, state);
-        }
-        return;
-    }
-
     const INLINE: usize = 16;
     if transitions.len() <= INLINE {
         let mut entries: [(usize, u32, u32, Option<&'static ID3D12Resource>); INLINE] =
@@ -3152,64 +3139,6 @@ fn classify_texture_direct_transition(sb: u32, sa: u32, ab: u32, aa: u32) -> Opt
 #[cfg_attr(not(windows), allow(dead_code))]
 const TEX_UAV_BARRIER: u32 = 0x8000_0000;
 
-/// Bit flag OR'd into `tex_transitions: &[(This, u32)]` to request an inline
-/// Tier-2 aliased-RT activation (`AliasingBarrier` + `Transition` +
-/// `DiscardResource`) at the exact Enhanced Barrier position (`LAYOUT_UNDEFINED`
-/// or `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`). Bit 30 is unused by
-/// `D3D12_RESOURCE_STATES`; the low bits carry the optional post-discard target
-/// host state (`0` = stay in the discard write state).
-#[cfg_attr(not(windows), allow(dead_code))]
-const TEX_ALIAS_DISCARD: u32 = 0x4000_0000;
-
-/// Maps an Enhanced Barrier's `access_after` / `layout_after` to the target
-/// legacy `D3D12_RESOURCE_STATES` for an inline Tier-2 aliased texture discard
-/// (`0` = keep the texture in its discard write state).
-#[cfg_attr(not(windows), allow(dead_code))]
-const fn classify_alias_discard_target(access_after: u32, layout_after: u32) -> u32 {
-    const ACCESS_RT: u32 = 0x8;
-    const ACCESS_UAV: u32 = 0x10;
-    const ACCESS_DS_WRITE: u32 = 0x20;
-    const ACCESS_DS_READ: u32 = 0x40;
-    const ACCESS_SRV: u32 = 0x80;
-    const ACCESS_COPY_DEST: u32 = 0x400;
-    const ACCESS_RESOLVE_DEST: u32 = 0x1000;
-    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
-
-    if access_after != ACCESS_NO_ACCESS {
-        if (access_after & ACCESS_RT) != 0 {
-            return 0x4; // RENDER_TARGET
-        }
-        if (access_after & ACCESS_DS_WRITE) != 0 {
-            return 0x10; // DEPTH_WRITE
-        }
-        if (access_after & ACCESS_UAV) != 0 {
-            return 0x8; // UNORDERED_ACCESS
-        }
-        if (access_after & ACCESS_COPY_DEST) != 0 {
-            return 0x400; // COPY_DEST
-        }
-        if (access_after & ACCESS_RESOLVE_DEST) != 0 {
-            return 0x1000; // RESOLVE_DEST
-        }
-        if (access_after & ACCESS_SRV) != 0 {
-            return if (access_after & ACCESS_DS_READ) != 0 {
-                0x20 | 0x40 | 0x80
-            } else {
-                0x40 | 0x80
-            };
-        }
-    }
-    match layout_after {
-        2 => 0x4,              // D3D12_BARRIER_LAYOUT_RENDER_TARGET
-        4 => 0x10,             // D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE
-        3 | 18 | 24 => 0x8,    // *_UNORDERED_ACCESS
-        8 | 21 | 27 => 0x400,  // *_COPY_DEST
-        10 => 0x1000,          // D3D12_BARRIER_LAYOUT_RESOLVE_DEST
-        6 | 19 | 25 => 0xC0,   // *_SHADER_RESOURCE
-        _ => 0,
-    }
-}
-
 /// When a `TextureBarrierDesc` is a concrete `RT/DS_WRITE -> SRV`,
 /// `RT/DS_WRITE -> COPY_SOURCE`, `COPY_DEST -> SRV`, or single-texture
 /// `UAV -> UAV` (on a non-depth-twin texture with `ALLOW_UNORDERED_ACCESS`)
@@ -3558,23 +3487,16 @@ fn summarize_barrier_groups_inner(
                 let tex = unsafe {
                     std::ptr::read_unaligned(g.barriers.add(j * stride).cast::<TextureBarrierDesc>())
                 };
-                let discard_or_undef =
-                    tex.layout_before == LAYOUT_UNDEFINED || (tex.flags & TEXTURE_FLAG_DISCARD) != 0;
                 #[cfg(windows)]
-                if let Some(sink) = tex_transitions.as_deref_mut() {
-                    if discard_or_undef && crate::resource::is_aliased(tex.resource) {
-                        let target = classify_alias_discard_target(tex.access_after, tex.layout_after);
-                        sink.push((tex.resource, TEX_ALIAS_DISCARD | target));
-                        continue;
-                    }
-                    if let Some(tr) = texture_rt_ds_to_srv(&tex) {
-                        sink.push(tr);
-                        continue;
-                    }
+                if let Some(sink) = tex_transitions.as_deref_mut()
+                    && let Some(tr) = texture_rt_ds_to_srv(&tex)
+                {
+                    sink.push(tr);
+                    continue;
                 }
                 (
                     [tex.sync_before, tex.sync_after, tex.access_before, tex.access_after],
-                    discard_or_undef,
+                    tex.layout_before == LAYOUT_UNDEFINED || (tex.flags & TEXTURE_FLAG_DISCARD) != 0,
                     None,
                 )
             } else if g.kind == 2 {
@@ -3694,27 +3616,13 @@ pub(crate) fn apply_barrier_summary_with_extras(
             });
             let mut needs_legacy_fallback = false;
             if !tex_transitions.is_empty() {
-                if tex_transitions
-                    .iter()
-                    .any(|&(_, st)| st == TEX_UAV_BARRIER || (st & TEX_ALIAS_DISCARD) != 0)
-                {
+                if tex_transitions.iter().any(|&(_, st)| st == TEX_UAV_BARRIER) {
                     const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
                     let mut state_trs: Vec<(This, u32)> = Vec::new();
                     let mut uav_barriers: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER> =
                         Vec::new();
                     for &(res, st) in tex_transitions {
-                        if (st & TEX_ALIAS_DISCARD) != 0 {
-                            if !state_trs.is_empty() {
-                                ensure_states(list, &state_trs);
-                                state_trs.clear();
-                            }
-                            if !uav_barriers.is_empty() {
-                                // SAFETY: open list; every resource is kept alive via `list.keep`.
-                                unsafe { list.list.barriers(&uav_barriers) };
-                                uav_barriers.clear();
-                            }
-                            list.discard_aliased(res, st & !TEX_ALIAS_DISCARD);
-                        } else if st == TEX_UAV_BARRIER {
+                        if st == TEX_UAV_BARRIER {
                             if crate::resource::is_resource(res)
                                 && !crate::resource::depth_and_unordered(res)
                                 && crate::resource::twin_resource(res).is_none()

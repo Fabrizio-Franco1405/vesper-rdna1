@@ -16,8 +16,6 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
-mod alias_pool;
-#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;

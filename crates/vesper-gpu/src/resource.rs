@@ -1206,15 +1206,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
-    /// Non-empty when created via `ID3D12Device10::CreateCommittedResource3` or
-    /// `CreatePlacedResource2` with D3D12 Relaxed Format Casting
-    /// (`R32_* <-> R9G9B9E5_SHAREDEXP`): every view format in this list can
-    /// bind directly without an alias copy.
+    /// Non-empty when created via `ID3D12Device10::CreateCommittedResource3`
+    /// with D3D12 Relaxed Format Casting (`R32_* <-> R9G9B9E5_SHAREDEXP`):
+    /// every view format in this list can bind directly without an alias copy.
     castable: &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
-    /// Present when placed inside the Tier-2 transient RT/DSV/UAV aliasing pool
-    /// (`crate::alias_pool`); its `bytes` are 0 because the Tier-2 heap is
-    /// counted once in [`HOST_TEXTURES`].
-    pub(crate) alias: Option<crate::alias_pool::AliasLease>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1969,58 +1964,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 prefill = Some(found);
             }
         }
-        let mut alias_lease = None;
         let made_texture = match texture {
             Some(texture) => Some((texture, &[][..], false)),
-            None => {
-                let aliased = if !fills(&r.desc)
-                    && base == 0
-                    && crate::alias_pool::on()
-                    && let Backing::Address(va_ptr) = r.backing
-                {
-                    if r.desc.flags & 6 == 6 {
-                        if let Some(info) = footprint(&r.desc)
-                            && crate::inplace::aliased_section_pages(va_ptr as usize, info.size as usize)
-                                .is_some()
-                        {
-                            crate::alias_pool::note_skipped_depth_uav(info.size);
-                        }
-                        None
-                    } else if let Some(info) = footprint(&r.desc)
-                        && let Some(host) = crate::host::host()
-                    {
-                        let (norm_desc, clear_val) = normalize_host_desc(&r.desc, clear);
-                        let wanted_castable = castable_formats_for(&norm_desc);
-                        let use_relaxed =
-                            !wanted_castable.is_empty() && relaxed_casting_supported(&host.device);
-                        // SAFETY: `ResourceDesc` has exact `D3D12_RESOURCE_DESC` layout (checked at compile time).
-                        let host_desc = unsafe {
-                            &*(std::ptr::from_ref(&norm_desc)
-                                .cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>())
-                        };
-                        crate::alias_pool::try_place(
-                            &host.device,
-                            va_ptr as usize,
-                            info.size as usize,
-                            host_desc,
-                            clear_val.as_ref(),
-                            wanted_castable,
-                            use_relaxed,
-                        )
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                match aliased {
-                    Some((tex, castable, initial_common, lease)) => {
-                        alias_lease = Some(lease);
-                        Some((tex, castable, initial_common))
-                    }
-                    None => host_texture(&r.desc.from_level(base), r.host.state, clear),
-                }
-            }
+            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some((texture, castable, initial_common)) = made_texture else {
             r.host.refused.store(true, Relaxed);
@@ -2038,17 +1984,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = if let Some(ref lease) = alias_lease {
-            lease.rest_state
-        } else if initial_common {
+        let state = if initial_common {
             0
         } else {
             crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
         };
-        let mut host = match (tiled, alias_lease) {
-            (Some(tiled), _) => HostTexture::new_tiled(texture, state, tiled),
-            (None, Some(lease)) => HostTexture::new_aliased(texture, state, lease),
-            (None, None) => HostTexture::new(texture, state),
+        let mut host = match tiled {
+            Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
+            None => HostTexture::new(texture, state),
         };
         host.castable = castable;
         host.base = base;
@@ -2209,16 +2152,11 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    let effective_targets = targets.saturating_add(crate::alias_pool::saved_bytes());
-    let mut kept = most.saturating_sub(effective_targets);
-    // Once the world's main render targets (or the Tier-2 transient RT pool
-    // heap) are live, don't hold > 256 MiB of unspent headroom hostage away
-    // from bindless/streaming textures unless explicitly configured via
-    // `VESPER_CARD_ROOM_FOR_TARGETS_MB`.
-    if !EXPLICIT.get().copied().unwrap_or(false)
-        && (effective_targets >= (1200 << 20) || crate::alias_pool::heap_bytes() > 0)
-        && crate::frame::current() >= 60
-    {
+    let mut kept = most.saturating_sub(targets);
+    // Once the world's main render targets are live, don't hold > 256 MiB of
+    // unspent headroom hostage away from bindless/streaming textures unless
+    // explicitly configured via `VESPER_CARD_ROOM_FOR_TARGETS_MB`.
+    if !EXPLICIT.get().copied().unwrap_or(false) && targets >= (1200 << 20) && crate::frame::current() >= 60 {
         kept = kept.min(256 << 20);
     }
     kept
@@ -3132,12 +3070,6 @@ impl HostTexture {
         self.tiled.as_ref().map_or(self.bytes, crate::tiles::Tiled::given_bytes)
     }
 
-    /// Resting `D3D12_RESOURCE_STATES` for an aliased pool texture (`0` if not aliased).
-    #[inline]
-    pub(crate) fn alias_rest_state(&self) -> u32 {
-        self.alias.as_ref().map_or(0, |a| a.rest_state)
-    }
-
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
@@ -3160,37 +3092,6 @@ impl HostTexture {
             prefilled: Default::default(),
             flags,
             castable: &[],
-            alias: None,
-        }
-    }
-
-    /// A texture placed inside the Tier-2 transient RT aliasing pool
-    /// (`crate::alias_pool`): counted as 0 individual bytes because its Tier-2
-    /// `ID3D12Heap` is counted once in [`HOST_TEXTURES`].
-    pub(super) fn new_aliased(
-        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-        state: u32,
-        lease: crate::alias_pool::AliasLease,
-    ) -> HostTexture {
-        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
-        HostTexture {
-            texture,
-            state: std::sync::atomic::AtomicU32::new(state),
-            bytes: 0,
-            filled: false,
-            tiled: None,
-            base: 0,
-            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
-            grown: Default::default(),
-            holds: Default::default(),
-            ahead: crate::texture::ahead::fresh(),
-            prefill: Default::default(),
-            prefilled: Default::default(),
-            flags,
-            castable: &[],
-            alias: Some(lease),
         }
     }
 
@@ -3219,7 +3120,6 @@ impl HostTexture {
             prefilled: Default::default(),
             flags,
             castable: &[],
-            alias: None,
         }
     }
 }
@@ -3281,78 +3181,6 @@ pub(crate) fn is_resource(this: This) -> bool {
     let mut table = [0; size_of::<usize>()];
     crate::host::read_into(this.cast(), &mut table)
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
-}
-
-/// Whether `this` is a valid title texture placed inside the Tier-2 transient
-/// RT/DSV/UAV aliasing pool (`crate::alias_pool`). Materializes the host copy
-/// on first query for candidate GPU-written address-backed textures so the
-/// very first enhanced `LAYOUT_UNDEFINED` / `FLAG_DISCARD` barrier on a
-/// transient RT sees its alias lease immediately.
-#[cfg(windows)]
-pub(crate) fn is_aliased(this: This) -> bool {
-    if this.is_null() || !crate::alias_pool::on() || !is_resource(this) {
-        return false;
-    }
-    let r = resource(this);
-    if fills(&r.desc) || !matches!(r.backing, Backing::Address(_)) {
-        return false;
-    }
-    hosted(this, true).is_some_and(|(copy, _)| copy.alias.is_some())
-}
-
-/// Fast non-allocating check used by `ensure_states`: true if `this` already
-/// has a live `alias_pool` host copy (avoids lock/allocation on non-aliased batches).
-#[cfg(windows)]
-pub(crate) fn is_aliased_made(this: This) -> bool {
-    if this.is_null() || !crate::alias_pool::on() {
-        return false;
-    }
-    let r = resource(this);
-    if !r.host.has_made.load(std::sync::atomic::Ordering::Acquire) || fills(&r.desc) {
-        return false;
-    }
-    hosted(this, false).is_some_and(|(copy, _)| copy.alias.is_some())
-}
-
-/// Normalizes a console texture description and optional clear value into host
-/// PC D3D12 format/flags (shared by `alias_pool::try_place` and `host_texture_as`).
-#[cfg(windows)]
-fn normalize_host_desc(desc: &ResourceDesc, clear: *const c_void) -> (ResourceDesc, Option<[u32; 5]>) {
-    const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
-    const TARGET: u32 = 1;
-    const DEPTH: u32 = 2;
-    const UNORDERED: u32 = 4;
-    const DENY_SHADER_RESOURCE: u32 = 8;
-
-    let mut d = *desc;
-    d.layout = 0;
-    d.alignment = 0;
-    d.flags &= PC_FLAGS;
-    if d.flags & DEPTH != 0 {
-        d.flags &= !UNORDERED;
-    }
-    d.format = pc_format(d.format);
-    if d.flags & (TARGET | UNORDERED) != 0 {
-        d.format = target_format(d.format);
-    }
-    if d.flags & DENY_SHADER_RESOURCE == 0
-        && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
-    {
-        d.format = typeless;
-    }
-    if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
-        d.format = family(d.format);
-    }
-    let clear_value = (!clear.is_null()).then(|| {
-        // SAFETY: the title passes a whole clear value.
-        let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
-        value[0] = pc_format(value[0]);
-        if d.flags & (TARGET | UNORDERED) != 0 {
-            value[0] = target_format(value[0]);
-        }
-        value
-    });
-    (d, clear_value)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
