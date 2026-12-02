@@ -416,6 +416,7 @@ pub(crate) struct MeshEmu {
     pub(crate) max_vertices: u32,
     pub(crate) max_primitives: u32,
     pub(crate) vertex_stride_bytes: u32,
+    pub(crate) prim_stride_bytes: u32,
 }
 
 /// What a mesh pipeline with the amplification stage of `crate::indirect::launch`
@@ -1234,7 +1235,7 @@ fn graphics_depth_bounds_pipeline(
 /// none (the stream has the subobject either way, so that a pipeline loads
 /// from the library with the stream it was stored from).
 #[allow(clippy::too_many_arguments)]
-fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32)> {
+fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32, u32)> {
     let c = vesper_shader::Container::parse(container).ok()?;
     let dxil = c
         .part(vesper_shader::FourCC::DXIL)
@@ -1258,7 +1259,23 @@ fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32)> {
             rows = rows.max(reg + 1);
         }
     }
-    Some((max_v, max_p, rows * 16))
+    let mut prim_rows = 1u32;
+    if let Some(psg1) = c.part(vesper_shader::FourCC::PSG1)
+        && let (Some(pc), Some(pb)) = (psg1.data.get(0..4), psg1.data.get(4..8))
+    {
+        let p_count = u32::from_le_bytes(pc.try_into().unwrap()) as usize;
+        let p_base = u32::from_le_bytes(pb.try_into().unwrap()) as usize;
+        for i in 0..p_count {
+            let at = p_base + 32 * i;
+            if let Some(reg_b) = psg1.data.get(at + 20..at + 24) {
+                let reg = u32::from_le_bytes(reg_b.try_into().unwrap());
+                if reg != u32::MAX {
+                    prim_rows = prim_rows.max(reg + 1);
+                }
+            }
+        }
+    }
+    Some((max_v, max_p, rows * 16, prim_rows * 16))
 }
 
 fn make_emulated_mesh_pipeline(
@@ -1271,7 +1288,7 @@ fn make_emulated_mesh_pipeline(
     let g = g?;
     let ms_tr = &ms.translated()?.host;
     let vs_host = vesper_shader::emit::mesh_passthrough_vs(&ms.container).ok()?;
-    let (max_vertices, max_primitives, vertex_stride_bytes) = mesh_emu_meta(&ms.container)?;
+    let (max_vertices, max_primitives, vertex_stride_bytes, prim_stride_bytes) = mesh_emu_meta(&ms.container)?;
 
     // 1. Compute root signature & PSO for the emulated mesh shader (cs_6_6)
     let mut c_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1519,6 +1536,7 @@ fn make_emulated_mesh_pipeline(
             max_vertices,
             max_primitives,
             vertex_stride_bytes,
+            prim_stride_bytes,
         }),
     })
 }

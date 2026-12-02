@@ -176,7 +176,7 @@ fn build() -> [u8; 32] {
         hash.update(b"native16");
     }
     if vesper_shader::emit::host_mesh_emulate() {
-        hash.update(b"mesh_emu");
+        hash.update(b"mesh_emu_v2");
     }
     if !vesper_shader::emit::host_barycentrics() {
         hash.update(b"no_bary");

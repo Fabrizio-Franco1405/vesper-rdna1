@@ -13626,11 +13626,7 @@ impl<'a> Lower<'a> {
             };
             if mesh && host_mesh_emulate() {
                 let m = self.s.mesh.unwrap();
-                let c = self.cur;
                 let flat = self.mesh_thread();
-                let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
-                    unreachable!()
-                };
                 let (slot, per_group, rows) = if primitive {
                     let r = self
                         .s
@@ -13652,10 +13648,16 @@ impl<'a> Lower<'a> {
                         .unwrap_or(1);
                     (super::shader::SLOT_MESH_VERTS, m.max_vertices, r)
                 };
+                let k_pg = self.s.m.i32(per_group);
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, k_pg);
+                let bounds_at = self.begin_guarded(Some(in_bounds));
+                let c = self.cur;
+                let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
+                    unreachable!()
+                };
                 let el_ref = &elements(self, primitive)[id];
                 let row = el_ref.row.unwrap_or(0);
                 let ch = u32::from(el_ref.col + col);
-                let k_pg = self.s.m.i32(per_group);
                 let g_base = self.s.m.bin(c, Bin::Mul, gid, k_pg);
                 let idx = self.s.m.bin(c, Bin::Add, g_base, flat);
                 let stride_bytes = self.s.m.i32(rows * 16);
@@ -13676,6 +13678,7 @@ impl<'a> Lower<'a> {
                     140,
                     &[h, byte, iu, val_i32, iu, iu, iu, mask, align],
                 );
+                self.end_guarded(bounds_at, &[]);
                 continue;
             }
             let mut args = vec![

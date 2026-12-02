@@ -4495,7 +4495,9 @@ impl State {
             * u64::from(emu.max_vertices.max(1))
             * u64::from(emu.vertex_stride_bytes.max(16));
         let indices_bytes = u64::from(count) * u64::from(emu.max_primitives.max(1)) * 12;
-        let prims_bytes = u64::from(count) * u64::from(emu.max_primitives.max(1)) * 16;
+        let prims_bytes = u64::from(count)
+            * u64::from(emu.max_primitives.max(1))
+            * u64::from(emu.prim_stride_bytes.max(16));
         let Some(alloc) = crate::mesh_emu::alloc(verts_bytes, indices_bytes, prims_bytes) else {
             once!("emulated mesh dispatch dropped: ring buffer full or allocation too large");
             return;
@@ -4513,6 +4515,15 @@ impl State {
         self.host_root_params.clear(true);
 
         if let Some(t) = emu.compute_stage.shader.translated() {
+            let memory = if t.host.root_srvs.contains(&vesper_shader::emit::SLOT_MEMORY) {
+                let Some(ready) = self.memory_ready(list, t, false, crate::memory::Use::Reads) else {
+                    once!("emulated mesh shader dropped: no view heap for title memory");
+                    return;
+                };
+                Some(ready)
+            } else {
+                None
+            };
             if let Some((param, dwords)) = emu.compute_stage.user_data {
                 let mut room = [0u32; 64];
                 let mut more = Vec::new();
@@ -4542,6 +4553,30 @@ impl State {
                 }
             }
             for &(slot, param) in &emu.compute_stage.root_srvs {
+                if slot == vesper_shader::emit::SLOT_MEMORY {
+                    if let Some(m) = &memory {
+                        self.set_root_srv(list, true, param, m.directory);
+                    }
+                    continue;
+                }
+                if slot == vesper_shader::emit::SLOT_MEMORY_VAS {
+                    if let Some(vas) = memory.as_ref().and_then(|m| m.vas) {
+                        self.set_root_srv(list, true, param, vas);
+                    }
+                    continue;
+                }
+                if slot == vesper_shader::emit::SLOT_STRIDES {
+                    if let Some(gpu) = self.heap_buffers(list) {
+                        self.set_root_srv(list, true, param, gpu);
+                    }
+                    continue;
+                }
+                if slot == vesper_shader::emit::SLOT_TABLE_STRIDES {
+                    if let Some(gpu) = self.heap_strides(list) {
+                        self.set_root_srv(list, true, param, gpu);
+                    }
+                    continue;
+                }
                 if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
                     && let Some(gpu) = root_view(list, address, true)
                 {
@@ -4549,6 +4584,14 @@ impl State {
                 }
             }
             for &(slot, param) in &emu.compute_stage.root_uavs {
+                if slot == vesper_shader::emit::SLOT_FAULTS
+                    || slot == vesper_shader::emit::SLOT_AMD_EXT
+                {
+                    if let Some(m) = &memory {
+                        self.set_root_uav(list, true, param, m.faults);
+                    }
+                    continue;
+                }
                 if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
                     && let Some(gpu) = root_view(list, address, true)
                 {
