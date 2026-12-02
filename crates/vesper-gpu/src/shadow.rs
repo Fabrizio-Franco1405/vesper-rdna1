@@ -5689,6 +5689,12 @@ impl Shadow {
         };
         let start = self.start as usize;
         let (_plain_pin, had_uncommitted) = self.pin_plain_committed_check(from - start, to - from);
+        if card.plain.is_some() {
+            let now = crate::host::moment();
+            if self.used.load(Ordering::Relaxed) != now {
+                self.used.store(now, Ordering::Relaxed);
+            }
+        }
         let whole = (!known || had_uncommitted)
             && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         TITLE.with_borrow_mut(|title| {
@@ -5731,6 +5737,12 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         let _plain_pin = self.pin_plain_committed(from - start, to - from);
+        if self.card.as_ref().is_some_and(|c| c.plain.is_some()) {
+            let now = crate::host::moment();
+            if self.used.load(Ordering::Relaxed) != now {
+                self.used.store(now, Ordering::Relaxed);
+            }
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -5959,6 +5971,19 @@ impl Shadow {
         *before = make(card.size);
         if before.is_some() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+            // If this previously CPU-only buffer had its `Plain` mirror
+            // decommitted while idle and now receives its first-ever GPU write,
+            // re-seed `Plain` from title memory (which matches the GPU copy)
+            // before the shader executes so subsequent `land_card` diffs stay exact.
+            if let Some(plain) = card.plain.as_ref()
+                && plain.ever_decommitted.swap(false, Ordering::AcqRel)
+            {
+                let _pin = plain.access.read().unwrap_or_else(|e| e.into_inner());
+                let len = self.len as usize;
+                if plain.ensure_committed(0, len) {
+                    crate::host::copy_mapped(self.data, self.start as *const u8, len, false);
+                }
+            }
         }
         before.is_some()
     }
@@ -8477,9 +8502,9 @@ fn plain_decommit_on() -> bool {
 }
 
 /// Reclaims Host RAM from idle CPU-only `Plain` mirrors (`card.before.is_none()`,
-/// zero pending uploads, non-blocking exclusive `Plain.access.try_write()`).
+/// zero in-flight uploads, non-blocking exclusive `Plain.access.try_write()`).
 /// Safe to run asynchronously on `vesper-sweep`: GPU never maps `Plain`, and
-/// any future CPU refresh transparently re-commits and uploads whole pages.
+/// any future CPU refresh or first-ever GPU write transparently re-commits.
 pub(crate) fn decommit_idle_plain() {
     if !plain_decommit_on() {
         return;
@@ -8493,53 +8518,59 @@ pub(crate) fn decommit_idle_plain() {
         8_000
     };
 
-    let mut candidates: Vec<Arc<Shadow>> = Vec::new();
-    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    {
-        let map = buffers_read();
-        for entry in map.values() {
-            if let Some(s) = &entry.shadow
-                && s.card.as_ref().and_then(|c| c.plain.as_ref()).is_some_and(Plain::has_committed)
-                && seen.insert(Arc::as_ptr(s) as usize)
-            {
-                candidates.push(s.clone());
+    // Every carded buffer and loose window with `Plain` is registered in `CARDED`.
+    let candidates: Vec<Arc<Shadow>> = {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        carded.retain(|w| match w.upgrade() {
+            Some(s) => {
+                if s.card.as_ref().and_then(|c| c.plain.as_ref()).is_some_and(Plain::has_committed) {
+                    out.push(s);
+                }
+                true
             }
-        }
-    }
-    if let Ok(loose) = LOOSE.read() {
-        for s in loose.values() {
-            if s.card.as_ref().and_then(|c| c.plain.as_ref()).is_some_and(Plain::has_committed)
-                && seen.insert(Arc::as_ptr(s) as usize)
-            {
-                candidates.push(s.clone());
-            }
-        }
-    }
+            None => false,
+        });
+        out
+    };
 
+    let finished = crate::host::submissions().1;
     let mut freed_count = 0u64;
     let mut freed_bytes = 0u64;
+    let mut skip_idle = 0u64;
+    let mut skip_gpu = 0u64;
+    let mut skip_flight = 0u64;
+    let total_candidates = candidates.len() as u64;
     for s in candidates {
         if !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES) {
+            skip_idle += 1;
             continue;
         }
         let Some(card) = s.card.as_ref() else { continue };
         let Some(plain) = card.plain.as_ref() else { continue };
         if card.touched.load(Ordering::Acquire) {
+            skip_flight += 1;
             continue;
         }
         let Ok(_access) = plain.access.try_write() else {
+            skip_flight += 1;
             continue;
         };
         // Re-check all invariants non-blockingly while holding exclusive `plain.access`:
         // no concurrent `take`/`copy`/`send::take`/`card_merge` can run while held.
         let never_gpu_written = card.before.try_lock().is_ok_and(|b| b.is_none());
         if !never_gpu_written {
+            skip_gpu += 1;
             continue;
         }
         let clean_uploads = !card.touched.load(Ordering::Acquire)
             && card.dirty.try_lock().is_ok_and(|d| d.is_empty())
-            && card.sent.try_lock().is_ok_and(|st| st.0.is_empty());
+            && card.sent.try_lock().is_ok_and(|mut st| {
+                st.forget(finished);
+                st.0.is_empty()
+            });
         if !clean_uploads {
+            skip_flight += 1;
             continue;
         }
         let bytes = plain.decommit_exclusive();
@@ -8548,23 +8579,32 @@ pub(crate) fn decommit_idle_plain() {
             freed_bytes += bytes;
         }
     }
-    if freed_bytes > 0 {
-        static TOTAL_COUNT: AtomicU64 = AtomicU64::new(0);
-        static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
-        static LOGS: AtomicU64 = AtomicU64::new(0);
-        let total_n = TOTAL_COUNT.fetch_add(freed_count, Ordering::Relaxed) + freed_count;
-        let total_b = TOTAL_BYTES.fetch_add(freed_bytes, Ordering::Relaxed) + freed_bytes;
+    static SWEEPS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_COUNT: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+    static LOGS: AtomicU64 = AtomicU64::new(0);
+    let sweep_n = SWEEPS.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_n = TOTAL_COUNT.fetch_add(freed_count, Ordering::Relaxed) + freed_count;
+    let total_b = TOTAL_BYTES.fetch_add(freed_bytes, Ordering::Relaxed) + freed_bytes;
+    let should_log = if freed_bytes > 0 {
         let n = LOGS.fetch_add(1, Ordering::Relaxed) + 1;
-        if freed_bytes >= (16 << 20) || n == 1 || n.is_power_of_two() {
-            tracing::info!(
-                decommitted = freed_count,
-                freed_mib = freed_bytes >> 20,
-                total_decommitted = total_n,
-                total_freed_mib = total_b >> 20,
-                live_plain_mib = plain_committed_bytes() >> 20,
-                "decommitted idle CPU-only Plain buffer mirrors (VESPER_PLAIN_DECOMMIT)"
-            );
-        }
+        freed_bytes >= (16 << 20) || n == 1 || n.is_power_of_two()
+    } else {
+        total_candidates > 0 && (sweep_n == 16 || sweep_n == 64 || sweep_n == 180)
+    };
+    if should_log {
+        tracing::info!(
+            decommitted = freed_count,
+            freed_mib = freed_bytes >> 20,
+            total_decommitted = total_n,
+            total_freed_mib = total_b >> 20,
+            live_plain_mib = plain_committed_bytes() >> 20,
+            candidates = total_candidates,
+            skip_idle,
+            skip_gpu,
+            skip_flight,
+            "decommitted idle CPU-only Plain buffer mirrors (VESPER_PLAIN_DECOMMIT)"
+        );
     }
 }
 

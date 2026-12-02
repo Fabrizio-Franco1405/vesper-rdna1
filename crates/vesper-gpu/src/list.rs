@@ -356,7 +356,7 @@ fn idle_max() -> usize {
     // Keep at least one full frame of live lists (~256) under normal/pressured
     // play so `vesper-submit` never destroys and recreates prelude allocators
     // every frame (+4.5 ms prelude / +1.5 ms deferred churn when capped <= 192).
-    if crate::residency::critical_commit() || crate::residency::low_physical() {
+    if crate::residency::critical_commit() {
         cap.min(96)
     } else if crate::residency::pressured() {
         cap.min(256)

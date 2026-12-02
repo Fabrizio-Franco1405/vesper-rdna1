@@ -5809,7 +5809,7 @@ fn keep_shown() -> u8 {
         return if on { 2 } else { 0 };
     }
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("VESPER_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *KEEP.get_or_init(|| std::env::var("VESPER_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
 /// Slots that showed a texture and were written with a view of another,

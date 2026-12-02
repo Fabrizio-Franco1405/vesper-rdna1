@@ -25,11 +25,17 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Bytes of a texture block; pieces of more than half of one are not pooled
-/// (with blocks made ahead, [`ahead`]: of more than one). 16 MiB still pools
-/// 4K BC1 (10.7 MiB) / 2K BC7 (5.3 MiB) textures while cutting stranded
-/// fragmentation holes 4x vs 64 MiB and 2x vs 32 MiB.
+/// Bytes of a large texture block (`> SMALL_LIMIT` up to 16 MiB); pieces of
+/// more than half of one are not pooled (with blocks made ahead, [`ahead`]: of
+/// more than one). 16 MiB still pools 4K BC1 (10.7 MiB) / 2K BC7 (5.3 MiB)
+/// textures while cutting stranded fragmentation holes 4x vs 64 MiB and 2x vs 32 MiB.
 const BLOCK: u64 = 16 << 20;
+/// Bytes of a small texture block (`<= SMALL_LIMIT`): segregating persistent
+/// <= 256 KiB icons/LUTs/small-mips into 4 MiB blocks prevents a single 64 KiB
+/// texture from pinning an otherwise-empty 16 MiB streaming texture block.
+const SMALL_BLOCK: u64 = 4 << 20;
+/// Size-class cutoff routing <= 256 KiB textures into [`SMALL_TEXTURES`].
+const SMALL_LIMIT: u64 = 256 << 10;
 /// Bytes of a staging upload block (CPU memory): smaller blocks keep PC RAM
 /// footprint tight while still pooling textures up to 8 MiB.
 const STAGING_BLOCK: u64 = 16 << 20;
@@ -68,6 +74,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     if residency && let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if residency && let Ok(mut pool) = SMALL_TEXTURES.try_lock() {
+        pool.reclaim(tick, limit, true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = staging_spares(
             limit,
@@ -80,12 +89,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
 }
 
 /// Reclaims rested texture pieces (after their full 2.5 s safety rest) and
-/// excess empty 16 MiB texture blocks now (called from `resource::let_go_idle`
+/// excess empty texture blocks now (called from `resource::let_go_idle`
 /// before evaluating VRAM pressure).
 pub(crate) fn reclaim_textures_now() {
+    let tick = now();
+    let limit = SPARES.load(Ordering::Relaxed);
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        let limit = SPARES.load(Ordering::Relaxed);
-        pool.reclaim(now(), limit, true);
+        pool.reclaim(tick, limit, true);
+    }
+    if let Ok(mut pool) = SMALL_TEXTURES.try_lock() {
+        pool.reclaim(tick, limit, true);
     }
 }
 
@@ -453,6 +466,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, BLOCK, REST));
+static SMALL_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, SMALL_BLOCK, REST));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, STAGING_BLOCK, STAGING_REST));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -463,20 +477,26 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Allocatable free bytes inside live texture blocks (excludes both live held
-/// textures and resting pieces awaiting fence completion, so `resource::room`
+/// textures and resting pieces awaiting rest expiry, so `resource::room`
 /// and `let_go_idle` see true VRAM pressure).
 pub(crate) fn texture_room() -> u64 {
-    let pool = lock(&TEXTURES);
-    (pool.blocks() as u64 * BLOCK)
-        .saturating_sub(HELD.load(Ordering::Relaxed).saturating_add(pool.resting_bytes))
+    let (large_bytes, large_rest) = {
+        let pool = lock(&TEXTURES);
+        (pool.blocks() as u64 * BLOCK, pool.resting_bytes)
+    };
+    let (small_bytes, small_rest) = {
+        let pool = lock(&SMALL_TEXTURES);
+        (pool.blocks() as u64 * SMALL_BLOCK, pool.resting_bytes)
+    };
+    (large_bytes + small_bytes)
+        .saturating_sub(HELD.load(Ordering::Relaxed).saturating_add(large_rest + small_rest))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [
-        lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20),
-        lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20),
-    ]
+    let tex_mb = lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20)
+        + lock(&SMALL_TEXTURES).blocks() as u64 * (SMALL_BLOCK >> 20);
+    [tex_mb, lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -542,6 +562,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    small: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -579,7 +600,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            let pool = if gone.small { &SMALL_TEXTURES } else { &TEXTURES };
+            lock(pool).give(gone.piece, now());
         }
         left
     }
@@ -742,9 +764,9 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -785,13 +807,16 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let small = info.SizeInBytes <= SMALL_LIMIT;
+    let block_size = if small { SMALL_BLOCK } else { BLOCK };
+    let pool_ref = if small { &SMALL_TEXTURES } else { &TEXTURES };
     let ripe = Ripe::now();
     let tick = now();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) =
-        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), tick, tick, ripe, || {
+        lock(pool_ref).take_ripe(info.SizeInBytes, info.Alignment.max(1), tick, tick, ripe, || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block_size,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -817,15 +842,15 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block_size);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool_ref).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -841,7 +866,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool_ref).give(piece, now());
             None
         }
     }
@@ -1067,13 +1092,24 @@ mod tests {
         // SAFETY: a valid description.
         let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
-        let resting = || lock(&TEXTURES).resting.len();
-        let before = resting();
+        let resting_small = || lock(&SMALL_TEXTURES).resting.len();
+        let resting_large = || lock(&TEXTURES).resting.len();
+        let before_small = resting_small();
+        let before_large = resting_large();
         let other = t.clone();
         drop(t);
-        assert_eq!(resting(), before);
+        assert_eq!(resting_small(), before_small);
         drop(other);
-        assert_eq!(resting(), before + 1);
+        assert_eq!(resting_small(), before_small + 1, "256 KiB texture must route to SMALL_TEXTURES (4 MiB blocks)");
+        assert_eq!(resting_large(), before_large);
+
+        // A 512x512 RGBA8 (1 MiB > SMALL_LIMIT) texture must route to large TEXTURES (16 MiB blocks).
+        let large_desc = D3D12_RESOURCE_DESC { Width: 512, Height: 512, ..desc };
+        // SAFETY: a valid description.
+        if let Some(big) = unsafe { texture(&host.device, &large_desc, D3D12_RESOURCE_STATE_COMMON) } {
+            drop(big);
+            assert_eq!(resting_large(), before_large + 1, "1 MiB texture must route to large TEXTURES");
+        }
         // SAFETY: the piece's mapping, 4096 bytes of it ours.
         unsafe {
             let (piece, _, at, data) = staging(host, 4096).unwrap();

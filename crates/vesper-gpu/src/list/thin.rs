@@ -456,7 +456,7 @@ impl Recording {
 }
 
 fn backs_max() -> usize {
-    if crate::residency::critical_commit() || crate::residency::low_physical() {
+    if crate::residency::critical_commit() {
         48
     } else if crate::residency::pressured() {
         192
@@ -504,18 +504,6 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            // Return the unused `HostList` (command list + allocators) back to
-            // `list::IDLE` before parking the lightweight Rust `List` struct in
-            // `BACKS`, preventing up to 192+ duplicate D3D12 command allocators
-            // from being stranded in `BACKS` under memory pressure.
-            #[cfg(not(test))]
-            {
-                // SAFETY: uniquely owned closed backing `List`.
-                let host = unsafe { (*(inner.back as *mut List)).host.take() };
-                if let Some(host) = host {
-                    super::return_idle(host);
-                }
-            }
             let keep = {
                 let mut backs = held(&BACKS);
                 if backs.len() < backs_max() {
@@ -550,14 +538,7 @@ fn back_list(_kind: u32) -> This {
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
-        let list = unsafe { &mut *(back as *mut List) };
-        list.kind = kind;
-        if list.host.is_none()
-            && let Some(fresh) = super::fresh_list()
-        {
-            fresh.mark_pristine();
-            list.host = Some(fresh);
-        }
+        unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
     let list = super::boxed(kind, std::ptr::null(), false);
