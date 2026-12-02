@@ -2290,11 +2290,11 @@ struct Workers {
 }
 
 /// Waits awake until `there` says so, `VESPER_WORKER_SPIN` microseconds at
-/// most (30 us by default; `0` disables): asleep, a thread is woken in 50 us
-/// and more, dozens of times a frame.
+/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
+/// more, 95 times a frame.
 fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VESPER_WORKER_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30));
+    let most = *MOST.get_or_init(|| std::env::var("VESPER_WORKER_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
     if most == 0 {
         return;
     }

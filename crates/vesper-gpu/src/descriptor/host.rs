@@ -3889,6 +3889,107 @@ impl HostHeap {
         true
     }
 
+    /// Fast in-place title-slot mirroring for `View::Constant` under
+    /// `VESPER_PORT_CBV=1`: writes ONLY the raw-twin SRV directly into
+    /// `self.cpu(self.raw + index)`, skipping `CreateConstantBufferView`,
+    /// both unbatched `CopyDescriptorsSimple` calls, `shadow::find`, and
+    /// `note_buffer` when the slot wasn't previously a placed texture/buffer.
+    pub(crate) fn mirror_in_place_cbv(
+        &self,
+        index: u32,
+        handle: u64,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        size: u32,
+    ) -> bool {
+        if index >= self.count || (index as usize) >= self.twins.len() || self.sampler {
+            return false;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG {
+            return false;
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if quick_mirror()
+            && self
+                .quick
+                .get(index as usize)
+                .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+        {
+            return true;
+        }
+        let Some(host) = host() else { return false };
+        let offset = shadow.offset(address);
+        let width = shadow.width();
+        if offset >= width || !crate::port_cbv::raw_ok(offset) {
+            return false;
+        }
+        let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+        if bytes == 0 {
+            return false;
+        }
+        let held = self.made.lock(index);
+        if self.made.get(index).unwrap_or(0) == key {
+            self.quick_is(index, key);
+            return true;
+        }
+        let bit = 1u64 << (index % 64);
+        let word = index as usize / 64;
+        let in_spans = self
+            .spanned
+            .0
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0);
+        let in_buffers = self
+            .buffers
+            .0
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0);
+        let stale = if in_spans || in_buffers {
+            self.note_buffer(index, None, true)
+        } else {
+            if self.queued.may(index) {
+                self.queue_texture(index, false, true, crate::frame::current());
+            }
+            Vec::new()
+        };
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: offset / 4,
+                    NumElements: (bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let raw_slot = self.raw + index;
+        // SAFETY: live in-place shadow buffer and exclusive title raw-twin slot
+        // in our shader-visible view heap.
+        unsafe {
+            host.device
+                .CreateShaderResourceView(&shadow.buffer, Some(&raw), self.cpu(raw_slot));
+        }
+        self.clear_slot_null_kind(raw_slot);
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(raw_slot as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        self.keep_ref(index, Some(&shadow.buffer));
+        self.made.set(index, key);
+        self.quick_is(index, key);
+        drop(held);
+        if !stale.is_empty() {
+            self.unmake_stale(index, stale);
+        }
+        true
+    }
+
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
     /// a slot of this thread's in a heap the card does not see
     /// ([`staged`]), or the slot itself.

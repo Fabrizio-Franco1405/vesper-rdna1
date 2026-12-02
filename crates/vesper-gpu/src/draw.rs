@@ -4700,87 +4700,32 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let inplace_cbv = inplace_cbv_tables() && crate::port_cbv::in_place_on();
+        let direct_once = ready_once();
+        let has_half = !plan.half.is_empty();
+        let depth_tested = TESTED_DEPTH.get().0;
+        let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), depth_tested);
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let table_opt = match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::Table(table)) => Some(table),
-                _ => None,
-            };
-            let needs_snapshot = if group.has_cbv {
-                let can_direct = inplace_cbv
-                    && group.indexed.is_empty()
-                    && table_opt.is_some_and(|table| {
-                        let Some(heap) = self.heap_of(table) else {
-                            return false;
-                        };
-                        if heap.samplers() || (table - heap.start) % 32 != 0 {
-                            return false;
-                        }
-                        let Some(host) = heap.host() else {
-                            return false;
-                        };
-                        if host.is_sampler()
-                            || !host.has_raw_twins()
-                            || group.needs_snapshot(heap, host.count(), table)
-                        {
-                            return false;
-                        }
-                        group
-                            .entries
-                            .iter()
-                            .filter(|u| u.kind == ResourceType::Cbv)
-                            .all(|u| {
-                                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                                match crate::descriptor::view(handle) {
-                                    Some(View::Constant(address, size)) => {
-                                        in_place_cbv_shadow(address, size).is_some()
-                                    }
-                                    _ => true,
-                                }
-                            })
-                    });
-                !can_direct
-            } else {
-                table_opt.is_some_and(|table| {
-                    self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    })
-                })
-            };
-            if needs_snapshot || self.halves_shown(plan, slot, compute) {
-                fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
-            }
-        }
-        // The view shown in place of the title's at dword `at` of the table
-        // in root parameter `slot`, if the shader moves halves there and
-        // the title's view is a 16-bit float or signed buffer view.
-        let halved = |state: &Self, slot: u8, at: u32| -> Option<View> {
-            if !plan.half.contains(&(slot, at)) {
-                return None;
-            }
-            let Some(&Root::Table(table)) = state.roots_ref(compute).get(usize::from(slot)) else {
-                return None;
-            };
-            crate::descriptor::host::half_view(&crate::descriptor::view(table + u64::from(at) * 4)?)
-        };
-        let direct_once = ready_once();
-        let depth_tested = TESTED_DEPTH.get().0;
-        let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), depth_tested);
-        for group in &plan.groups {
-            let slot = group.slot;
-            if selected_slot(&fresh, slot) || group.entries.is_empty() {
-                continue;
-            }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                if group.has_cbv || (has_half && self.halves_shown(plan, slot, compute)) {
+                    fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                }
                 continue;
             };
-            let once = direct_once && !group.has_uav;
+            let Some(heap) = self.heap_of(table) else {
+                if group.has_cbv || (has_half && self.halves_shown(plan, slot, compute)) {
+                    fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                }
+                continue;
+            };
+            let Some(host) = heap.host() else {
+                continue;
+            };
+            let once = direct_once && !group.has_uav && !group.entries.is_empty() && !has_half;
             let cache_key = once
                 .then(|| {
-                    let heap = self.heap_of(table)?;
                     let mut h = RecordHash::default();
                     for u in &group.entries {
                         let at = table.checked_add(u64::from(u.table_offset_dwords) * 4)?;
@@ -4801,6 +4746,53 @@ impl State {
                 }
                 continue;
             }
+            let mut resolved_cbvs: [Option<(usize, std::sync::Arc<crate::shadow::Shadow>, u64, u32)>; 8] =
+                [const { None }; 8];
+            let mut resolved_len = 0usize;
+            let mut resolved_overflow: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, u64, u32)> =
+                Vec::new();
+            let needs_snapshot = if has_half && self.halves_shown(plan, slot, compute) {
+                true
+            } else if group.has_cbv {
+                let mut ok = inplace_cbv
+                    && group.indexed.is_empty()
+                    && !heap.samplers()
+                    && (table - heap.start) % 32 == 0
+                    && !host.is_sampler()
+                    && host.has_raw_twins()
+                    && !group.needs_snapshot(heap, host.count(), table);
+                if ok {
+                    for (e_idx, u) in group.entries.iter().enumerate() {
+                        if u.kind != ResourceType::Cbv {
+                            continue;
+                        }
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if let Some(View::Constant(address, size)) = crate::descriptor::view(handle) {
+                            if let Some(shadow) = in_place_cbv_shadow(address, size) {
+                                if resolved_len < resolved_cbvs.len() {
+                                    resolved_cbvs[resolved_len] = Some((e_idx, shadow, address, size));
+                                } else {
+                                    resolved_overflow.push((e_idx, shadow, address, size));
+                                }
+                                resolved_len += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                !ok
+            } else {
+                group.needs_snapshot(heap, host.count(), table)
+            };
+            if needs_snapshot {
+                fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+                continue;
+            }
+            if group.entries.is_empty() {
+                continue;
+            }
             let depth_before = if cache_key.is_some() && depth_tested != 0 {
                 let prev = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((prev.0, false));
@@ -4808,7 +4800,31 @@ impl State {
             } else {
                 false
             };
-            for u in &group.entries {
+            let mut cbv_pos = 0usize;
+            for (e_idx, u) in group.entries.iter().enumerate() {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let next_cbv = if cbv_pos < resolved_len {
+                    if cbv_pos < resolved_cbvs.len() {
+                        resolved_cbvs[cbv_pos].as_ref()
+                    } else {
+                        resolved_overflow.get(cbv_pos - resolved_cbvs.len())
+                    }
+                } else {
+                    None
+                };
+                if let Some((ci, shadow, address, size)) = next_cbv
+                    && *ci == e_idx
+                {
+                    cbv_pos += 1;
+                    if let Some(index) = heap.index(handle)
+                        && host.mirror_in_place_cbv(index, handle, shadow, *address, *size)
+                    {
+                        crate::port_cbv::in_place(*size);
+                        list.keep_shadow(shadow);
+                        host.slot_tabled(index);
+                        continue;
+                    }
+                }
                 self.table_entry(list, u, compute);
             }
             if let Some(key) = cache_key {
@@ -4830,7 +4846,18 @@ impl State {
                 }
             }
         }
-        let has_half = !plan.half.is_empty();
+        // The view shown in place of the title's at dword `at` of the table
+        // in root parameter `slot`, if the shader moves halves there and
+        // the title's view is a 16-bit float or signed buffer view.
+        let halved = |state: &Self, slot: u8, at: u32| -> Option<View> {
+            if !plan.half.contains(&(slot, at)) {
+                return None;
+            }
+            let Some(&Root::Table(table)) = state.roots_ref(compute).get(usize::from(slot)) else {
+                return None;
+            };
+            crate::descriptor::host::half_view(&crate::descriptor::view(table + u64::from(at) * 4)?)
+        };
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
