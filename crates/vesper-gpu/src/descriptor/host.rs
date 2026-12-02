@@ -1976,6 +1976,12 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 }
 
 impl HostHeap {
+    /// Whether this heap has a raw-twin descriptor half (`self.raw != 0`).
+    #[inline]
+    pub(crate) fn has_raw_twins(&self) -> bool {
+        self.raw != 0
+    }
+
     #[cfg(test)]
     pub(super) fn dynamic_count(&self) -> u32 {
         self.dynamic

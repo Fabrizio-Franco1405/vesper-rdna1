@@ -807,6 +807,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Direct in-place tables already mirrored & made readable in this list:
+    /// (table, slot, entry-contents hash) → epoch & readers.
+    direct_tables: std::collections::HashMap<(u64, u8, u64), DirectTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap id, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(u64, u32, u32)>,
@@ -851,6 +854,7 @@ impl State {
         }
         out.append(&mut self.dynamic);
         self.fresh_tables.clear();
+        self.direct_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -4658,6 +4662,16 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            if let View::Constant(address, size) = view {
+                if u.kind == ResourceType::Cbv && crate::port_cbv::in_place_on() {
+                    crate::port_cbv::in_place(size);
+                    if let Some(shadow) = in_place_cbv_shadow(address, size) {
+                        list.keep_shadow(&shadow);
+                    }
+                }
+                host.slot_tabled(index);
+                return;
+            }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -4669,41 +4683,73 @@ impl State {
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
-    /// constant buffer are made afresh for the draw in dynamic slots, with
-    /// the constant data copied to upload memory when the list is
-    /// submitted: the host wants constant buffers 256-byte aligned, the
-    /// console only 16. Returns those tables' new byte offsets by root
-    /// parameter; the other tables' slots are made from the title's.
+    /// constant buffer that must be copied to 256-byte-aligned scratch upload
+    /// memory are made afresh for the draw in dynamic slots. When
+    /// `VESPER_PORT_CBV=1` and `VESPER_INPLACE_CBV_TABLES=1`, tables whose
+    /// declared constant buffers all lie in-place (`shadow.in_place()` with
+    /// 16-byte raw alignment) and have no indexed/half-view overrides are
+    /// mirrored directly in the title's own host heap slots instead, avoiding
+    /// dynamic slab allocation and per-draw descriptor copying.
     ///
-    /// Within a list, the same table holding the same descriptors is made
-    /// once: its constant data is copied at submission either way, and the
-    /// big tables the world binds would otherwise take hundreds of slots per
-    /// draw, wrapping the dynamic slots onto lists not yet submitted.
-    ///
-    /// `half`: the table descriptors the shader moves sixteen bits a
-    /// channel as unsigned integers (`HostShader::half_views`). A table
-    /// with a 16-bit float or signed buffer view at one of them is made
-    /// afresh as well, with that view in the unsigned format of the same
-    /// layout (`descriptor::host::half_view`): the title's own slot keeps
-    /// the title's format for the shaders that read it as floats.
+    /// Returns the dynamic-snapshotted tables' new byte offsets by root
+    /// parameter; the other tables' slots are made in-place from the title's.
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let inplace_cbv = inplace_cbv_tables() && crate::port_cbv::in_place_on();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
+            let table_opt = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => Some(table),
+                _ => None,
+            };
+            let needs_snapshot = if group.has_cbv {
+                let can_direct = inplace_cbv
+                    && group.indexed.is_empty()
+                    && table_opt.is_some_and(|table| {
+                        let Some(heap) = self.heap_of(table) else {
+                            return false;
+                        };
+                        if heap.samplers() || (table - heap.start) % 32 != 0 {
+                            return false;
+                        }
+                        let Some(host) = heap.host() else {
+                            return false;
+                        };
+                        if host.is_sampler()
+                            || !host.has_raw_twins()
+                            || group.needs_snapshot(heap, host.count(), table)
+                        {
+                            return false;
+                        }
+                        group
+                            .entries
+                            .iter()
+                            .filter(|u| u.kind == ResourceType::Cbv)
+                            .all(|u| {
+                                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                                match crate::descriptor::view(handle) {
+                                    Some(View::Constant(address, size)) => {
+                                        in_place_cbv_shadow(address, size).is_some()
+                                    }
+                                    _ => true,
+                                }
+                            })
+                    });
+                !can_direct
+            } else {
+                table_opt.is_some_and(|table| {
+                    self.heap_of(table).is_some_and(|heap| {
                         heap.host()
                             .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+                    })
+                })
+            };
             if needs_snapshot || self.halves_shown(plan, slot, compute) {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -4720,10 +4766,68 @@ impl State {
             };
             crate::descriptor::host::half_view(&crate::descriptor::view(table + u64::from(at) * 4)?)
         };
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+        let direct_once = ready_once();
+        let depth_tested = TESTED_DEPTH.get().0;
+        let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), depth_tested);
+        for group in &plan.groups {
+            let slot = group.slot;
+            if selected_slot(&fresh, slot) || group.entries.is_empty() {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let once = direct_once && !group.has_uav;
+            let cache_key = once
+                .then(|| {
+                    let heap = self.heap_of(table)?;
+                    let mut h = RecordHash::default();
+                    for u in &group.entries {
+                        let at = table.checked_add(u64::from(u.table_offset_dwords) * 4)?;
+                        heap.index(at)?;
+                        // SAFETY: verified descriptor slot inside a live title heap.
+                        h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    }
+                    Some((table, slot, h.0))
+                })
+                .flatten();
+            if let Some(key) = cache_key
+                && let Some(known) = self.direct_tables.get(&key)
+                && known.epoch == list.epoch()
+                && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
+            {
+                if *depth && depth_tested != 0 {
+                    TESTED_DEPTH.set((depth_tested, true));
+                }
+                continue;
+            }
+            let depth_before = if cache_key.is_some() && depth_tested != 0 {
+                let prev = TESTED_DEPTH.get();
+                TESTED_DEPTH.set((prev.0, false));
+                prev.1
+            } else {
+                false
+            };
+            for u in &group.entries {
+                self.table_entry(list, u, compute);
+            }
+            if let Some(key) = cache_key {
+                let depth = if depth_tested != 0 {
+                    let d = TESTED_DEPTH.get().1;
+                    TESTED_DEPTH.set((depth_tested, depth_before || d));
+                    d
+                } else {
+                    false
+                };
+                let epoch = list.epoch();
+                let entry = self.direct_tables.entry(key).or_default();
+                if entry.epoch != epoch {
+                    entry.epoch = epoch;
+                    entry.ready.clear();
+                }
+                if entry.ready.len() < 16 {
+                    entry.ready.push((reader, depth));
+                }
             }
         }
         let has_half = !plan.half.is_empty();
@@ -5944,6 +6048,61 @@ struct FreshTable {
     /// tested depth target.
     epoch: u64,
     ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Direct in-place table ready cache entry for one list ([`State::tables`]).
+#[derive(Default)]
+struct DirectTable {
+    epoch: u64,
+    ready: Vec<((usize, usize, bool, usize), bool)>,
+}
+
+/// Whether descriptor tables whose declared constant buffers all lie in-place
+/// (`VESPER_PORT_CBV=1`) are mirrored directly in the title's host heap
+/// instead of being snapshotted into dynamic slots (`VESPER_INPLACE_CBV_TABLES`,
+/// on by default; `0` disables).
+fn inplace_cbv_tables() -> bool {
+    crate::toggled!("VESPER_INPLACE_CBV_TABLES")
+}
+
+/// Fast thread-local lookup of an in-place shadow suitable for a raw-twin CBV
+/// view at `(address, size)` — identical validation to `HostHeap::constant_raw_at`.
+fn in_place_cbv_shadow(address: u64, size: u32) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(u64, u64, std::sync::Weak<crate::shadow::Shadow>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let size_u64 = u64::from(size);
+    let end = address.saturating_add(size_u64.max(1));
+    let shadow = LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((s, e, weak)) = last.as_ref()
+            && address >= *s
+            && end <= *e
+            && let Some(found) = weak.upgrade()
+        {
+            return Some(found);
+        }
+        let found = crate::shadow::find(address, size_u64).filter(|s| s.in_place())?;
+        let (span_start, span_len) = found.span();
+        *last = Some((
+            span_start,
+            span_start.saturating_add(span_len),
+            std::sync::Arc::downgrade(&found),
+        ));
+        Some(found)
+    })?;
+    let offset = shadow.offset(address);
+    let width = shadow.width();
+    if offset >= width || !crate::port_cbv::raw_ok(offset) {
+        return None;
+    }
+    let padded = u64::from(size.min(65536).next_multiple_of(256));
+    let bytes = padded.min(width - offset) & !3;
+    if bytes == 0 {
+        return None;
+    }
+    Some(shadow)
 }
 
 /// Whether a table a list reads again, with nothing changed in the list

@@ -929,8 +929,8 @@ fn reset_found(found: &[usize]) {
 }
 
 /// Whether a submission's askings are made on several threads at once
-/// (`VESPER_ASK_SPREAD=1`; off by default): the same askings of the same
-/// ranges, all held by the asking thread meanwhile.
+/// (`VESPER_ASK_SPREAD=0` disables; on by default on >= 4 logical CPUs): the
+/// same askings of the same ranges, all held by the asking thread meanwhile.
 fn spread() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VESPER_ASK_SPREAD") {
@@ -938,7 +938,11 @@ fn spread() -> bool {
     }
     // Read here: askings on several threads.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VESPER_ASK_SPREAD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VESPER_ASK_SPREAD").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4),
+    })
 }
 
 /// `each(i)` for every `i` below `n`, on the threads kept for landing if

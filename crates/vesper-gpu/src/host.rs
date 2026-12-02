@@ -2944,6 +2944,12 @@ struct PreludeWork {
     touched: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
+// SAFETY: `D3D12_RESOURCE_BARRIER` entries hold borrowed pointers to COM
+// resources kept alive for the entire submission by `runs`, `syncs`, and
+// `uploads`; `PreludeWork` is read-only during parallel `record_prelude_work`.
+unsafe impl Send for PreludeWork {}
+unsafe impl Sync for PreludeWork {}
+
 impl PreludeWork {
     fn is_empty(&self) -> bool {
         self.barriers.is_empty() && self.syncs.is_empty() && self.uploads.is_empty()
@@ -2966,6 +2972,11 @@ impl PreludeWork {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Pre-merged write-watch `ask_once` ranges computed on the parallel
+    /// recording thread at [`HostList::close`] so `vesper-submit` skips
+    /// scanning `copies` and rebuilding `ByCopy<RefreshRanges>`.
+    ask_ranges: Vec<(usize, usize)>,
+    ask_ranges_ready: bool,
     /// Fast O(1) flag set whenever `Step::Placed` is pushed into `copies` so
     /// `forward_fill` and `placed_between` skip O(N) reverse scans on the >85%
     /// of lists that have no placed buffer copies.
@@ -3062,12 +3073,82 @@ impl Deferred {
         }
     }
 
+    /// Compacts `Step::Refresh` runs between ordering barriers (`Copy`,
+    /// `Placed`, `Run`, `GpuWrite`) into merged [`RefreshRanges`] spans and
+    /// populates `ask_ranges` for `vesper:ask_once`. Runs on parallel list
+    /// recording threads at [`HostList::close`] before submission.
+    fn compact_refreshes(&mut self) {
+        self.ask_ranges.clear();
+        self.ask_ranges_ready = true;
+        if self.copies.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(&mut self.copies);
+        let mut out: Vec<Step> = Vec::with_capacity(raw.len());
+        let mut seg_idx: ByCopy<usize> = ByCopy::default();
+        let mut seg_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)> = Vec::new();
+        let mut ask_spans: ByCopy<RefreshRanges> = ByCopy::default();
+        let flush_seg = |seg_idx: &mut ByCopy<usize>,
+                         seg_refreshes: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, RefreshRanges)>,
+                         out: &mut Vec<Step>| {
+            if seg_refreshes.is_empty() {
+                return;
+            }
+            for (shadow, ranges) in seg_refreshes.drain(..) {
+                for &(from, to) in ranges.spans() {
+                    if to > from {
+                        out.push(Step::Refresh(shadow.clone(), from, to - from));
+                    }
+                }
+            }
+            seg_idx.clear();
+        };
+        for step in raw {
+            match step {
+                Step::Refresh(shadow, address, len) => {
+                    if len == 0 {
+                        continue;
+                    }
+                    let end = address.saturating_add(len);
+                    let key = std::sync::Arc::as_ptr(&shadow) as usize;
+                    if shadow.asked_ahead() {
+                        ask_spans.entry(key).or_default().add(address, end);
+                    }
+                    match seg_idx.get(&key) {
+                        Some(&at) => seg_refreshes[at].1.add(address, end),
+                        None => {
+                            seg_idx.insert(key, seg_refreshes.len());
+                            seg_refreshes.push((shadow, RefreshRanges::One((address, end))));
+                        }
+                    }
+                }
+                step @ (Step::Copy(..) | Step::Placed(_) | Step::Run(_) | Step::GpuWrite(..)) => {
+                    flush_seg(&mut seg_idx, &mut seg_refreshes, &mut out);
+                    out.push(step);
+                }
+                other => {
+                    out.push(other);
+                }
+            }
+        }
+        flush_seg(&mut seg_idx, &mut seg_refreshes, &mut out);
+        self.copies = out;
+        if !ask_spans.is_empty() {
+            self.ask_ranges.reserve(ask_spans.len());
+            for r in ask_spans.values() {
+                self.ask_ranges.extend_from_slice(r.spans());
+            }
+        }
+    }
+
     /// Resets deferred state in place, retaining allocated heap capacities for
     /// `copies`, `kept`, `kept_shadows`, `kept_seen`, `bound`, `textures`, and scratch sets.
     fn clear(&mut self) {
         ALIVE[6].fetch_sub((self.uploads.len() + self.pooled_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.copies.clear();
+        self.ask_ranges.clear();
+        self.ask_ranges_ready = false;
         self.has_placed = false;
         self.uploads.clear();
         self.pooled_uploads.clear();
@@ -6783,18 +6864,26 @@ impl Host {
         // (`VESPER_ASK_ONCE`): per copy, the ranges a flush can refresh.
         if crate::watch::once() {
             let mut spans: ByCopy<RefreshRanges> = ByCopy::default();
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
             for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().add(*address, *address + *len);
+                let deferred = list.deferred();
+                if deferred.ask_ranges_ready {
+                    ranges.extend_from_slice(&deferred.ask_ranges);
+                } else {
+                    for step in &deferred.copies {
+                        if let Step::Refresh(shadow, address, len) = step
+                            && shadow.asked_ahead()
+                        {
+                            spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_default().add(*address, *address + *len);
+                        }
                     }
                 }
             }
-            let mut ranges = Vec::with_capacity(spans.len());
-            for r in spans.values() {
-                ranges.extend_from_slice(r.spans());
+            if !spans.is_empty() {
+                ranges.reserve(spans.len());
+                for r in spans.values() {
+                    ranges.extend_from_slice(r.spans());
+                }
             }
             drop(spans);
             #[cfg(feature = "diagnostics")]
@@ -6909,8 +6998,10 @@ impl Host {
             }
         } else {
             let (mut deferred_us, mut prelude_us) = (0u64, 0u64);
-            #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
-            for (_run, list) in runs.iter().enumerate() {
+            // Phase 1 (sequential): run deferred steps & collect prelude state
+            // transitions in strict submission order.
+            let mut non_empty: Vec<(usize, PreludeWork)> = Vec::new();
+            for (run_idx, list) in runs.iter().enumerate() {
                 let t0 = std::time::Instant::now();
                 let uploads = {
                     let _pix = telemetry::pix_scope(0xff_ff_aa_33, c"vesper:deferred");
@@ -6918,15 +7009,74 @@ impl Host {
                 };
                 let t1 = std::time::Instant::now();
                 deferred_us += (t1 - t0).as_micros() as u64;
-                {
-                    let _pix = telemetry::pix_scope(0xff_aa_66_ff, c"vesper:prelude");
-                    if let Some(prelude) = list.prelude(uploads) {
-                        #[cfg(feature = "diagnostics")]
-                        marks.push((lists.len(), crate::copystat::Timed::Prelude));
-                        lists.push(Some(prelude));
-                    }
+                let work = list.collect_prelude_work(uploads, false);
+                if !work.is_empty() {
+                    non_empty.push((run_idx, work));
                 }
                 prelude_us += t1.elapsed().as_micros() as u64;
+            }
+            // Phase 2: record non-empty prelude command lists in parallel when
+            // at least 2 distinct HostLists need preludes (each owns its own
+            // private ID3D12CommandAllocator + ID3D12GraphicsCommandList).
+            let t_rec = std::time::Instant::now();
+            let mut recorded_preludes: Vec<Option<ID3D12CommandList>> = vec![None; runs.len()];
+            {
+                let _pix = telemetry::pix_scope(0xff_aa_66_ff, c"vesper:prelude");
+                let distinct = non_empty.len() >= 2 && {
+                    let mut ptrs: Vec<usize> = non_empty
+                        .iter()
+                        .map(|(idx, _)| std::ptr::from_ref(runs[*idx]) as usize)
+                        .collect();
+                    ptrs.sort_unstable();
+                    ptrs.windows(2).all(|w| w[0] != w[1])
+                };
+                if distinct && wide_refresh() {
+                    #[derive(Clone, Copy)]
+                    struct PreludeRefs(*const *const HostList, *const (usize, PreludeWork), usize);
+                    // SAFETY: `runs` and `non_empty` outlive `wide_each`, each
+                    // worker accesses a unique `HostList` and disjoint `PreludeWork`.
+                    unsafe impl Send for PreludeRefs {}
+                    unsafe impl Sync for PreludeRefs {}
+                    struct SendCmd(Option<ID3D12CommandList>);
+                    // SAFETY: D3D12 command lists are free-threaded.
+                    unsafe impl Send for SendCmd {}
+                    let list_ptrs: Vec<*const HostList> =
+                        runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
+                    let refs = PreludeRefs(list_ptrs.as_ptr(), non_empty.as_ptr(), non_empty.len());
+                    let out: std::sync::Arc<Vec<std::sync::Mutex<SendCmd>>> = std::sync::Arc::new(
+                        (0..non_empty.len())
+                            .map(|_| std::sync::Mutex::new(SendCmd(None)))
+                            .collect(),
+                    );
+                    let slots = out.clone();
+                    crate::shadow::wide_each(non_empty.len(), move |k| {
+                        let refs = refs;
+                        debug_assert!(k < refs.2);
+                        // SAFETY: disjoint index `k` within `non_empty` and distinct `HostList`.
+                        let (run_idx, work) = unsafe { &*refs.1.add(k) };
+                        let list = unsafe { &**refs.0.add(*run_idx) };
+                        let cmd = list.record_prelude_work(work);
+                        slots[k].lock().unwrap_or_else(|e| e.into_inner()).0 = cmd;
+                    });
+                    drop(list_ptrs);
+                    for (k, (run_idx, _)) in non_empty.iter().enumerate() {
+                        recorded_preludes[*run_idx] = out[k].lock().unwrap_or_else(|e| e.into_inner()).0.take();
+                    }
+                } else {
+                    for (run_idx, work) in &non_empty {
+                        recorded_preludes[*run_idx] = runs[*run_idx].record_prelude_work(work);
+                    }
+                }
+            }
+            prelude_us += t_rec.elapsed().as_micros() as u64;
+            // Phase 3: assemble prelude + main command lists in exact run order.
+            #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+            for (_run, (list, prelude)) in runs.iter().zip(recorded_preludes).enumerate() {
+                if let Some(prelude) = prelude {
+                    #[cfg(feature = "diagnostics")]
+                    marks.push((lists.len(), crate::copystat::Timed::Prelude));
+                    lists.push(Some(prelude));
+                }
                 #[cfg(feature = "diagnostics")]
                 marks.push((
                     lists.len(),
@@ -7652,6 +7802,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.deferred().compact_refreshes();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8057,20 +8208,10 @@ impl HostList {
         }
     }
 
-    /// At submission: the list that moves each texture this list uses from
-    /// its real state to the one the list starts with; the textures' real
-    /// states become those the list ends with. For depth textures with a
-    /// colour twin it first copies the side the list uses as it finds it
-    /// from the other, if a list submitted earlier left it behind. For
-    /// title-written textures refreshed on this submission (`uploads`), it
-    /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, crate::texture::UploadPlan)>) -> Option<ID3D12CommandList> {
-        let work = self.collect_prelude_work(uploads, false);
-        self.record_prelude_work(&work)
-    }
-
-    /// Gathers texture state barriers, twin copies, and uploads for `self`
-    /// so independent runs in a submission can collapse into 1 prelude list.
+    /// At submission: gathers texture state barriers, twin copies, and uploads
+    /// for `self` so preludes can be recorded in parallel across distinct runs
+    /// (or collapsed into 1 prelude list when `VESPER_COLLAPSE_PRELUDES=1`).
+    /// Moves each texture's tracked real state to the state this list ends with.
     fn collect_prelude_work(
         &self,
         uploads: Vec<(crate::texture::PreludeUpload, crate::texture::UploadPlan)>,
