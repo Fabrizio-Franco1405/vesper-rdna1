@@ -42,9 +42,11 @@ const STAGING_KEPT: usize = 3;
 /// Milliseconds until a returned staging piece is reused (its command list
 /// already finished on the GPU before the piece was dropped).
 const STAGING_REST: u64 = 500;
-/// Submissions a returned texture piece waits after its COM refcount hits 0
-/// (the resource was already retired through `host::retire` + `bury_lag`).
-const TEXTURE_REST_SUBS: u64 = 2;
+/// Milliseconds until a returned texture piece is reused or its empty heap is
+/// released back to WDDM (at ~68 submissions/frame with up to 66 queued in
+/// `behind` + 21 in flight + async `ahead` uploads, 2.5 s guarantees no GPU
+/// reader or descriptor slot can still reference the piece or heap).
+const REST: u64 = 2500;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -62,11 +64,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
         limit = limit.min(1);
     }
     SPARES.store(limit, Ordering::Relaxed);
-    let sub_done = crate::host::submissions().1;
-    if residency && let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(sub_done, limit, true);
-    }
     let tick = now();
+    if residency && let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.reclaim(tick, limit, true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = staging_spares(
             limit,
@@ -78,12 +79,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     }
 }
 
-/// Reclaims rested texture pieces and excess empty 16 MiB texture blocks now
-/// (called from `resource::let_go_idle` before evaluating VRAM pressure).
+/// Reclaims rested texture pieces (after their full 2.5 s safety rest) and
+/// excess empty 16 MiB texture blocks now (called from `resource::let_go_idle`
+/// before evaluating VRAM pressure).
 pub(crate) fn reclaim_textures_now() {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         let limit = SPARES.load(Ordering::Relaxed);
-        pool.reclaim(crate::host::submissions().1, limit, true);
+        pool.reclaim(now(), limit, true);
     }
 }
 
@@ -105,10 +107,6 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
         _ => SPARE,
     }
 }
-
-/// Milliseconds until a piece given back is used again (test fixture constant).
-#[cfg(test)]
-const REST: u64 = 2500;
 
 fn now() -> u64 {
     crate::host::now_ms()
@@ -454,7 +452,7 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, BLOCK, TEXTURE_REST_SUBS));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, BLOCK, REST));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, STAGING_BLOCK, STAGING_REST));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -581,7 +579,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, crate::host::submissions().0);
+            lock(&TEXTURES).give(gone.piece, now());
         }
         left
     }
@@ -788,9 +786,10 @@ pub(crate) unsafe fn texture(
         return None;
     }
     let ripe = Ripe::now();
+    let tick = now();
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) =
-        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), ripe.finished, now(), ripe, || {
+        lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), tick, tick, ripe, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -842,7 +841,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, crate::host::submissions().0);
+            lock(&TEXTURES).give(piece, now());
             None
         }
     }
@@ -982,7 +981,7 @@ mod tests {
 
     #[test]
     fn fullest_fitting_packs_tightly_and_resting_bytes_exclude_unready_pieces() {
-        let mut pool: Pool<u64> = Pool::new(SPARE, BLOCK, TEXTURE_REST_SUBS);
+        let mut pool: Pool<u64> = Pool::new(SPARE, BLOCK, REST);
         let made = std::cell::Cell::new(0u64);
         let make = || {
             made.set(made.get() + 1);
@@ -990,22 +989,22 @@ mod tests {
         };
         let ripe = Ripe { started: 10, finished: 10, ahead: 1 };
         // Fill block 1 with two 4 MiB pieces (8 MiB free), plus block 2 as empty ripe spare (16 MiB free).
-        let (p1, b1, _) = pool.take_ripe(4 << 20, 65536, 10, 0, ripe, make).unwrap();
-        let (p2, b2, _) = pool.take_ripe(4 << 20, 65536, 10, 0, ripe, make).unwrap();
+        let (p1, b1, _) = pool.take_ripe(4 << 20, 65536, 100, 100, ripe, make).unwrap();
+        let (p2, b2, _) = pool.take_ripe(4 << 20, 65536, 100, 100, ripe, make).unwrap();
         assert_eq!(b1, 1);
         assert_eq!(b2, 1, "second piece must pack into partially filled block 1, not empty spare 2");
 
-        // Give p1 back at submission 10: must be counted in resting_bytes until submission 12 finishes.
-        pool.give(p1, 10);
+        // Give p1 back at t=100: must be counted in resting_bytes until t=100 + REST.
+        pool.give(p1, 100);
         assert_eq!(pool.resting_bytes, 4 << 20);
-        pool.reclaim(11, 1, false);
+        pool.reclaim(100 + REST - 1, 1, false);
         assert_eq!(pool.resting_bytes, 4 << 20);
-        pool.reclaim(12, 1, false);
+        pool.reclaim(100 + REST, 1, false);
         assert_eq!(pool.resting_bytes, 0);
 
-        // Give p2 back and reclaim past submission 12: block 1 becomes 100% empty and drops down to 1 spare.
-        pool.give(p2, 12);
-        pool.reclaim(14, 1, true);
+        // Give p2 back and reclaim past REST: block 1 becomes 100% empty and drops down to 1 spare.
+        pool.give(p2, 200);
+        pool.reclaim(200 + REST, 1, true);
         assert_eq!(pool.resting_bytes, 0);
         assert_eq!(pool.blocks(), 1);
     }
