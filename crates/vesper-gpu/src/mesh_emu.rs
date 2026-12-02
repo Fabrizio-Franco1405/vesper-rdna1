@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-const VERTS_BYTES: u64 = 16 * 1024 * 1024;
-const INDICES_BYTES: u64 = 4 * 1024 * 1024;
-const PRIMS_BYTES: u64 = 4 * 1024 * 1024;
+const VERTS_BYTES: u64 = 64 * 1024 * 1024;
+const INDICES_BYTES: u64 = 16 * 1024 * 1024;
+const PRIMS_BYTES: u64 = 16 * 1024 * 1024;
 const ALIGN: u64 = 256;
 
 struct Ring {

@@ -5689,35 +5689,48 @@ impl<'a> Lower<'a> {
         let _ = threads;
         if host_mesh_emulate() {
             let flat = self.mesh_thread();
-            let e = self.s.entry;
+            let t_count = self
+                .s
+                .threads
+                .map(|t| (t[0].saturating_mul(t[1]).saturating_mul(t[2])).max(1))
+                .unwrap_or(64);
+            let passes = mesh.max_primitives.div_ceil(t_count).max(1);
+            self.cur = self.s.entry;
             let p_lim = self.s.m.i32(mesh.max_primitives);
-            let in_bounds = self.s.m.cmp(e, pred::IULT, flat, p_lim);
-            self.cur = e;
-            let at = self.begin_guarded(Some(in_bounds));
-            let c = self.cur;
-            let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
-                unreachable!()
-            };
             let stride = self.s.m.i32(mesh.max_primitives);
-            let base = self.s.m.bin(c, Bin::Mul, gid, stride);
-            let pid = self.s.m.bin(c, Bin::Add, base, flat);
             let k12 = self.s.m.i32(12);
-            let byte = self.s.m.bin(c, Bin::Mul, pid, k12);
-            let h = self.s.mesh_emu_uav_handle(super::shader::SLOT_MESH_INDICES);
             let z = self.s.m.i32(0);
             let iu = self.s.m.undef(self.s.t.i32);
             let mask = self.s.m.i8(0b111);
             let align = self.s.m.i32(4);
             let void = self.s.t.void;
-            self.s.op(
-                c,
-                "rawBufferStore.i32",
-                Attr::NoUnwind,
-                void,
-                140,
-                &[h, byte, iu, z, z, z, iu, mask, align],
-            );
-            self.end_guarded(at, &[]);
+            let h = self.s.mesh_emu_uav_handle(super::shader::SLOT_MESH_INDICES);
+            let Val::I32(gid) = self.compute_id("groupId.i32", 94, 0) else {
+                unreachable!()
+            };
+            let base = self.s.m.bin(self.cur, Bin::Mul, gid, stride);
+            for step in 0..passes {
+                let lane = if step == 0 {
+                    flat
+                } else {
+                    let off = self.s.m.i32(step * t_count);
+                    self.s.m.bin(self.cur, Bin::Add, flat, off)
+                };
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, lane, p_lim);
+                let at = self.begin_guarded(Some(in_bounds));
+                let c = self.cur;
+                let pid = self.s.m.bin(c, Bin::Add, base, lane);
+                let byte = self.s.m.bin(c, Bin::Mul, pid, k12);
+                self.s.op(
+                    c,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[h, byte, iu, z, z, z, iu, mask, align],
+                );
+                self.end_guarded(at, &[]);
+            }
             return Ok(());
         }
         if super::mesh_alloc_counts_on()
