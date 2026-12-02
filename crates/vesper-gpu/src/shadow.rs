@@ -450,6 +450,9 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Backed by [`BY_ADDRESS_CARD_BYTES`] (`owned_by_address` / `by_address`)
+    /// rather than [`WINDOW_CARD_BYTES`].
+    by_address: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -646,7 +649,7 @@ static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
     let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
-    let win = WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(bvh);
+    let win = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
     let buf = CARD_BYTES[0].load(Ordering::Relaxed)
         + CARD_BYTES[1].load(Ordering::Relaxed)
         + win
@@ -723,6 +726,7 @@ pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
@@ -736,6 +740,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
     out
@@ -3621,11 +3626,14 @@ impl Drop for Shadow {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         let window = self.window;
+        let by_address = self.by_address;
         if self.mapped {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
-            if window {
+            if by_address {
+                BY_ADDRESS_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -4053,6 +4061,90 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    // Also sweep idle unreferenced exact-view copies (`shadow::exact`) so
+    // single-view `shared_buffer` allocations do not linger below `MANY`.
+    let gone_exact: Vec<Arc<Shadow>> = {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = &mut guard.1;
+        if map.is_empty() {
+            Vec::new()
+        } else {
+            let mut drop_keys = Vec::new();
+            for (&key, (s, _)) in map.iter() {
+                let used = s.used.load(Ordering::Relaxed);
+                if Arc::strong_count(s) == 1
+                    && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) == 1
+                {
+                    drop_keys.push(key);
+                }
+            }
+            drop_keys.into_iter().filter_map(|k| map.remove(&k).map(|(s, _)| s)).collect()
+        }
+    };
+    if !gone_exact.is_empty() {
+        crate::descriptor::host::bump_list_views_gen();
+        for shadow in gone_exact {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+    }
+}
+
+/// Immediately evicts unreferenced loose and exact-view shadow copies whose
+/// title-memory span overlaps any unmapped/freed interval in `ranges`
+/// (sorted, disjoint `[start, end)`), without waiting for the idle timeout.
+pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let gone_loose: Vec<Arc<Shadow>> = {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            Vec::new()
+        } else {
+            let mut keys = Vec::new();
+            for (&key, s) in map.iter() {
+                if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len))
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1
+                {
+                    keys.push(key);
+                }
+            }
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        }
+    };
+    let gone_exact: Vec<Arc<Shadow>> = {
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = &mut guard.1;
+        if map.is_empty() {
+            Vec::new()
+        } else {
+            let mut keys = Vec::new();
+            for (&key, (s, _)) in map.iter() {
+                if crate::watch::range_overlaps_sorted(ranges, s.start, s.start.saturating_add(s.len))
+                    && Arc::strong_count(s) == 1
+                    && crate::host::references(&s.buffer) == 1
+                {
+                    keys.push(key);
+                }
+            }
+            keys.into_iter().filter_map(|k| map.remove(&k).map(|(s, _)| s)).collect()
+        }
+    };
+    if !gone_loose.is_empty() {
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    }
+    if !gone_loose.is_empty() || !gone_exact.is_empty() {
+        crate::descriptor::host::bump_list_views_gen();
+        for shadow in gone_loose.into_iter().chain(gone_exact) {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            crate::host::retire(shadow);
+        }
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -4269,6 +4361,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            by_address: false,
             changes_only: Default::default(),
             mapped: false,
             place: None,
@@ -7482,12 +7575,12 @@ pub(crate) fn owned_by_address(len: u64, label: &str) -> Option<Arc<Shadow>> {
                 }
             };
             crate::host::name(&buffer, || label.to_owned());
-            WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             let start = data as u64;
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, data, gpu, start, len);
             shadow.window = true;
+            shadow.by_address = true;
             shadow.changes_only.store(true, Ordering::Relaxed);
             shadow.card = Some(Card {
                 staging,
@@ -7536,20 +7629,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VESPER_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VESPER_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+    let on_card = if room && BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len).or_else(|| {
-            USED.fetch_sub(len, Ordering::Relaxed);
+            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
             None
         })
     } else {
         if room {
-            USED.fetch_sub(len, Ordering::Relaxed);
+            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
         }
         None
     };
@@ -7564,21 +7656,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
                 Some(p) => (None, p.0),
                 None => {
                     let Some((staging, data)) = host.shared_buffer(len) else {
-                        USED.fetch_sub(len, Ordering::Relaxed);
+                        BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
                         return None;
                     };
                     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
                     (Some(staging), data)
                 }
             };
-            BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-            // (Counted down with the windows' on the card when it goes.)
-            WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, data, gpu, start, len);
             shadow.window = true;
+            shadow.by_address = true;
             shadow.changes_only.store(true, Ordering::Relaxed);
             shadow.card = Some(Card {
                 staging,

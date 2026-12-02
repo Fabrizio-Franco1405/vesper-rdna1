@@ -368,6 +368,7 @@ fn bench_status_lock() -> &'static Mutex<BenchStatus> {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn step_gameplay_detector_with_min(
     draws_total: u64,
     now: Instant,

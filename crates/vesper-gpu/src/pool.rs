@@ -47,7 +47,12 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
     let residency = crate::residency::on();
     let keep_textures = crate::host::keep_freed() && !(residency && host_pressure);
-    let limit = spares(memory, keep_textures);
+    let mut limit = spares(memory, keep_textures);
+    if residency && crate::residency::critical_commit() {
+        limit = 0;
+    } else if residency && host_pressure {
+        limit = limit.min(1);
+    }
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if residency && let Ok(mut pool) = TEXTURES.try_lock() {

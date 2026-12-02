@@ -3145,7 +3145,7 @@ impl HostHeap {
                 views.last_cbv_kept = ((0, 0), 0);
                 views.generation = generation;
                 views.last_sweep_frame = frame;
-            } else if frame.saturating_sub(views.last_sweep_frame) >= ListViews::IDLE_SWEEP_FRAMES {
+            } else if frame.saturating_sub(views.last_sweep_frame) >= ListViews::idle_sweep_frames() {
                 views.sweep_idle(frame);
             }
             let twins = self.twins.get(index as usize).is_some();
@@ -7543,6 +7543,16 @@ struct ListViews {
 impl ListViews {
     const SLOTS: u32 = 32768;
     const IDLE_SWEEP_FRAMES: u64 = 120;
+    const IDLE_SWEEP_FRAMES_PRESSURED: u64 = 16;
+
+    #[inline]
+    fn idle_sweep_frames() -> u64 {
+        if crate::residency::pressured() {
+            Self::IDLE_SWEEP_FRAMES_PRESSURED
+        } else {
+            Self::IDLE_SWEEP_FRAMES
+        }
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7578,15 +7588,16 @@ impl ListViews {
     }
 
     fn sweep_idle(&mut self, frame: u64) {
+        let idle_frames = Self::idle_sweep_frames();
         let any_idle = self
             .made
             .values()
-            .any(|v| frame.saturating_sub(v.last_frame) > Self::IDLE_SWEEP_FRAMES);
+            .any(|v| frame.saturating_sub(v.last_frame) > idle_frames);
         if any_idle {
             flush_batch_keep_on();
             let free = &mut self.free_slots;
             self.made.retain(|_, v| {
-                if frame.saturating_sub(v.last_frame) > Self::IDLE_SWEEP_FRAMES {
+                if frame.saturating_sub(v.last_frame) > idle_frames {
                     free.push(v.at);
                     false
                 } else {

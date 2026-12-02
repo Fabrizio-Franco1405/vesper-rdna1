@@ -2810,6 +2810,98 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Immediately evicts host texture copies whose backing title-memory address
+/// lies inside a freshly unmapped/freed interval in `ranges` (sorted, disjoint
+/// `[start, end)`), once confirmed uncommitted by `VirtualQuery` off-lock.
+#[cfg(windows)]
+pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ranges.is_empty() {
+        return;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VESPER_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+        return;
+    }
+    const MAX_UNMAPPED_PROBES: usize = 1024;
+    let mut probes: Vec<(usize, usize)> = Vec::new();
+    {
+        let all = walked();
+        for &at in all.iter() {
+            // SAFETY: `all` holds the walk lock; `Drop for Resource` removes `at` before freeing.
+            let r = unsafe { &*(at as *const Resource) };
+            let data = r.data() as usize;
+            if data == 0
+                || r.host.used.load(Relaxed) == 0
+                || !fills(&r.desc)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            if crate::watch::range_overlaps_sorted(ranges, data as u64, (data as u64).saturating_add(1)) {
+                probes.push((at, data));
+                if probes.len() >= MAX_UNMAPPED_PROBES {
+                    break;
+                }
+            }
+        }
+    }
+    if probes.is_empty() {
+        return;
+    }
+    let confirmed: Vec<(usize, usize)> = probes
+        .into_iter()
+        .filter(|&(_, data)| !crate::texture::committed(data as *const u8, 1))
+        .collect();
+    if confirmed.is_empty() {
+        return;
+    }
+    let budgeted = texture_budget_bytes().is_some_and(|b| b > 0);
+    let mut went = 0u64;
+    let mut bytes = 0u64;
+    let mut to_retire_budgeted: Vec<(std::sync::Arc<HostTexture>, RetiringTextureBytes)> = Vec::new();
+    let mut to_retire_plain: Vec<std::sync::Arc<HostTexture>> = Vec::new();
+    for chunk in confirmed.chunks(SWEEP_COMMIT_BATCH) {
+        to_retire_budgeted.clear();
+        to_retire_plain.clear();
+        {
+            let mut all = walked();
+            for &(at, data) in chunk {
+                if let Some(host) = try_evict_locked(&mut all, at, Some(data), 0, 0) {
+                    let backing = host.backing_bytes();
+                    KINDS[2].fetch_add(1, Relaxed);
+                    KINDS[3].fetch_add(backing, Relaxed);
+                    DEAD_GONE[0].fetch_add(1, Relaxed);
+                    DEAD_GONE[1].fetch_add(backing, Relaxed);
+                    went += 1;
+                    bytes += backing;
+                    if budgeted {
+                        RETIRING_TEXTURE_BYTES.fetch_add(backing, Relaxed);
+                        to_retire_budgeted.push((host, RetiringTextureBytes(backing)));
+                    } else {
+                        to_retire_plain.push(host);
+                    }
+                }
+            }
+        }
+        for item in to_retire_budgeted.drain(..) {
+            crate::host::retire(item);
+        }
+        for host in to_retire_plain.drain(..) {
+            crate::host::retire(host);
+        }
+    }
+    if went > 0 {
+        crate::descriptor::host::bump_list_views_gen();
+        crate::host::trail(|| {
+            format!(
+                "sweep(unmapped): {went} host copies of unmapped textures let go ({} KiB)",
+                bytes >> 10
+            )
+        });
+    }
+}
+
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
 /// longest one's.
 #[cfg(windows)]

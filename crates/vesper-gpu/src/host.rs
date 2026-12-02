@@ -678,6 +678,11 @@ fn sweep_now() {
     }
     crate::pool::room(host().and_then(|h| h.video_memory()), host_pressure);
     crate::pipeline::trim_library();
+    let unmapped = crate::watch::take_unmapped_ranges();
+    if !unmapped.is_empty() {
+        crate::shadow::evict_unmapped(&unmapped);
+        crate::resource::evict_unmapped(&unmapped);
+    }
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
