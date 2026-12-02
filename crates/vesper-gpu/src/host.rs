@@ -6755,7 +6755,6 @@ impl Host {
             }
         }
         sweep_async();
-        crate::shadow::decommit_idle_window_plains();
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;

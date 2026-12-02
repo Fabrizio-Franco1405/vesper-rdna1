@@ -5446,9 +5446,6 @@ impl State {
             && let Some(launch) = &p.launch
             && crate::indirect::launch::now()
         {
-            // Warm the unlaunched twin asynchronously on first actual draw of this
-            // mesh PSO so any later multi-record/count-buffer indirect call hits cache.
-            launch.warm_async();
             let offset = args.offset(arguments);
             if !offset.is_multiple_of(4) {
                 why("a mesh record not 4-byte aligned");

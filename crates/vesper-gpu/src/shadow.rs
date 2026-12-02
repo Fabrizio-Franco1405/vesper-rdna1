@@ -8401,8 +8401,8 @@ impl Plain {
     /// virtual address reservation intact so future writes re-commit seamlessly).
     ///
     /// # Safety
-    /// Caller must guarantee no concurrent thread is reading or writing `self.ptr`
-    /// (enforced by running on `vesper-submit` under `Host::submitted` + `merging.try_write()`).
+    /// Caller must guarantee no concurrent thread is reading or writing `self.ptr`.
+    #[cfg(test)]
     unsafe fn decommit_all(&self) -> u64 {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -8430,10 +8430,6 @@ impl Plain {
     #[inline]
     fn was_decommitted(&self) -> bool {
         self.ever_decommitted.load(Ordering::Acquire)
-    }
-
-    fn has_committed(&self) -> bool {
-        self.committed.iter().any(|w| w.load(Ordering::Relaxed) != 0)
     }
 }
 
@@ -8473,86 +8469,6 @@ impl Shadow {
                 }
             }
         }
-    }
-}
-
-/// Decommits sparse `Plain` CPU mirrors of idle static carded `LOOSE` windows
-/// (which shaders never write, 0.0 MB/f). Must only be called on `vesper-submit`
-/// under `Host::submitted` so no `front`/`send::take` worker is touching `Plain`;
-/// acquires `merging.try_write()` to exclude `vesper-land` as well.
-pub(crate) fn decommit_idle_window_plains() {
-    const INTERVAL_FRAMES: u64 = 60;
-    const IDLE_MS: u64 = 10_000;
-    const MAX_PER_PASS: usize = 32;
-    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
-    let frame = crate::frame::current();
-    let prev = LAST_FRAME.load(Ordering::Relaxed);
-    if frame < prev.saturating_add(INTERVAL_FRAMES) {
-        return;
-    }
-    LAST_FRAME.store(frame, Ordering::Relaxed);
-    let candidates: Vec<Arc<Shadow>> = {
-        let Ok(map) = LOOSE.try_read() else {
-            return;
-        };
-        let mut out = Vec::new();
-        for s in map.values() {
-            if !s.window {
-                continue;
-            }
-            let Some(card) = s.card.as_ref() else {
-                continue;
-            };
-            let Some(plain) = card.plain.as_ref() else {
-                continue;
-            };
-            if !plain.has_committed() {
-                continue;
-            }
-            let used = s.used.load(Ordering::Relaxed);
-            if !crate::host::long_ago(used, IDLE_MS, 30) {
-                continue;
-            }
-            out.push(Arc::clone(s));
-            if out.len() >= MAX_PER_PASS {
-                break;
-            }
-        }
-        out
-    };
-    let mut freed = 0u64;
-    let mut count = 0usize;
-    for s in candidates {
-        let Ok(_merging) = s.merging.try_write() else {
-            continue;
-        };
-        if s.has_pending.load(Ordering::Acquire) {
-            continue;
-        }
-        let Some(card) = s.card.as_ref() else {
-            continue;
-        };
-        let Some(plain) = card.plain.as_ref() else {
-            continue;
-        };
-        let clean = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty.is_empty() && sent.0.is_empty()
-        };
-        if !clean {
-            continue;
-        }
-        // SAFETY: called on `vesper-submit` under `Host::submitted` (no refresh/send
-        // worker active) while holding `s.merging.write()` (no land worker active).
-        let bytes = unsafe { plain.decommit_all() };
-        if bytes > 0 {
-            freed += bytes;
-            count += 1;
-        }
-    }
-    if count > 0 {
-        crate::host::trail(|| format!("plain: decommitted {count} idle static window mirrors ({} MiB)", freed >> 20));
     }
 }
 
