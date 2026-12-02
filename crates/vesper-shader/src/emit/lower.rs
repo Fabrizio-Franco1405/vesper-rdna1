@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, FMF_ARCP, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -2291,7 +2291,7 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            match self.root_memory(&src, off, guard, false, false) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -3917,7 +3917,14 @@ impl<'a> Lower<'a> {
     /// another block.
     /// shortcut: an access of several dwords is taken not to cross the end
     /// of a host copy (the builder's records lie on their size).
-    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+    fn root_memory(
+        &mut self,
+        src: &Source,
+        off: V,
+        guard: Option<V>,
+        store: bool,
+        uniform: bool,
+    ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3940,7 +3947,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store, false);
+        let (h, byte) = self.memory(sum, hi, guard, store, uniform);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -7300,7 +7307,7 @@ impl<'a> Lower<'a> {
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
+            let h = match self.root_memory(src, addr, None, false, true) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -9236,13 +9243,13 @@ impl<'a> Lower<'a> {
                                 {
                                     self.fast_rcp_collapsed += 1;
                                 }
-                                self.s.m.bin(c, Bin::SDiv, a, den)
+                                self.s.m.bin_fmf(c, Bin::SDiv, a, den, FMF_ARCP)
                             } else if let Some(&den) = self.rcp_sources.get(&a) {
                                 #[cfg(test)]
                                 {
                                     self.fast_rcp_collapsed += 1;
                                 }
-                                self.s.m.bin(c, Bin::SDiv, bb, den)
+                                self.s.m.bin_fmf(c, Bin::SDiv, bb, den, FMF_ARCP)
                             } else {
                                 self.s.m.bin(c, Bin::Mul, a, bb)
                             }
@@ -9483,7 +9490,11 @@ impl<'a> Lower<'a> {
                         .is_some_and(|val| self.div_scale_vals.contains(&val)),
                     _ => false,
                 };
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if super::fast_rcp_on() && !from_div_scale {
+                    self.s.m.bin_fmf(c, Bin::SDiv, one, a, FMF_ARCP)
+                } else {
+                    self.s.m.bin(c, Bin::SDiv, one, a)
+                };
                 if super::fast_rcp_on() && !from_div_scale && !v.clamp && v.omod == 0 {
                     self.rcp_sources.insert(r, a);
                 }
@@ -12893,7 +12904,7 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some(), false) {
                 off = byte;
             }
         }

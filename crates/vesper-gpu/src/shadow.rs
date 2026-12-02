@@ -8605,13 +8605,13 @@ pub(crate) fn decommit_idle_plain() {
     if !plain_decommit_on() {
         return;
     }
-    const IDLE_FRAMES: u64 = 30;
+    const IDLE_FRAMES: u64 = 15;
     let idle_ms = if crate::residency::low_physical() || crate::residency::critical_commit() {
-        6_000
+        2_000
     } else if crate::residency::pressured() {
-        10_000
+        3_000
     } else {
-        15_000
+        10_000
     };
 
     // Every carded buffer and loose window with `Plain` is registered in `CARDED`.

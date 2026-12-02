@@ -124,7 +124,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Bin(u8, V, V),
+    Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
@@ -1925,7 +1925,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, inst.fmf, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
@@ -4997,5 +4997,40 @@ mod tests {
             "constant Bfrev call must be eliminated"
         );
         k.m.write();
+    }
+
+    #[test]
+    fn reuse_keeps_strict_fdiv_distinct_from_fdiv_arcp() {
+        let mut k = kit();
+        let f32t = k.m.float();
+        let i32t = k.m.int(32);
+        let k0 = k.m.i32(0);
+        let k1 = k.m.i32(1);
+        let raw_a = k.m.call(k.b, k.reads, vec![k0]);
+        let raw_b = k.m.call(k.b, k.reads, vec![k1]);
+        let a = k.m.cast(k.b, Cast::Bitcast, raw_a, f32t);
+        let b = k.m.cast(k.b, Cast::Bitcast, raw_b, f32t);
+
+        let strict1 = k.m.bin(k.b, Bin::SDiv, a, b);
+        let arcp1 = k.m.bin_fmf(k.b, Bin::SDiv, a, b, crate::emit::bitcode::FMF_ARCP);
+        let strict2 = k.m.bin(k.b, Bin::SDiv, a, b);
+        let arcp2 = k.m.bin_fmf(k.b, Bin::SDiv, a, b, crate::emit::bitcode::FMF_ARCP);
+
+        let s1 = k.m.cast(k.b, Cast::Bitcast, strict1, i32t);
+        let a1 = k.m.cast(k.b, Cast::Bitcast, arcp1, i32t);
+        let s2 = k.m.cast(k.b, Cast::Bitcast, strict2, i32t);
+        let a2 = k.m.cast(k.b, Cast::Bitcast, arcp2, i32t);
+        k.m.call(k.b, k.writes, vec![s1, a1]);
+        k.m.call(k.b, k.writes, vec![s2, a2]);
+        k.m.terminate(k.b, Term::Ret);
+
+        k.m.optimise(REUSE | DEAD);
+        let st = stores(&k.m, k.b);
+        // Same-FMF duplicates coalesce, while strict vs `arcp` stay distinct.
+        assert_eq!(st[0][0], st[1][0], "identical strict fdiv must reuse");
+        assert_eq!(st[0][1], st[1][1], "identical fdiv arcp must reuse");
+        assert_ne!(st[0][0], st[0][1], "strict fdiv and fdiv arcp must never alias in GVN");
+        let bytes = k.m.write();
+        assert!(!bytes.is_empty());
     }
 }
