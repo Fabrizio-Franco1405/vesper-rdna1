@@ -1278,6 +1278,22 @@ fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32, u32)> {
     Some((max_v, max_p, rows * 16, prim_rows * 16))
 }
 
+fn emu_fail(step: &'static str, detail: &str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let key = format!("{step}:{detail}");
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&key) && seen.len() < 64 {
+        seen.push(key);
+        let names = shaders
+            .iter()
+            .map(|s| format!("{} {}", s.stage, s.hash))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        tracing::warn!("mesh-emu pipeline failed at {step}: {detail} ({names})");
+    }
+    None
+}
+
 fn make_emulated_mesh_pipeline(
     ms: &Arc<Shader>,
     ps: Option<&Arc<Shader>>,
@@ -1287,8 +1303,8 @@ fn make_emulated_mesh_pipeline(
     let host = host()?;
     let g = g?;
     let ms_tr = &ms.translated()?.host;
-    let vs_host = vesper_shader::emit::mesh_passthrough_vs(&ms.container).ok()?;
-    let (max_vertices, max_primitives, vertex_stride_bytes, prim_stride_bytes) = mesh_emu_meta(&ms.container)?;
+    let vs_host = match vesper_shader::emit::mesh_passthrough_vs(&ms.container) { Ok(v) => v, Err(e) => return emu_fail("passthrough_vs", &e.to_string(), shaders) };
+    let Some((max_vertices, max_primitives, vertex_stride_bytes, prim_stride_bytes)) = mesh_emu_meta(&ms.container) else { return emu_fail("mesh_emu_meta", "missing metadata", shaders); };
 
     // 1. Compute root signature & PSO for the emulated mesh shader (cs_6_6)
     let mut c_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1432,7 +1448,7 @@ fn make_emulated_mesh_pipeline(
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
     }
-    let (compute_root, _) = root_signature(&host.device, &c_params, &c_samplers, true).ok()?;
+    let (compute_root, _) = match root_signature(&host.device, &c_params, &c_samplers, true) { Ok(r) => r, Err(e) => return emu_fail("compute_root", &e.to_string(), shaders) };
     let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(compute_root.clone())),
         CS: D3D12_SHADER_BYTECODE {
@@ -1443,7 +1459,7 @@ fn make_emulated_mesh_pipeline(
     };
     // SAFETY: `compute_root` and `ms_tr.dxil` remain valid for the duration of the call.
     let compute_pso: ID3D12PipelineState =
-        unsafe { host.device.CreateComputePipelineState(&cs_desc) }.ok()?;
+        match unsafe { host.device.CreateComputePipelineState(&cs_desc) } { Ok(p) => p, Err(e) => return emu_fail("CreateComputePipelineState", &e.to_string(), shaders) };
 
     // 2. Graphics root signature & PSO (passthrough VS + original PS)
     let mut g_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1573,7 +1589,7 @@ fn make_emulated_mesh_pipeline(
         }
         g_stages.push(p_stage);
     }
-    let (graphics_root, _) = root_signature(&host.device, &g_params, &g_samplers, false).ok()?;
+    let (graphics_root, _) = match root_signature(&host.device, &g_params, &g_samplers, false) { Ok(r) => r, Err(e) => return emu_fail("graphics_root", &e.to_string(), shaders) };
     let ms_state = MeshState::of(g);
     let mut rtv_formats = [DXGI_FORMAT::default(); 8];
     let n_rt = (ms_state.targets.NumRenderTargets as usize).min(8);
@@ -1598,7 +1614,7 @@ fn make_emulated_mesh_pipeline(
     };
     // SAFETY: `graphics_root`, `vs_host.dxil`, and `ps_code` remain valid for the duration of the call.
     let graphics_pso: ID3D12PipelineState =
-        unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) }.ok()?;
+        match unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) } { Ok(p) => p, Err(e) => return emu_fail("CreateGraphicsPipelineState", &e.to_string(), shaders) };
     let name = shaders
         .iter()
         .map(|s| format!("{} {}", s.stage, s.hash))

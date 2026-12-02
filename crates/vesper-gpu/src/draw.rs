@@ -4743,6 +4743,439 @@ impl State {
         DRAWN.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn dispatch_mesh_emulated_indirect(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::MeshEmu,
+        (stride, max): (u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        if std::env::var_os("VESPER_MESH_EMU_DRAW").is_none()
+            || std::env::var_os("VESPER_MESH_EMU_INDIRECT").is_some_and(|v| v == "0")
+            || mesh_test() == 1
+            || !mesh_kept(self.pipeline)
+        {
+            return false;
+        }
+        if stride < 12 || !stride.is_multiple_of(4) || !arguments.is_multiple_of(4) {
+            return false;
+        }
+        let len = u64::from(stride) * u64::from(max.max(1));
+        let Some(args) = crate::shadow::find_any(arguments, len) else {
+            return false;
+        };
+        let counter = match count {
+            Some(at) if at.is_multiple_of(4) => crate::shadow::find_any(at, 4).map(|s| (s, at)),
+            Some(_) => return false,
+            None => None,
+        };
+        let Some(prep) = crate::mesh_emu::indirect_prep() else {
+            return false;
+        };
+        let Some(dispatch_sig) = host_signature(2, 12) else {
+            return false;
+        };
+        let Some(indexed_sig) = host_signature(1, 20) else {
+            return false;
+        };
+
+        static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let max_cap = *CAP.get_or_init(|| {
+            std::env::var("VESPER_MESH_EMU_INDIRECT_CAP")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1024)
+                .clamp(1, 65_535)
+        });
+        static MAX_RECS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let max_recs = *MAX_RECS.get_or_init(|| {
+            std::env::var("VESPER_MESH_EMU_INDIRECT_RECORDS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(16)
+                .max(1)
+        });
+
+        let v_per = u64::from(emu.max_vertices.max(1)) * u64::from(emu.vertex_stride_bytes.max(16));
+        let i_per = u64::from(emu.max_primitives.max(1)) * 12;
+        let p_per = u64::from(emu.max_primitives.max(1)) * u64::from(emu.prim_stride_bytes.max(16));
+        let cap = u64::from(max_cap)
+            .min((32 * 1024 * 1024) / v_per.max(1))
+            .min((8 * 1024 * 1024) / i_per.max(1))
+            .min((8 * 1024 * 1024) / p_per.max(1))
+            .clamp(1, 65_535) as u32;
+        let verts_bytes = u64::from(cap) * v_per;
+        let indices_bytes = u64::from(cap) * i_per;
+        let prims_bytes = u64::from(cap) * p_per;
+
+        self.flush_indirect(list);
+        self.dispatch_runs_close();
+        args.refresh(list, arguments, len);
+        list.keep(&args.buffer);
+        if let Some((s, at)) = &counter {
+            s.refresh(list, *at, 4);
+            list.keep(&s.buffer);
+        }
+
+        if self.heaps[0] == 0
+            && (!emu.compute_stage.root_uavs.is_empty() || !emu.compute_stage.root_srvs.is_empty())
+            && let Some(heap) = crate::descriptor::lent_heap()
+        {
+            self.heaps[0] = heap;
+        }
+        if !self.prepare_with_pso(list, p, false, true, &p.pso) {
+            return false;
+        }
+
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER, ID3D12Resource,
+        };
+
+        let l = list.list.raw_state();
+        // Ensure prior GPU culling writes to `args` / `counter` are visible.
+        let uav_sync = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        }];
+        unsafe { l.ResourceBarrier(&uav_sync) };
+
+        let records = max.max(1).min(max_recs);
+        if max > max_recs {
+            once!(max, "emulated indirect mesh draw truncated to VESPER_MESH_EMU_INDIRECT_RECORDS");
+        }
+        let base_args_gpu = args.gpu(arguments);
+        let (cnt_base, cnt_off, has_count) = match &counter {
+            Some((s, at)) => {
+                let g = s.gpu(*at);
+                let b = g & !255;
+                (b, (g - b) as u32, 1u32)
+            }
+            None => (base_args_gpu & !255, 0u32, 0u32),
+        };
+
+        let mut any_ran = false;
+        for rec in 0..records {
+            let Some(alloc) = crate::mesh_emu::alloc(verts_bytes, indices_bytes, prims_bytes) else {
+                once!("emulated indirect mesh dropped: ring buffer full or allocation too large");
+                break;
+            };
+            let rec_gpu = base_args_gpu + u64::from(rec) * u64::from(stride);
+            let args_base = rec_gpu & !255;
+            let src_off = (rec_gpu - args_base) as u32;
+            let prep_consts = [src_off, cnt_off, has_count, rec, cap, emu.max_primitives.max(1)];
+
+            // 1. Translate and clamp DispatchMesh args -> Dispatch + DrawIndexedInstanced args.
+            unsafe {
+                l.SetComputeRootSignature(&prep.root);
+                l.SetPipelineState(&prep.pso);
+                l.SetComputeRoot32BitConstants(
+                    0,
+                    prep_consts.len() as u32,
+                    prep_consts.as_ptr().cast(),
+                    0,
+                );
+                l.SetComputeRootShaderResourceView(1, args_base);
+                l.SetComputeRootShaderResourceView(2, cnt_base);
+                l.SetComputeRootUnorderedAccessView(3, alloc.indirect_va);
+                l.Dispatch(1, 1, 1);
+            }
+            let ind_to_arg = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(alloc.indirect_res.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    }),
+                },
+            }];
+            unsafe { l.ResourceBarrier(&ind_to_arg) };
+
+            // 2. Bind emulated mesh compute shader and launch indirectly.
+            unsafe {
+                l.SetComputeRootSignature(&emu.compute_root);
+                l.SetPipelineState(&emu.compute_pso);
+            }
+            self.host_roots[1] = emu.compute_root.as_raw() as usize;
+            self.host_pipeline = emu.compute_pso.as_raw() as usize;
+            self.host_root_params.clear(true);
+
+            let mut compute_ok = true;
+            if let Some(t) = emu.compute_stage.shader.translated() {
+                let memory = if t.host.root_srvs.contains(&vesper_shader::emit::SLOT_MEMORY) {
+                    match self.memory_ready(list, t, false, crate::memory::Use::Reads) {
+                        Some(ready) => Some(ready),
+                        None => {
+                            compute_ok = false;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if compute_ok {
+                    if let Some((param, dwords)) = emu.compute_stage.user_data {
+                        let mut room = [0u32; 64];
+                        let mut more = Vec::new();
+                        let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                            Some(v) => v,
+                            None => {
+                                more.resize(dwords as usize, 0);
+                                &mut more
+                            }
+                        };
+                        for u in &t.host.user_data {
+                            if let RootType::Other(kind) = u.root {
+                                values[u.index as usize] =
+                                    self.host_word(false, kind, u.slot, u.dword, None);
+                            } else {
+                                values[u.index as usize] =
+                                    self.user_value(false, u.slot, u.root, u.dword);
+                            }
+                        }
+                        self.set_root_constants(list, true, param, values, 0);
+                    }
+                    for &(slot, param) in &emu.compute_stage.root_cbvs {
+                        if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
+                            && let Some(gpu) = root_view(list, address, false)
+                        {
+                            self.set_root_cbv(list, true, param, gpu);
+                        }
+                    }
+                    let tabled = crate::pipeline::host::bounded_root_srvs();
+                    for &(slot, param) in &emu.compute_stage.root_srvs {
+                        if slot == vesper_shader::emit::SLOT_MEMORY {
+                            if let Some(m) = &memory {
+                                self.set_root_srv(list, true, param, m.directory);
+                            }
+                            continue;
+                        }
+                        if slot == vesper_shader::emit::SLOT_MEMORY_VAS {
+                            if let Some(vas) = memory.as_ref().and_then(|m| m.vas) {
+                                self.set_root_srv(list, true, param, vas);
+                            }
+                            continue;
+                        }
+                        if slot == vesper_shader::emit::SLOT_STRIDES {
+                            if let Some(gpu) = self.heap_buffers(list) {
+                                self.set_root_srv(list, true, param, gpu);
+                            }
+                            continue;
+                        }
+                        if slot == vesper_shader::emit::SLOT_TABLE_STRIDES {
+                            if let Some(gpu) = self.heap_strides(list) {
+                                self.set_root_srv(list, true, param, gpu);
+                            }
+                            continue;
+                        }
+                        let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
+                        else {
+                            if tabled && !self.root_srv_table(list, None, param, true, false) {
+                                compute_ok = false;
+                                break;
+                            }
+                            continue;
+                        };
+                        let biased = t.host.user_data.iter().any(|u| {
+                            u.slot == slot
+                                && u.root == RootType::Other(vesper_shader::emit::USER_VIEW_BIAS)
+                        });
+                        if tabled {
+                            if !self.root_srv_table(list, Some(address), param, true, biased) {
+                                compute_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(mut gpu) = root_view(list, address, true) {
+                            if biased {
+                                gpu -= u64::from(self.host_word(
+                                    false,
+                                    vesper_shader::emit::USER_VIEW_BIAS,
+                                    slot,
+                                    0,
+                                    None,
+                                ));
+                            }
+                            self.set_root_srv(list, true, param, gpu);
+                        }
+                    }
+                    if compute_ok {
+                        for &(slot, param) in &emu.compute_stage.root_uavs {
+                            if slot == vesper_shader::emit::SLOT_FAULTS
+                                || slot == vesper_shader::emit::SLOT_AMD_EXT
+                            {
+                                let va = memory.as_ref().map_or(alloc.prims_va, |m| m.faults);
+                                self.set_root_uav(list, true, param, va);
+                                continue;
+                            }
+                            let address = match self.roots_ref(false).get(usize::from(slot)) {
+                                Some(&Root::View(address)) => Some(address),
+                                _ => None,
+                            };
+                            let uav_writes = t.host.written_root_uavs().contains(&slot);
+                            if !self.root_uav(list, address, param, true, uav_writes) {
+                                compute_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !compute_ok {
+                let ind_back = [D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(alloc.indirect_res)),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        }),
+                    },
+                }];
+                unsafe { l.ResourceBarrier(&ind_back) };
+                break;
+            }
+            if let Some(param) = emu.uav_verts_param {
+                self.set_root_uav(list, true, param, alloc.verts_va);
+            }
+            if let Some(param) = emu.uav_indices_param {
+                self.set_root_uav(list, true, param, alloc.indices_va);
+            }
+            if let Some(param) = emu.uav_prims_param {
+                self.set_root_uav(list, true, param, alloc.prims_va);
+            }
+            unsafe {
+                l.ExecuteIndirect(
+                    &dispatch_sig,
+                    1,
+                    &alloc.indirect_res,
+                    alloc.indirect_offset,
+                    None::<&ID3D12Resource>,
+                    0,
+                );
+            }
+
+            // 3. Transition verts/indices to read and rasterize indirectly.
+            let to_read = [
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(alloc.verts_res.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        }),
+                    },
+                },
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(alloc.indices_res.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            StateAfter: D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                        }),
+                    },
+                },
+            ];
+            unsafe { l.ResourceBarrier(&to_read) };
+
+            unsafe { l.SetPipelineState(&p.pso) };
+            self.host_pipeline = p.pso.as_raw() as usize;
+            self.set_root_srv(list, false, emu.vs_srv_param, alloc.verts_va);
+            self.mesh_scissor(list, true);
+            let ibv = windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: alloc.indices_va,
+                SizeInBytes: indices_bytes as u32,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            };
+            unsafe {
+                l.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
+                l.IASetIndexBuffer(Some(&ibv));
+                l.ExecuteIndirect(
+                    &indexed_sig,
+                    1,
+                    &alloc.indirect_res,
+                    alloc.indirect_offset + 16,
+                    None::<&ID3D12Resource>,
+                    0,
+                );
+            }
+
+            // 4. Return ring buffers to UNORDERED_ACCESS.
+            let to_uav = [
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(alloc.verts_res)),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        }),
+                    },
+                },
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(alloc.indices_res)),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        }),
+                    },
+                },
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(alloc.indirect_res)),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        }),
+                    },
+                },
+            ];
+            unsafe { l.ResourceBarrier(&to_uav) };
+            self.mesh_scissor(list, false);
+            any_ran = true;
+        }
+
+        if any_ran {
+            self.drew(list, Some(p));
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        any_ran
+    }
+
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
@@ -5661,9 +6094,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
-        if kind == MESH && p.mesh_emu.is_some() {
-            // RDNA 1 / GFX10: never pass an emulated VS PSO to a DispatchMesh ExecuteIndirect.
-            return false;
+        if kind == MESH
+            && let Some(emu) = p.mesh_emu.as_ref()
+        {
+            return self.dispatch_mesh_emulated_indirect(list, p, emu, (stride, max), arguments, count);
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
