@@ -371,7 +371,7 @@ pub(crate) fn trim() {
 pub(super) fn prewarm(host: &Host) {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
-        if !own() || super::upq::on() || on_card() || crate::residency::critical_commit() {
+        if !own() || on_card() || crate::residency::critical_commit() {
             return;
         }
         let empty = {
@@ -435,8 +435,9 @@ fn alloc_from_pool<S>(
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
-    // Copy-queue bounce (`upq::send`) copies from offset 0 of `own.source()`.
-    let dedicated_zero = super::upq::on();
+    // `upq::send` copies from `(slab.buffer, self.memory.offset, used)`, so the
+    // warm suballocated slab works with both direct and copy-queue uploads.
+    let dedicated_zero = false;
     let warm = warm_slab();
     let (slab, offset) = alloc_from_pool(&POOL, size, dedicated_zero, warm, |s| s.size, |slab_bytes| {
         let mapped = if on_card() { host.mapped_card_buffer(slab_bytes, false) } else { None };
@@ -688,10 +689,9 @@ impl Own {
         }
     }
 
-    /// The memory and the bytes of it used.
-    pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
-        debug_assert!(self.memory.offset == 0 || cfg!(feature = "diagnostics"));
-        (&self.memory.slab.buffer, self.used)
+    /// The memory, byte offset within the slab, and bytes used.
+    pub(super) fn source(&self) -> (&ID3D12Resource, u64, u64) {
+        (&self.memory.slab.buffer, self.memory.offset, self.used)
     }
 
     /// The memory, to be kept until the submission has run.

@@ -2799,7 +2799,7 @@ pub(crate) fn let_go_idle() {
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     if went > 0 {
-        crate::descriptor::host::bump_list_views_gen();
+        crate::descriptor::host::bump_list_views_tex_gen();
         crate::host::trail(|| {
             format!(
                 "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
@@ -2891,8 +2891,11 @@ pub(crate) fn evict_unmapped(ranges: &[(u64, u64)]) {
             crate::host::retire(host);
         }
     }
+    // Always flush texture entries from thread-local `ListViews` when unmapped
+    // textures were confirmed (leaving cached buffer/raw-twin templates intact),
+    // breaking the Catch-22 where `ListView.kept` pins unmapped textures.
+    crate::descriptor::host::bump_list_views_tex_gen();
     if went > 0 {
-        crate::descriptor::host::bump_list_views_gen();
         crate::host::trail(|| {
             format!(
                 "sweep(unmapped): {went} host copies of unmapped textures let go ({} KiB)",

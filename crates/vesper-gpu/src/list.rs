@@ -352,17 +352,15 @@ fn idle_max() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
     });
-    if let Some(n) = asked {
-        return n.min(IDLE_MOST.0);
-    }
+    let cap = asked.unwrap_or(IDLE_MOST.0).min(IDLE_MOST.0);
     if crate::residency::critical_commit() {
-        48
+        cap.min(48)
     } else if crate::residency::pressured() {
-        192
+        cap.min(128)
     } else if crate::residency::limited_host_ram() {
-        256
+        cap.min(192)
     } else {
-        IDLE_MOST.0
+        cap
     }
 }
 

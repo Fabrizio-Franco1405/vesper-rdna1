@@ -761,7 +761,6 @@ impl Memory {
         );
         self.order.push(page);
         let offset = at as u64 - self.copies[copy].span().0;
-        self.copies[copy].ensure_plain_committed(offset as usize, PAGE as usize);
         self.set_dir_open(page, copy, offset);
         self.set_va(page, copy, offset);
     }
@@ -926,6 +925,7 @@ impl Memory {
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
+            shadow.ensure_plain_committed(base, PAGE as usize);
             let mut title = [0u8; PIECE];
             if never {
                 for piece in (0..PAGE as usize).step_by(PIECE) {

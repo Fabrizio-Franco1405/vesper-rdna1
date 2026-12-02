@@ -5687,7 +5687,8 @@ impl Shadow {
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let whole = (!known || card.plain.as_ref().is_some_and(|p| p.was_decommitted()))
+            && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         self.ensure_plain_committed(from - start, to - from);
         TITLE.with_borrow_mut(|title| {
@@ -8295,6 +8296,7 @@ struct Plain {
     pages: usize,
     committed: Box<[AtomicU64]>,
     commit_lock: Mutex<()>,
+    ever_decommitted: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: plain memory, written and read under the copy's own rules as a
@@ -8320,6 +8322,7 @@ impl Plain {
             pages,
             committed,
             commit_lock: Mutex::new(()),
+            ever_decommitted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -8393,6 +8396,45 @@ impl Plain {
         }
         true
     }
+
+    /// Decommits all committed 64 KiB pages back to `MEM_RESERVE` (keeping the
+    /// virtual address reservation intact so future writes re-commit seamlessly).
+    ///
+    /// # Safety
+    /// Caller must guarantee no concurrent thread is reading or writing `self.ptr`
+    /// (enforced by running on `vesper-submit` under `Host::submitted` + `merging.try_write()`).
+    unsafe fn decommit_all(&self) -> u64 {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let committed_pages: usize = self
+            .committed
+            .iter()
+            .map(|w| w.load(Ordering::Relaxed).count_ones() as usize)
+            .sum();
+        if committed_pages == 0 {
+            return 0;
+        }
+        // SAFETY: caller guarantees exclusive access to `self.ptr`, reserved via `VirtualAlloc`.
+        if unsafe { VirtualFree(self.ptr.cast(), self.len, MEM_DECOMMIT) } == 0 {
+            return 0;
+        }
+        for w in self.committed.iter() {
+            w.store(0, Ordering::Release);
+        }
+        self.ever_decommitted.store(true, Ordering::Release);
+        let bytes = (committed_pages * PLAIN_PAGE) as u64;
+        PLAIN_COMMIT_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        bytes
+    }
+
+    #[inline]
+    fn was_decommitted(&self) -> bool {
+        self.ever_decommitted.load(Ordering::Acquire)
+    }
+
+    fn has_committed(&self) -> bool {
+        self.committed.iter().any(|w| w.load(Ordering::Relaxed) != 0)
+    }
 }
 
 impl Drop for Plain {
@@ -8431,6 +8473,86 @@ impl Shadow {
                 }
             }
         }
+    }
+}
+
+/// Decommits sparse `Plain` CPU mirrors of idle static carded `LOOSE` windows
+/// (which shaders never write, 0.0 MB/f). Must only be called on `vesper-submit`
+/// under `Host::submitted` so no `front`/`send::take` worker is touching `Plain`;
+/// acquires `merging.try_write()` to exclude `vesper-land` as well.
+pub(crate) fn decommit_idle_window_plains() {
+    const INTERVAL_FRAMES: u64 = 60;
+    const IDLE_MS: u64 = 10_000;
+    const MAX_PER_PASS: usize = 32;
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let prev = LAST_FRAME.load(Ordering::Relaxed);
+    if frame < prev.saturating_add(INTERVAL_FRAMES) {
+        return;
+    }
+    LAST_FRAME.store(frame, Ordering::Relaxed);
+    let candidates: Vec<Arc<Shadow>> = {
+        let Ok(map) = LOOSE.try_read() else {
+            return;
+        };
+        let mut out = Vec::new();
+        for s in map.values() {
+            if !s.window {
+                continue;
+            }
+            let Some(card) = s.card.as_ref() else {
+                continue;
+            };
+            let Some(plain) = card.plain.as_ref() else {
+                continue;
+            };
+            if !plain.has_committed() {
+                continue;
+            }
+            let used = s.used.load(Ordering::Relaxed);
+            if !crate::host::long_ago(used, IDLE_MS, 30) {
+                continue;
+            }
+            out.push(Arc::clone(s));
+            if out.len() >= MAX_PER_PASS {
+                break;
+            }
+        }
+        out
+    };
+    let mut freed = 0u64;
+    let mut count = 0usize;
+    for s in candidates {
+        let Ok(_merging) = s.merging.try_write() else {
+            continue;
+        };
+        if s.has_pending.load(Ordering::Acquire) {
+            continue;
+        }
+        let Some(card) = s.card.as_ref() else {
+            continue;
+        };
+        let Some(plain) = card.plain.as_ref() else {
+            continue;
+        };
+        let clean = {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            dirty.is_empty() && sent.0.is_empty()
+        };
+        if !clean {
+            continue;
+        }
+        // SAFETY: called on `vesper-submit` under `Host::submitted` (no refresh/send
+        // worker active) while holding `s.merging.write()` (no land worker active).
+        let bytes = unsafe { plain.decommit_all() };
+        if bytes > 0 {
+            freed += bytes;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        crate::host::trail(|| format!("plain: decommitted {count} idle static window mirrors ({} MiB)", freed >> 20));
     }
 }
 
@@ -8893,6 +9015,20 @@ mod track2_tests {
         // Second call hits the lock-free fast path without changing committed bytes.
         assert!(plain.ensure_committed(PLAIN_PAGE, 128));
         assert_eq!(plain_committed_bytes(), before + PLAIN_PAGE as u64);
+        assert!(!plain.was_decommitted());
+        // SAFETY: exclusive access in unit test.
+        let freed = unsafe { plain.decommit_all() };
+        assert_eq!(freed, PLAIN_PAGE as u64);
+        assert!(plain.was_decommitted());
+        assert!(!plain.is_committed_range(1, 2));
+        assert_eq!(plain_committed_bytes(), before);
+        // Re-commit after decommit works cleanly.
+        assert!(plain.ensure_committed(PLAIN_PAGE, 128));
+        assert_eq!(plain_committed_bytes(), before + PLAIN_PAGE as u64);
+        unsafe {
+            plain.ptr.add(PLAIN_PAGE).write_volatile(0x5A);
+            assert_eq!(plain.ptr.add(PLAIN_PAGE).read_volatile(), 0x5A);
+        }
         drop(plain);
         assert_eq!(plain_committed_bytes(), before);
     }

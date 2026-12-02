@@ -328,7 +328,7 @@ static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The first level with memory of the placed texture at `start` changed:
 /// its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
-    LIST_VIEWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    bump_list_views_tex_gen();
     RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
 }
 
@@ -2412,7 +2412,7 @@ impl HostHeap {
             }
         }
         if remade > 0 {
-            LIST_VIEWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+            bump_list_views_tex_gen();
         }
         remade
     }
@@ -3158,17 +3158,28 @@ impl HostHeap {
                 made.listed.tabled = None;
             }
             // Verify cached shadow is still alive before reusing the template descriptor.
-            // When the buffer SRV was already made ready at this list epoch, a plain
+            // Buffer entries store `Weak<Shadow>` with `kept = None` so `ListViews` never
+            // pins evicted shadows; when already kept and ready at this list epoch, a plain
             // atomic load (`strong_count()`) verifies liveness without `Arc` RMW bounce.
+            let dynamic = self.is_dynamic_slot(index);
+            let need_shadow_keep = !dynamic || made.kept_on != list_key;
+            let mut upgraded_shadow: Option<std::sync::Arc<crate::shadow::Shadow>> = None;
             let cached_copy = if let Some((weak, addr, len)) = made.buffer_copy.as_ref() {
-                if made.listed.ready.0 == epoch {
+                if made.listed.ready.0 == epoch && !need_shadow_keep {
                     if weak.strong_count() == 0 {
                         evicted = true;
                     }
                     None
                 } else {
                     match weak.upgrade() {
-                        Some(shadow) => Some((shadow, *addr, *len)),
+                        Some(shadow) => {
+                            if made.listed.ready.0 == epoch {
+                                upgraded_shadow = Some(shadow);
+                                None
+                            } else {
+                                Some((shadow, *addr, *len))
+                            }
+                        }
                         None => {
                             evicted = true;
                             None
@@ -3188,17 +3199,24 @@ impl HostHeap {
                     self.clear_twin(index);
                 }
                 self.write_slot_meta_raw(index, made.stride_kind, made.address, made.count);
-                if self.is_dynamic_slot(index) {
+                if dynamic {
                     if made.kept_on != list_key {
                         made.kept_on = list_key;
                         if let Some((ref shadow, ..)) = cached_copy {
+                            list.keep_shadow(shadow);
+                        } else if let Some(ref shadow) = upgraded_shadow {
                             list.keep_shadow(shadow);
                         } else if let Some(res) = &made.kept {
                             list.keep(res);
                         }
                     }
                 } else {
-                    self.keep_ref(index, made.kept.as_ref());
+                    let keep_buf = cached_copy
+                        .as_ref()
+                        .map(|(s, ..)| &s.buffer)
+                        .or_else(|| upgraded_shadow.as_ref().map(|s| &s.buffer))
+                        .or(made.kept.as_ref());
+                    self.keep_ref(index, keep_buf);
                 }
                 f(&mut made.listed, &made.view, cached_copy);
                 return true;
@@ -3319,11 +3337,14 @@ impl HostHeap {
         let stride_kind = view_stride(&view).unwrap_or(0) | view_kind(&view);
         let address = view_address(&view).unwrap_or(0);
         let count = view_count(&view);
+        // Drop the strong COM ref on cached buffer views (they already track liveness
+        // via `Weak<Shadow>` in `buffer_copy`) so `ListViews` never pins dead shadows.
+        let kept_in_cache = if cached_shadow.is_some() { None } else { kept };
         let made = views.made.entry(words).or_insert(ListView {
             view,
             at,
             twin,
-            kept,
+            kept: kept_in_cache,
             kept_on: (0, 0),
             buffer_copy: cached_shadow,
             listed,
@@ -3349,7 +3370,8 @@ impl HostHeap {
                 list.keep(res);
             }
         } else {
-            self.keep_ref(index, made.kept.as_ref());
+            let keep_buf = cached_copy.as_ref().map(|(s, ..)| &s.buffer).or(made.kept.as_ref());
+            self.keep_ref(index, keep_buf);
         }
         f(&mut made.listed, &made.view, cached_copy);
         true
@@ -7512,13 +7534,23 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
-/// Generation bumped when placed texture mip views or backing shadow buffers
-/// change/evict so thread-local [`ListViews`] caches refresh immediately.
+/// Generation bumped when backing shadow buffers unregister so thread-local
+/// [`ListViews`] caches clear all entries.
 static LIST_VIEWS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Invalidates thread-local [`ListViews`] descriptor caches across all threads.
+/// Generation bumped when placed texture mip views change or textures evict:
+/// evicts ONLY cached texture entries from [`ListViews`] so ~20k cached buffer
+/// & raw-twin templates survive texture streaming intact (~13x/frame).
+static LIST_VIEWS_TEX_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Invalidates all thread-local [`ListViews`] descriptor caches across all threads.
 pub(crate) fn bump_list_views_gen() {
     LIST_VIEWS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Invalidates only cached texture entries in thread-local [`ListViews`] caches.
+pub(crate) fn bump_list_views_tex_gen() {
+    LIST_VIEWS_TEX_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 struct ListView {
@@ -7552,6 +7584,7 @@ struct ListView {
 /// Per-list readiness (`listed.ready`, `listed.tabled`) resets per `recording` id.
 struct ListViews {
     generation: u64,
+    tex_generation: u64,
     last_sweep_frame: u64,
     next_slot: u32,
     free_slots: Vec<u32>,
@@ -7585,6 +7618,7 @@ pub(crate) fn with_list_views_session<R>(
         return f(None);
     }
     let generation = LIST_VIEWS_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let tex_generation = LIST_VIEWS_TEX_GEN.load(std::sync::atomic::Ordering::Acquire);
     LIST_VIEWS.with(|views| {
         let mut views = views.borrow_mut();
         if views.is_none() {
@@ -7605,9 +7639,31 @@ pub(crate) fn with_list_views_session<R>(
             views.last_cbv_kept = ((0, 0), 0);
             views.last_cbv_shadow = None;
             views.generation = generation;
+            views.tex_generation = tex_generation;
             views.last_sweep_frame = frame;
-        } else if frame.saturating_sub(views.last_sweep_frame) >= ListViews::idle_sweep_frames() {
-            views.sweep_idle(frame);
+        } else {
+            if views.tex_generation != tex_generation {
+                if views.made.values().any(|v| v.listed.texture) {
+                    flush_batch_keep_on();
+                    let free = &mut views.free_slots;
+                    views.made.retain(|_, v| {
+                        if v.listed.texture {
+                            free.push(v.at);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if views.made.is_empty() {
+                        views.next_slot = 0;
+                        views.free_slots.clear();
+                    }
+                }
+                views.tex_generation = tex_generation;
+            }
+            if frame.saturating_sub(views.last_sweep_frame) >= ListViews::idle_sweep_frames() {
+                views.sweep_idle(frame);
+            }
         }
         let mut session = ListViewsSession { views, frame };
         f(Some(&mut session))
@@ -7644,6 +7700,7 @@ impl ListViews {
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             Some(ListViews {
                 generation: u64::MAX,
+                tex_generation: u64::MAX,
                 last_sweep_frame: 0,
                 next_slot: 0,
                 free_slots: Vec::new(),

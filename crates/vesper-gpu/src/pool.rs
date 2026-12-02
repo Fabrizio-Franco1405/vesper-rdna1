@@ -26,8 +26,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// Bytes of a texture block; pieces of more than half of one are not pooled
-/// (with blocks made ahead, [`ahead`]: of more than one).
-const BLOCK: u64 = 64 << 20;
+/// (with blocks made ahead, [`ahead`]: of more than one). 32 MiB still pools
+/// 2K/4K BC textures while halving stranded fragmentation holes vs 64 MiB.
+const BLOCK: u64 = 32 << 20;
 /// Bytes of a staging upload block (CPU memory): smaller blocks keep PC RAM
 /// footprint tight while still pooling textures up to 8 MiB.
 const STAGING_BLOCK: u64 = 16 << 20;

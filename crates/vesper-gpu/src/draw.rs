@@ -4487,9 +4487,10 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This);
         let launch = p.and_then(|p| p.launch.as_ref());
         // CPU-known mesh dispatches bypass the `[1,1,1]` Amplification Shader
-        // stage by binding `launch.plain()` (same root signature, no AS stage,
-        // no payload ring, no launch root-param writes or cache invalidation).
-        let plain = launch.and_then(|l| l.plain());
+        // stage once `launch.plain()` is ready; if not compiled yet, kick off
+        // an asynchronous background compile and fall back to the already-built
+        // launch PSO so hot list-translation threads never stall in `CreatePipelineState`.
+        let plain = launch.and_then(|l| l.plain_if_ready());
         let direct_pso = p.map(|p| plain.unwrap_or(&p.pso));
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
@@ -5445,6 +5446,9 @@ impl State {
             && let Some(launch) = &p.launch
             && crate::indirect::launch::now()
         {
+            // Warm the unlaunched twin asynchronously on first actual draw of this
+            // mesh PSO so any later multi-record/count-buffer indirect call hits cache.
+            launch.warm_async();
             let offset = args.offset(arguments);
             if !offset.is_multiple_of(4) {
                 why("a mesh record not 4-byte aligned");

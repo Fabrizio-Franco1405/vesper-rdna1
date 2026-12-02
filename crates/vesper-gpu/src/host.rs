@@ -5375,8 +5375,8 @@ impl Host {
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
                         if looks.is_none() && upq::on() {
-                            let (memory, used) = own.source();
-                            up = upq::send(self, &self.queue, &[(memory, 0, memory, used)], |_, _, _| {});
+                            let (memory, offset, used) = own.source();
+                            up = upq::send(self, &self.queue, &[(memory, offset, memory, used)], |_, _, _| {});
                         }
                         let from = up.as_ref().and_then(upq::Slot::bounce);
                         own.record(
@@ -5567,15 +5567,29 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    let mut seen_uav: Vec<usize> = Vec::new();
+                    let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                        let ptr = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                        if !seen_uav.contains(&ptr) {
+                            seen_uav.push(ptr);
+                            uavs.push(D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(Some(r.shadow.buffer.clone())),
+                                    }),
+                                },
+                            });
+                        }
+                    }
+                    if !uavs.is_empty() {
+                        list.ResourceBarrier(&uavs);
+                        for mut b in uavs {
+                            std::mem::ManuallyDrop::drop(&mut b.Anonymous.UAV);
+                        }
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -6741,6 +6755,7 @@ impl Host {
             }
         }
         sweep_async();
+        crate::shadow::decommit_idle_window_plains();
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;

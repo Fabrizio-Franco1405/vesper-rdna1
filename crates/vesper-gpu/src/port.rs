@@ -278,7 +278,7 @@ fn wanted_for_mode(at: u64, len: u64, window: bool, mode: u8) -> bool {
     if end <= LOW {
         return !is_aliased(at, len);
     }
-    if at < LOW || is_aliased(at, len) {
+    if at < LOW || is_aliased(at, len) || crate::shadow::is_wc_noncoherent_gpu_pool(at) {
         return false;
     }
     if window {
