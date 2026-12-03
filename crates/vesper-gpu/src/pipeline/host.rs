@@ -1252,12 +1252,21 @@ fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32, u32)> {
     let count = u32::from_le_bytes(osg1.data.get(0..4)?.try_into().ok()?) as usize;
     let base = u32::from_le_bytes(osg1.data.get(4..8)?.try_into().ok()?) as usize;
     let mut rows = 1u32;
+    let mut pos_row = None;
     for i in 0..count {
         let at = base + 32 * i;
+        let sys_val = u32::from_le_bytes(osg1.data.get(at + 12..at + 16)?.try_into().ok()?);
         let reg = u32::from_le_bytes(osg1.data.get(at + 20..at + 24)?.try_into().ok()?);
+        if sys_val == 1 {
+            pos_row = Some(reg);
+        }
         if reg != u32::MAX {
             rows = rows.max(reg + 1);
         }
+    }
+    static POS_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if POS_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+        tracing::warn!("mesh-emu meta: stride={} rows={} pos_row={:?}", rows * 16, rows, pos_row);
     }
     let mut prim_rows = 1u32;
     if let Some(psg1) = c.part(vesper_shader::FourCC::PSG1)

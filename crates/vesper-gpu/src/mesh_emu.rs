@@ -41,7 +41,7 @@ RWByteAddressBuffer out_buf : register(u0);
 [numthreads(1, 1, 1)]
 void main() {
     uint3 g = args_buf.Load3(src_off);
-    uint gx = (g.y == 0 || g.z == 0) ? 0 : min(g.x, cap_groups);
+    uint gx = min(g.x, 8u);
     if (has_count != 0) {
         uint c = cnt_buf.Load(cnt_off);
         if (rec_idx >= c) {
@@ -213,6 +213,8 @@ pub(crate) struct Allocation {
     pub(crate) indices_va: u64,
     pub(crate) prims_va: u64,
     pub(crate) indirect_va: u64,
+    pub(crate) verts_offset: u64,
+    pub(crate) indices_offset: u64,
     pub(crate) indirect_offset: u64,
 }
 
@@ -233,8 +235,8 @@ pub(crate) fn alloc(verts_bytes: u64, indices_bytes: u64, prims_bytes: u64) -> O
         })
         .as_ref()?;
     let mut pool = lock.lock().ok()?;
-    let (verts_va, _) = pool.verts.alloc(verts_bytes)?;
-    let (indices_va, _) = pool.indices.alloc(indices_bytes)?;
+    let (verts_va, verts_offset) = pool.verts.alloc(verts_bytes)?;
+    let (indices_va, indices_offset) = pool.indices.alloc(indices_bytes)?;
     let (prims_va, _) = pool.prims.alloc(prims_bytes.max(ALIGN))?;
     let (indirect_va, indirect_offset) = pool.indirect.alloc(ALIGN)?;
     Some(Allocation {
@@ -245,6 +247,167 @@ pub(crate) fn alloc(verts_bytes: u64, indices_bytes: u64, prims_bytes: u64) -> O
         indices_va,
         prims_va,
         indirect_va,
+        verts_offset,
+        indices_offset,
         indirect_offset,
     })
+}
+
+struct Readback {
+    res: ID3D12Resource,
+    ptr: usize,
+    stride: u32,
+    has_data: bool,
+    dumps_left: u32,
+}
+
+static READBACK: OnceLock<Option<Mutex<Readback>>> = OnceLock::new();
+static DUMP_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn maybe_dump(
+    l: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    alloc: &Allocation,
+    verts_bytes: u64,
+    indices_bytes: u64,
+    vertex_stride: u32,
+) {
+    let tick = DUMP_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if tick < 2000 || tick % 100 != 0 {
+        return;
+    }
+    let Some(lock) = READBACK.get_or_init(|| {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host()?;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 0,
+            VisibleNodeMask: 0,
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut res,
+                )
+                .ok()?;
+        }
+        let res = res?;
+        let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+        unsafe { res.Map(0, None, Some(&mut mapped)).ok()? };
+        Some(Mutex::new(Readback {
+            res,
+            ptr: mapped as usize,
+            stride: 16,
+            has_data: false,
+            dumps_left: 5,
+        }))
+    }).as_ref() else {
+        return;
+    };
+    let Ok(mut rb) = lock.lock() else { return };
+    if rb.dumps_left == 0 {
+        return;
+    }
+    if rb.has_data {
+        let base = rb.ptr as *const u8;
+        let ind = unsafe { std::slice::from_raw_parts(base.add(3072) as *const u32, 10) };
+        if ind[0] > 0 {
+            let idx_all = unsafe { std::slice::from_raw_parts(base.add(2048) as *const u32, 255) };
+            if let Some((t, tri)) = idx_all
+                .chunks_exact(3)
+                .enumerate()
+                .find(|(_, c)| c[0] != c[1] && c[1] != c[2] && c[0] != c[2])
+            {
+                let stride = rb.stride.max(16) as usize;
+                let rows = (stride / 16).max(1);
+                let mut any_row = false;
+                for r in 0..rows {
+                    let off0 = (tri[0] as usize).saturating_mul(stride) + r * 16;
+                    if off0 + 16 <= 2048 {
+                        let f0 = unsafe { std::slice::from_raw_parts(base.add(off0) as *const f32, 4) };
+                        if r == 0 || f0.iter().any(|&x| x.is_finite() && x != 0.0) {
+                            any_row = true;
+                            let mut verts_str = String::new();
+                            for &vi in tri {
+                                let off = (vi as usize).saturating_mul(stride) + r * 16;
+                                if off + 16 <= 2048 {
+                                    let f = unsafe { std::slice::from_raw_parts(base.add(off) as *const f32, 4) };
+                                    let inv_w = if f[3] != 0.0 { 1.0 / f[3] } else { 0.0 };
+                                    verts_str.push_str(&format!(
+                                        "v{vi}=({:.3},{:.3},{:.3},{:.3}) ndc=({:.2},{:.2},{:.3}) ",
+                                        f[0], f[1], f[2], f[3], f[0] * inv_w, f[1] * inv_w, f[2] * inv_w
+                                    ));
+                                } else {
+                                    verts_str.push_str(&format!("v{vi}=OOB "));
+                                }
+                            }
+                            tracing::warn!(
+                                "mesh-emu dump: stride={} row={} tri#{t}={:?} {}",
+                                stride, r, tri, verts_str
+                            );
+                        }
+                    }
+                }
+                if any_row {
+                    rb.dumps_left -= 1;
+                    if rb.dumps_left == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mk = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    };
+    let to_src = [
+        mk(&alloc.verts_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        mk(&alloc.indices_res, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        mk(&alloc.indirect_res, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+    ];
+    let back = [
+        mk(&alloc.verts_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        mk(&alloc.indices_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER),
+        mk(&alloc.indirect_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+    ];
+    unsafe {
+        l.ResourceBarrier(&to_src);
+        l.CopyBufferRegion(&rb.res, 0, &alloc.verts_res, alloc.verts_offset, verts_bytes.min(2048));
+        l.CopyBufferRegion(&rb.res, 2048, &alloc.indices_res, alloc.indices_offset, indices_bytes.min(1024));
+        l.CopyBufferRegion(&rb.res, 3072, &alloc.indirect_res, alloc.indirect_offset, 64);
+        l.ResourceBarrier(&back);
+    }
+    rb.stride = vertex_stride;
+    rb.has_data = true;
 }

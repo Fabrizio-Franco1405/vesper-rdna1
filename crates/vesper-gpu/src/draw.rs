@@ -4852,6 +4852,13 @@ impl State {
         unsafe { l.ResourceBarrier(&uav_sync) };
 
         let records = max.max(1).min(max_recs);
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+            tracing::info!(
+                "mesh-emu indirect: stride={} max={} records={} has_count={} max_prims={}",
+                stride, max, records, counter.is_some(), emu.max_primitives
+            );
+        }
         if max > max_recs {
             once!(max, "emulated indirect mesh draw truncated to VESPER_MESH_EMU_INDIRECT_RECORDS");
         }
@@ -5062,14 +5069,18 @@ impl State {
                 self.set_root_uav(list, true, param, alloc.prims_va);
             }
             unsafe {
-                l.ExecuteIndirect(
-                    &dispatch_sig,
-                    1,
-                    &alloc.indirect_res,
-                    alloc.indirect_offset,
-                    None::<&ID3D12Resource>,
-                    0,
-                );
+                if matches!(std::env::var("VESPER_MESH_EMU_TEST_TRI").as_deref(), Ok("3" | "4")) {
+                    l.Dispatch(1, 1, 1);
+                } else {
+                    l.ExecuteIndirect(
+                        &dispatch_sig,
+                        1,
+                        &alloc.indirect_res,
+                        alloc.indirect_offset,
+                        None::<&ID3D12Resource>,
+                        0,
+                    );
+                }
             }
 
             // 3. Transition verts/indices to read and rasterize indirectly.
@@ -5100,6 +5111,7 @@ impl State {
                 },
             ];
             unsafe { l.ResourceBarrier(&to_read) };
+            crate::mesh_emu::maybe_dump(l, &alloc, verts_bytes, indices_bytes, emu.vertex_stride_bytes);
 
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
@@ -5115,7 +5127,12 @@ impl State {
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );
                 l.IASetIndexBuffer(Some(&ibv));
-                if std::env::var_os("VESPER_MESH_EMU_TEST_TRI").is_some() {
+                let tt = std::env::var("VESPER_MESH_EMU_TEST_TRI").ok();
+                if tt.as_deref() == Some("1") {
+                    l.DrawInstanced(3, 1, 0, 0);
+                } else if matches!(tt.as_deref(), Some("3" | "4")) {
+                    l.DrawIndexedInstanced(emu.max_primitives.max(1) * 3, 1, 0, 0, 0);
+                } else if false {
                     l.DrawInstanced(3, 1, 0, 0);
                 } else {
                     l.ExecuteIndirect(

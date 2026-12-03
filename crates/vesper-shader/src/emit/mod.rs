@@ -728,9 +728,10 @@ pub fn mesh_passthrough_vs(container: &[u8]) -> Result<HostShader, ShaderError> 
     let align = s.m.i32(4);
     let void = s.t.void;
     let res_ret = s.t.res_ret;
-    let test_tri = std::env::var_os("VESPER_MESH_EMU_TEST_TRI").is_some();
+    let test_tri = matches!(std::env::var("VESPER_MESH_EMU_TEST_TRI").as_deref(), Ok("1" | "2" | "3"));
+    let test_w_nonzero = std::env::var("VESPER_MESH_EMU_TEST_TRI").as_deref() == Ok("5");
     for (id, el) in outputs.iter().enumerate() {
-        if test_tri && el.kind == 3 {
+        if (test_tri || test_w_nonzero) && el.kind == 3 {
             let k1 = s.m.i32(1);
             let k2 = s.m.i32(2);
             let k3 = s.m.i32(3);
@@ -744,7 +745,28 @@ pub fn mesh_passthrough_vs(container: &[u8]) -> Result<HostShader, ShaderError> 
             let x_12 = s.m.select(b, lt2, pos_half, zero_f);
             let x_i = s.m.select(b, is0, neg_half, x_12);
             let y_i = s.m.select(b, lt2, neg_half, pos_half);
-            let coords = [x_i, y_i, pos_half, one_f];
+            let mut coords = [x_i, y_i, pos_half, one_f];
+            if test_w_nonzero {
+                let row = el.row.unwrap_or(0);
+                let off = s.m.i32(row * 16 + u32::from(el.col) * 4);
+                let addr = s.m.bin(b, bitcode::Bin::Add, base, off);
+                let mask = s.m.i8(((1u16 << el.cols) - 1) as u8);
+                let loaded = s.op(b, "rawBufferLoad.f32", bitcode::Attr::ReadOnly, res_ret, 139, &[srv, addr, iu, mask, align]);
+                let x_f = s.m.extract(b, loaded, 0);
+                let x_i = s.m.cast(b, bitcode::Cast::Bitcast, x_f, i32_t);
+                let w_f = s.m.extract(b, loaded, 3);
+                let w_i = s.m.cast(b, bitcode::Cast::Bitcast, w_f, i32_t);
+                let zero_i = s.m.i32(0);
+                let inf_i = s.m.i32(0x7F80_0000);
+                let nz = s.m.cmp(b, bitcode::pred::NE, w_i, zero_i);
+                let pos_fin = s.m.cmp(b, bitcode::pred::IULT, w_i, inf_i);
+                let x_nz = s.m.cmp(b, bitcode::pred::NE, x_i, zero_i);
+                for c in &mut coords {
+                    let t1 = s.m.select(b, nz, *c, zero_i);
+                    let t2 = s.m.select(b, pos_fin, t1, zero_i);
+                    *c = s.m.select(b, x_nz, t2, zero_i);
+                }
+            }
             for col in 0..el.cols.min(4) {
                 let f = s.m.cast(b, bitcode::Cast::Bitcast, coords[usize::from(col)], s.t.f32);
                 let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), f];
