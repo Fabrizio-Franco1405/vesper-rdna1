@@ -881,6 +881,26 @@ fn scissor_test() -> bool {
 /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
 /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
 /// by what the shader's triangles cover.
+fn mesh_emu_draw_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| mesh_emu_draw_on())
+}
+
+fn mesh_emu_indirect_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_MESH_EMU_INDIRECT").is_none_or(|v| v != "0"))
+}
+
+fn mesh_emu_test_tri() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VESPER_MESH_EMU_TEST_TRI").as_deref() {
+        Ok("1") => 1,
+        Ok("3") => 3,
+        Ok("4") => 4,
+        _ => 0,
+    })
+}
+
 fn mesh_test() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VESPER_MESH_TEST").as_deref() {
@@ -1541,11 +1561,6 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     let shadow = crate::shadow::find(address, 1)?;
-    if vesper_shader::emit::host_mesh_emulate() {
-        let n = shadow.left(address).min(16) as usize;
-        let bytes = shadow.bytes(address, n);
-        tracing::warn!("mesh-emu root view @{address:#x}: {:x?}", bytes);
-    }
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -4770,8 +4785,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        if std::env::var_os("VESPER_MESH_EMU_DRAW").is_none()
-            || std::env::var_os("VESPER_MESH_EMU_INDIRECT").is_some_and(|v| v == "0")
+        if !mesh_emu_draw_on()
+            || !mesh_emu_indirect_on()
             || mesh_test() == 1
             || !mesh_kept(self.pipeline)
         {
@@ -5098,7 +5113,7 @@ impl State {
                 self.set_root_uav(list, true, param, alloc.prims_va);
             }
             unsafe {
-                if matches!(std::env::var("VESPER_MESH_EMU_TEST_TRI").as_deref(), Ok("3" | "4")) {
+                if matches!(mesh_emu_test_tri(), 3 | 4) {
                     l.Dispatch(1, 1, 1);
                 } else {
                     l.ExecuteIndirect(
@@ -5156,10 +5171,10 @@ impl State {
                     windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                 );
                 l.IASetIndexBuffer(Some(&ibv));
-                let tt = std::env::var("VESPER_MESH_EMU_TEST_TRI").ok();
-                if tt.as_deref() == Some("1") {
+                let tt = mesh_emu_test_tri();
+                if tt == 1 {
                     l.DrawInstanced(3, 1, 0, 0);
-                } else if matches!(tt.as_deref(), Some("3" | "4")) {
+                } else if matches!(tt, 3 | 4) {
                     l.DrawIndexedInstanced(emu.max_primitives.max(1) * 3, 1, 0, 0, 0);
                 } else if false {
                     l.DrawInstanced(3, 1, 0, 0);
@@ -5236,7 +5251,7 @@ impl State {
         if let Some(p) = p
             && let Some(emu) = p.mesh_emu.as_ref()
         {
-            if std::env::var_os("VESPER_MESH_EMU_DRAW").is_some()
+            if mesh_emu_draw_on()
                 && mesh_test() != 1
                 && mesh_kept(self.pipeline)
             {

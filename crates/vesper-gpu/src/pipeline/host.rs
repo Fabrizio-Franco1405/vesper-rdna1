@@ -1458,7 +1458,7 @@ fn make_emulated_mesh_pipeline(
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
     }
-    let (compute_root, _) = match root_signature(&host.device, &c_params, &c_samplers, true) { Ok(r) => r, Err(e) => return emu_fail("compute_root", &e.to_string(), shaders) };
+    let (compute_root, compute_root_blob) = match root_signature(&host.device, &c_params, &c_samplers, true) { Ok(r) => r, Err(e) => return emu_fail("compute_root", &e.to_string(), shaders) };
     let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(compute_root.clone())),
         CS: D3D12_SHADER_BYTECODE {
@@ -1468,8 +1468,12 @@ fn make_emulated_mesh_pipeline(
         ..Default::default()
     };
     // SAFETY: `compute_root` and `ms_tr.dxil` remain valid for the duration of the call.
-    let compute_pso: ID3D12PipelineState =
-        match unsafe { host.device.CreateComputePipelineState(&cs_desc) } { Ok(p) => p, Err(e) => return emu_fail("CreateComputePipelineState", &e.to_string(), shaders) };
+    let cs_lib_name = super::library::name("mesh_emu_cs", &compute_root_blob, &[&ms_tr.dxil], "");
+    let compute_pso: ID3D12PipelineState = match super::library::pipeline(
+        &cs_lib_name,
+        |library, name| unsafe { library.LoadComputePipeline(name, &cs_desc) },
+        || unsafe { host.device.CreateComputePipelineState(&cs_desc) },
+    ) { Ok(p) => p, Err(e) => return emu_fail("CreateComputePipelineState", &e.to_string(), shaders) };
 
     // 2. Graphics root signature & PSO (passthrough VS + original PS)
     let mut g_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1599,7 +1603,7 @@ fn make_emulated_mesh_pipeline(
         }
         g_stages.push(p_stage);
     }
-    let (graphics_root, _) = match root_signature(&host.device, &g_params, &g_samplers, false) { Ok(r) => r, Err(e) => return emu_fail("graphics_root", &e.to_string(), shaders) };
+    let (graphics_root, graphics_root_blob) = match root_signature(&host.device, &g_params, &g_samplers, false) { Ok(r) => r, Err(e) => return emu_fail("graphics_root", &e.to_string(), shaders) };
     let mut ms_state = MeshState::of(g);
     if std::env::var_os("VESPER_MESH_EMU_NO_CULL").is_some() {
         ms_state.rasterizer.CullMode =
@@ -1629,8 +1633,17 @@ fn make_emulated_mesh_pipeline(
         ..Default::default()
     };
     // SAFETY: `graphics_root`, `vs_host.dxil`, and `ps_code` remain valid for the duration of the call.
-    let graphics_pso: ID3D12PipelineState =
-        match unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) } { Ok(p) => p, Err(e) => return emu_fail("CreateGraphicsPipelineState", &e.to_string(), shaders) };
+    let gfx_lib_name = super::library::name(
+        "mesh_emu_gfx",
+        &graphics_root_blob,
+        &[&vs_host.dxil, &code_bytes(&ps_code)],
+        &g.describe(),
+    );
+    let graphics_pso: ID3D12PipelineState = match super::library::pipeline(
+        &gfx_lib_name,
+        |library, name| unsafe { library.LoadGraphicsPipeline(name, &gfx_desc) },
+        || unsafe { host.device.CreateGraphicsPipelineState(&gfx_desc) },
+    ) { Ok(p) => p, Err(e) => return emu_fail("CreateGraphicsPipelineState", &e.to_string(), shaders) };
     let name = shaders
         .iter()
         .map(|s| format!("{} {}", s.stage, s.hash))
