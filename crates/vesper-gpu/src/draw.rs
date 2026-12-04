@@ -883,7 +883,7 @@ fn scissor_test() -> bool {
 /// by what the shader's triangles cover.
 fn mesh_emu_draw_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| mesh_emu_draw_on())
+    *ON.get_or_init(|| std::env::var_os("VESPER_MESH_EMU_DRAW").is_some())
 }
 
 fn mesh_emu_indirect_on() -> bool {
