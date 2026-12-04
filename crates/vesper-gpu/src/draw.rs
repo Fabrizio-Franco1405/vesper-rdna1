@@ -822,6 +822,7 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::with_listed`]
     /// (0: it has none yet).
     recording: u64,
+    mesh_emu_uav_synced: bool,
 }
 
 impl Drop for State {
@@ -1817,6 +1818,7 @@ impl State {
         self.host_root_params.clear_all();
         self.host_heaps = [usize::MAX; 2];
         self.host_heaps_set = false;
+        self.mesh_emu_uav_synced = false;
     }
 
     #[inline]
@@ -2238,6 +2240,7 @@ impl State {
         self.host_root_params.clear_all();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.mesh_emu_uav_synced = false;
         self.host_topology = None;
         self.host_viewports_set = false;
         self.host_scissors_set = false;
@@ -4882,7 +4885,21 @@ impl State {
                 }),
             },
         }];
-        unsafe { l.ResourceBarrier(&uav_sync) };
+        if !self.mesh_emu_uav_synced {
+            unsafe { l.ResourceBarrier(&uav_sync) };
+            self.mesh_emu_uav_synced = true;
+        } else {
+            let arg_sync = [D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(args.buffer.clone())),
+                    }),
+                },
+            }];
+            unsafe { l.ResourceBarrier(&arg_sync) };
+        }
 
         let records = max.max(1).min(max_recs);
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -6009,6 +6026,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.mesh_emu_uav_synced = false;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -6071,6 +6089,7 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.mesh_emu_uav_synced = false;
         self.window = None;
         self.batch = None;
         self.dispatch_run = None;
