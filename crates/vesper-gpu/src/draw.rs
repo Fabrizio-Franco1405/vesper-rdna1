@@ -4804,7 +4804,7 @@ impl State {
             std::env::var("VESPER_MESH_EMU_INDIRECT_CAP")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(1024)
+                .unwrap_or(128)
                 .clamp(1, 65_535)
         });
         static MAX_RECS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -4863,7 +4863,7 @@ impl State {
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                 UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: std::mem::ManuallyDrop::new(None),
+                    pResource: std::mem::ManuallyDrop::new(Some(args.buffer.clone())),
                 }),
             },
         }];
