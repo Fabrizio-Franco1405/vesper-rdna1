@@ -764,6 +764,67 @@ pub(crate) fn sub_selected(sub_mask: u64, i: usize, sub_count: usize) -> bool {
     sub_count > 64 || (i < 64 && (sub_mask & (1u64 << i)) != 0)
 }
 
+/// One snapshot covering every selected 2D subresource in its original
+/// coordinates, including the entire shared tile for any packed tail mip.
+fn watched_read_span(
+    layout: &vesper_formats::texture::Layout,
+    count: usize,
+    mut mask: u64,
+    size: usize,
+    part: impl Fn(usize) -> (u32, u32),
+) -> Option<std::ops::Range<usize>> {
+    let all = all_subs_mask(count);
+    if layout.desc.dimension != vesper_formats::texture::Dimension::Tex2d
+        || layout.desc.samples != 1
+        || count > 64
+        || mask == 0
+        || mask == all
+        || mask & !all != 0
+    {
+        return None;
+    }
+    let mut span = size..0;
+    while mask != 0 {
+        let (mip, slice) = part(mask.trailing_zeros() as usize);
+        mask &= mask - 1;
+        let (lo, hi) = crate::host::gpu_detile::subresource_byte_span(layout, mip, slice)?;
+        let (lo, hi) = (usize::try_from(lo).ok()?, usize::try_from(hi).ok()?);
+        if lo >= hi || hi > size {
+            return None;
+        }
+        span.start = span.start.min(lo);
+        span.end = span.end.max(hi);
+    }
+    (span.len() < size).then_some(span)
+}
+
+fn read_watched(
+    memory: *const u8,
+    scratch: &mut [u8],
+    span: Option<std::ops::Range<usize>>,
+    mapping: u64,
+) -> usize {
+    if let Some(span) = span
+        && let Some(_mapped) = crate::watch::title_memory_reading_now()
+        && crate::watch::changes() == mapping
+    {
+        // Keep absolute layout offsets. A short read can overwrite part of
+        // the range; the full reader below replaces it, including any holes.
+        let source = memory.wrapping_add(span.start);
+        let selected = &mut scratch[span];
+        #[cfg(feature = "diagnostics")]
+        let moved = std::time::Instant::now();
+        let complete = crate::host::read_into(source, selected);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+        if complete {
+            return selected.len();
+        }
+    }
+    crate::host::copy_mapped(scratch.as_mut_ptr(), memory, scratch.len(), false);
+    scratch.len()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dirty_subs_from_pages(
     layout: &vesper_formats::texture::Layout,
@@ -1408,6 +1469,7 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let guard_on = *GUARD.get_or_init(|| std::env::var_os("VESPER_TEXTURE_GUARD").is_none_or(|v| v != "0"));
         let mut blind = false;
+        let mapping = crate::watch::changes();
         if !alone
             && let Some((now, written, used_guards)) =
                 waited(1, || crate::watch::writes_either(start, start + size, guard_on))
@@ -1435,13 +1497,27 @@ impl Staging {
                 if sub_mask == 0 {
                     return 0;
                 }
-                with_read(size, |read| {
-                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                // On-demand residency can add levels inside detile_masked. A new
+                // GPU staging buffer also needs its entire tiled representation.
+                let can_narrow = !self.on_demand
+                    && (!self.gpu_detile || last.gpu_seeded && self.bytes >= size as u64);
+                #[cfg(feature = "diagnostics")]
+                let can_narrow = can_narrow
+                    && crate::copystat::mode() == 0
+                    && !tracing::enabled!(tracing::Level::DEBUG);
+                let span = if can_narrow {
+                    watched_read_span(&self.layout, self.footprints.len(), sub_mask, size, |i| self.part(i))
+                } else {
+                    None
+                };
+                let copied = with_read(size, |read| {
+                    let copied = read_watched(self.memory, read, span, mapping);
                     self.detile_masked(read, last, sub_mask);
+                    copied
                 });
                 #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-                return size;
+                crate::copystat::add(crate::copystat::C::TexWatched, copied as u64);
+                return copied;
             }
             const HASH_EVERY: u64 = 8;
             let prev_asked = last.asked;
@@ -2492,6 +2568,92 @@ mod prelude_upload_tests {
         );
         assert_ne!(mask & 1, 0, "mip 0 must be marked dirty");
         assert_eq!(mask & !1, 0, "untouched mips must stay clean");
+    }
+
+    #[test]
+    fn watched_read_span_matches_full_detile_with_reused_scratch() {
+        use vesper_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 1024, height: 1024, depth: 2,
+            mips: 10, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_D,
+        }).unwrap();
+        let first = 1;
+        let per_slice = layout.desc.mips - first;
+        let count = (per_slice * layout.slices) as usize;
+        let part = |i: usize| (first + i as u32 % per_slice, i as u32 / per_slice);
+        let tail = layout.first_tail_mip;
+        assert!(tail > first && tail + 1 < layout.desc.mips);
+        let level = per_slice + 1 - first; // mip 1 in the second slice
+        let packed = per_slice + tail - first;
+        let masks = [1u64 << level, 3u64 << packed, (1u64 << level) | (3u64 << packed)];
+        let size = layout.size as usize;
+        let guest: Vec<u8> = (0..size).map(|i| (i ^ (i >> 7) ^ (i >> 15)) as u8).collect();
+        for mask in masks {
+            let span = super::watched_read_span(&layout, count, mask, size, part).unwrap();
+            assert!(span.len() < size);
+            let mut scratch: Vec<u8> = guest.iter().map(|b| !b).collect();
+            // Use the actual sparse reader on this interval. Other tests may
+            // be changing unrelated mappings, so the pure equivalence check
+            // does not depend on getting a process-wide read lock.
+            assert!(crate::host::read_into(guest.as_ptr().wrapping_add(span.start), &mut scratch[span]));
+            for i in 0..count {
+                if mask & (1u64 << i) == 0 {
+                    continue;
+                }
+                let (mip, slice) = part(i);
+                let (lo, hi) = crate::host::gpu_detile::subresource_byte_span(&layout, mip, slice).unwrap();
+                // GPU detile reads this raw interval from the seeded buffer.
+                assert_eq!(&scratch[lo as usize..hi as usize], &guest[lo as usize..hi as usize]);
+                let m = &layout.mips[mip as usize];
+                let pitch = m.width as usize * layout.desc.element_bytes as usize + 8;
+                let bytes = pitch * m.height as usize;
+                let mut expected = vec![0x5a; bytes];
+                let mut actual = expected.clone();
+                layout.detile(&guest, mip, slice, &mut expected, pitch, bytes).unwrap();
+                layout.detile(&scratch, mip, slice, &mut actual, pitch, bytes).unwrap();
+                assert_eq!(expected, actual);
+            }
+        }
+    }
+
+    #[test]
+    fn watched_read_span_rejects_full_incomplete_and_unknown_ranges() {
+        use vesper_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d, width: 512, height: 512, depth: 1,
+            mips: 4, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_64KB_D,
+        }).unwrap();
+        let size = layout.size as usize;
+        let part = |i: usize| (i as u32, 0);
+        assert!(super::watched_read_span(&layout, 4, 0b1111, size, part).is_none());
+        assert!(super::watched_read_span(&layout, 4, 1, size - 1, part).is_none());
+        assert!(super::watched_read_span(&layout, 4, 1, size, |_| (0, 1)).is_none());
+        assert!(super::watched_read_span(&layout, 65, 1, size, part).is_none());
+    }
+
+    #[test]
+    fn watched_read_span_falls_back_after_remap_or_short_read() {
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE: usize = 4096;
+        // SAFETY: this test owns a three-page reservation and writes only the committed page.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            base.write_bytes(0x5a, PAGE);
+            let mut scratch = vec![0x77; 3 * PAGE];
+            for (range, epoch) in [
+                (0..PAGE / 2, crate::watch::changes().wrapping_sub(1)),
+                (0..2 * PAGE, crate::watch::changes()),
+            ] {
+                scratch.fill(0x77);
+                let count = super::read_watched(base, &mut scratch, Some(range), epoch);
+                assert_eq!(count, scratch.len());
+                assert!(scratch[..PAGE].iter().all(|&b| b == 0x5a));
+                assert!(scratch[PAGE..].iter().all(|&b| b == 0));
+            }
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 
     #[test]

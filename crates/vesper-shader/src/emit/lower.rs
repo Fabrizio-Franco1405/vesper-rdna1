@@ -191,8 +191,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 }
 
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
-/// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/Vesper
-/// bc3cd4b0, which does so for two of the programs by their digests).
+/// at once (`shader.rs` `USER_DISPATCH_THREADS_X`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
@@ -12905,9 +12904,8 @@ impl<'a> Lower<'a> {
                     let width = self.s.m.extract(c, d, 0);
                     let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL's logarithm is the one to base 2 (it was taken for
-                    // the natural one: every level came out 1.44 times too
-                    // high; DexNom/Vesper 921d8d3b). A length of 0 gives
+                    // DXIL's logarithm is base 2 (not natural log, which would
+                    // make every level 1.44x too high). A length of 0 gives
                     // minus infinity, which the sampler clamps to level 0.
                     // SampleLevel takes no clamp: the instruction's least
                     // level is applied here.

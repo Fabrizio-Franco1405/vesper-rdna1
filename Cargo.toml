@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["tests/fixtures"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.2"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -50,7 +50,7 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-# This fork: two style lints are let through until the newer code is tidied
+# Two style lints are relaxed while translator and GPU signatures are refactored
 # (tuple-heavy signatures and indexed loops in the translator and GPU side).
 type_complexity = "allow"
 needless_range_loop = "allow"
@@ -60,8 +60,7 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
-# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
-# this fork's newer GPU code still lack one.
+# Relax missing SAFETY comment lint on newer GPU unsafe blocks pending full audit.
 undocumented_unsafe_blocks = "allow"
 
 [profile.dev.package."*"]

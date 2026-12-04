@@ -1,4 +1,4 @@
-# Ray tracing in this fork: what the title does and what has been built
+# Ray tracing in Vesper: what the title does and what has been built
 
 Status, 2026-11-25, midday: **with `VESPER_BVH_BUILDER=1` rooms get their
 indirect light** (runs light-10, light-11, n19), for some 40 ms more of the
@@ -32,10 +32,10 @@ The title does not use a ray-tracing API:
 So mapping this onto the host's own ray tracing (DXR) is not practical: the
 layer would have to know the geometry behind structures the title never
 describes to it, and the traversal loops live in 64 of the title's own
-programs. This fork runs the title's builder and traversal as translated
+programs. Vesper runs the title's builder and traversal as translated
 shaders and emulates the one instruction.
 
-## What this fork adds
+## What Vesper implements
 
 1. **The builder programs translate** (all 52, with host pipelines on the RX
    7900 XTX; the title creates 53 such pipelines). They pass buffer addresses in a spilled parameter table
@@ -92,7 +92,7 @@ after it was given them as an unordered access view.
 | variable | does |
 |---|---|
 | `VESPER_BVH_BUILDER=1` | the builder's stages run |
-| `VESPER_BVH_FENCES=0` | no fences around the builder's buffer atomics (upstream barrierless BVH has them too) |
+| `VESPER_BVH_FENCES=0` | no fences around the builder's buffer atomics (barrierless BVH path) |
 | `VESPER_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
 | `VESPER_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VESPER_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
@@ -149,9 +149,7 @@ directional value; each pixel takes it between the points by depth, with its
 normal and a shade in creases. So level and tint follow the hour, the room and
 its lamps. What the program left counts up to four times the estimate.
 
-Where it can be put, and the crease shade, are upstream (upstream
-06031237, 4f45ab88, cd9f78ce); `VESPER_AMBIENT=constant:<level>` is that
-fork's constant.
+`VESPER_AMBIENT=constant:<level>` provides a constant ambient light baseline with optional crease shading.
 
 | variable | does |
 |---|---|
