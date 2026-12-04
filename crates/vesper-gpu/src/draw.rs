@@ -1541,6 +1541,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     let shadow = crate::shadow::find(address, 1)?;
+    if vesper_shader::emit::host_mesh_emulate() {
+        let n = shadow.left(address).min(16) as usize;
+        let bytes = shadow.bytes(address, n);
+        tracing::warn!("mesh-emu root view @{address:#x}: {:x?}", bytes);
+    }
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -4528,6 +4533,13 @@ impl State {
         self.host_root_params.clear(true);
 
         if let Some(t) = emu.compute_stage.shader.translated() {
+            STORES.set(t.stores);
+            let made = self.tables(list, &t.tables, false);
+            STORES.set(true);
+            if made.iter().any(|m| m.1 == u32::MAX) {
+                once!("emulated mesh shader dropped: no free descriptor slots");
+                return;
+            }
             let memory = if t.host.root_srvs.contains(&vesper_shader::emit::SLOT_MEMORY) {
                 let Some(ready) = self.memory_ready(list, t, false, crate::memory::Use::Reads) else {
                     once!("emulated mesh shader dropped: no view heap for title memory");
@@ -4550,13 +4562,18 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(false, kind, u.slot, u.dword, None);
-                    } else {
-                        values[u.index as usize] =
-                            self.user_value(false, u.slot, u.root, u.dword);
+                            self.host_word(false, kind, u.slot, u.dword, memory.as_ref());
+                        continue;
                     }
+                    let fresh = made
+                        .iter()
+                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    values[u.index as usize] = match fresh {
+                        Some(&(_, offset)) => offset,
+                        None => self.user_value(false, u.slot, u.root, u.dword),
+                    };
                 }
-                self.set_root_constants(list, true, param, values, 0);
+                    self.set_root_constants(list, true, param, values, 0);
             }
             for &(slot, param) in &emu.compute_stage.root_cbvs {
                 if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
@@ -4688,6 +4705,7 @@ impl State {
         // SAFETY: open command list; resources are in UNORDERED_ACCESS.
         unsafe { l.ResourceBarrier(&to_read) };
 
+        crate::mesh_emu::maybe_dump(l, &alloc, verts_bytes, indices_bytes, emu.vertex_stride_bytes);
         // 3. Rasterize with passthrough VS + original PS (heaps & graphics root already bound).
         unsafe { l.SetPipelineState(&p.pso) };
         self.host_pipeline = p.pso.as_raw() as usize;
@@ -4923,7 +4941,13 @@ impl State {
 
             let mut compute_ok = true;
             if let Some(t) = emu.compute_stage.shader.translated() {
-                let memory = if t.host.root_srvs.contains(&vesper_shader::emit::SLOT_MEMORY) {
+                STORES.set(t.stores);
+                let made = self.tables(list, &t.tables, false);
+                STORES.set(true);
+                if made.iter().any(|m| m.1 == u32::MAX) {
+                    compute_ok = false;
+                }
+                let memory = if compute_ok && t.host.root_srvs.contains(&vesper_shader::emit::SLOT_MEMORY) {
                     match self.memory_ready(list, t, false, crate::memory::Use::Reads) {
                         Some(ready) => Some(ready),
                         None => {
@@ -4946,15 +4970,20 @@ impl State {
                             }
                         };
                         for u in &t.host.user_data {
-                            if let RootType::Other(kind) = u.root {
-                                values[u.index as usize] =
-                                    self.host_word(false, kind, u.slot, u.dword, None);
-                            } else {
-                                values[u.index as usize] =
-                                    self.user_value(false, u.slot, u.root, u.dword);
-                            }
-                        }
-                        self.set_root_constants(list, true, param, values, 0);
+                    if let RootType::Other(kind) = u.root {
+                        values[u.index as usize] =
+                            self.host_word(false, kind, u.slot, u.dword, memory.as_ref());
+                        continue;
+                    }
+                    let fresh = made
+                        .iter()
+                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    values[u.index as usize] = match fresh {
+                        Some(&(_, offset)) => offset,
+                        None => self.user_value(false, u.slot, u.root, u.dword),
+                    };
+                }
+                    self.set_root_constants(list, true, param, values, 0);
                     }
                     for &(slot, param) in &emu.compute_stage.root_cbvs {
                         if let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot))
