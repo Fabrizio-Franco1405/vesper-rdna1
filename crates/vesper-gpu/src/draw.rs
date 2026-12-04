@@ -4863,7 +4863,7 @@ impl State {
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                 UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                    pResource: std::mem::ManuallyDrop::new(Some(args.buffer.clone())),
+                    pResource: std::mem::ManuallyDrop::new(None),
                 }),
             },
         }];
