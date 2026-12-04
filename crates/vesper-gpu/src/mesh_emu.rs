@@ -41,7 +41,7 @@ RWByteAddressBuffer out_buf : register(u0);
 [numthreads(1, 1, 1)]
 void main() {
     uint3 g = args_buf.Load3(src_off);
-    uint gx = min(g.x, 8u);
+    uint gx = (g.y == 0 || g.z == 0) ? 0u : min(g.x, cap_groups);
     if (has_count != 0) {
         uint c = cnt_buf.Load(cnt_off);
         if (rec_idx >= c) {
@@ -271,8 +271,12 @@ pub(crate) fn maybe_dump(
     indices_bytes: u64,
     vertex_stride: u32,
 ) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("VESPER_MESH_EMU_DUMP").is_some_and(|v| v == "1")) {
+        return;
+    }
     let tick = DUMP_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if tick < 2000 || tick % 100 != 0 {
+    if tick >= 2 && tick % 100 != 0 {
         return;
     }
     let Some(lock) = READBACK.get_or_init(|| {
@@ -330,6 +334,9 @@ pub(crate) fn maybe_dump(
     if rb.has_data {
         let base = rb.ptr as *const u8;
         let ind = unsafe { std::slice::from_raw_parts(base.add(3072) as *const u32, 10) };
+        let idx0 = unsafe { std::slice::from_raw_parts(base.add(2048) as *const u32, 12) };
+        let v0 = unsafe { std::slice::from_raw_parts(base as *const f32, 4) };
+        tracing::warn!("mesh-emu dump: idx0={:?} v0={:?}", idx0, v0);
         if ind[0] > 0 {
             let idx_all = unsafe { std::slice::from_raw_parts(base.add(2048) as *const u32, 255) };
             if let Some((t, tri)) = idx_all
@@ -394,18 +401,15 @@ pub(crate) fn maybe_dump(
     let to_src = [
         mk(&alloc.verts_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
         mk(&alloc.indices_res, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE),
-        mk(&alloc.indirect_res, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
     ];
     let back = [
         mk(&alloc.verts_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
         mk(&alloc.indices_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER),
-        mk(&alloc.indirect_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
     ];
     unsafe {
         l.ResourceBarrier(&to_src);
         l.CopyBufferRegion(&rb.res, 0, &alloc.verts_res, alloc.verts_offset, verts_bytes.min(2048));
         l.CopyBufferRegion(&rb.res, 2048, &alloc.indices_res, alloc.indices_offset, indices_bytes.min(1024));
-        l.CopyBufferRegion(&rb.res, 3072, &alloc.indirect_res, alloc.indirect_offset, 64);
         l.ResourceBarrier(&back);
     }
     rb.stride = vertex_stride;
