@@ -425,6 +425,7 @@ const BVH_INPUTS: [&str; 41] = [
 #[cfg(windows)]
 pub(crate) fn bvh_input(hash: &str) -> bool {
     BVH_INPUTS.contains(&hash)
+        || matches!(hash, "7a071f906f98311b" | "919bafe017d59512" | "9c15f00bc28065f6")
 }
 
 /// `VESPER_BVH_INPUT_SKIP`: a dispatch of a [`bvh_input`] program is
