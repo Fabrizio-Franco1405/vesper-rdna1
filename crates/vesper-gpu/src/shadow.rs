@@ -4065,6 +4065,12 @@ impl Shadow {
     }
 
     /// Bytes from a title address to the buffer's end.
+    pub(crate) fn bytes(&self, address: u64, len: usize) -> &[u8] {
+        let off = (address - self.start) as usize;
+        // SAFETY: data holds the whole copy from start; the caller asks inside it.
+        unsafe { std::slice::from_raw_parts(self.data.add(off), len) }
+    }
+
     pub(crate) fn left(&self, address: u64) -> u64 {
         (self.start + self.len).saturating_sub(address)
     }

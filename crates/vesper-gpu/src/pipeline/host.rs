@@ -591,6 +591,7 @@ impl HostPipeline {
         if let Some(ms) = mesh
             && (!host()?.mesh_shaders() || vesper_shader::emit::host_mesh_emulate())
         {
+            if amplification.is_some() { tracing::warn!("mesh-emu: AS dropped"); }
             return make_emulated_mesh_pipeline(ms, find("pixel"), g, shaders);
         }
         {
@@ -1244,8 +1245,8 @@ fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32, u32)> {
         .ok()?
         .into_iter()
         .find(|p| p.stage == vesper_shader::HwStage::Ms)?;
-    let (max_v, max_p) = match prog.io {
-        vesper_shader::native::StageIo::Ms(ms) => (ms.max_vertices, ms.max_primitives),
+    let (max_v, max_p, ms_threads) = match prog.io {
+        vesper_shader::native::StageIo::Ms(ms) => (ms.max_vertices, ms.max_primitives, ms.threads),
         _ => return None,
     };
     let osg1 = c.part(vesper_shader::FourCC::OSG1)?;
@@ -1266,7 +1267,7 @@ fn mesh_emu_meta(container: &[u8]) -> Option<(u32, u32, u32, u32)> {
     }
     static POS_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if POS_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
-        tracing::warn!("mesh-emu meta: stride={} rows={} pos_row={:?}", rows * 16, rows, pos_row);
+        tracing::warn!("mesh-emu meta: stride={} rows={} pos_row={:?} max_v={} max_p={} threads={}", rows * 16, rows, pos_row, max_v, max_p, ms_threads);
     }
     let mut prim_rows = 1u32;
     if let Some(psg1) = c.part(vesper_shader::FourCC::PSG1)
